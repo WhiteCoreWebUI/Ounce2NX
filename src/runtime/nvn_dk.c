@@ -3512,6 +3512,15 @@ static void gb_status(void)
    logs why not. A buffer's own block (range_gpu) passes its headroom in
    buf_room: no reclaim pass (its window's ran just before), and nothing
    logged here. */
+/* o2n-local: the levels a texture leaves out (texture_size) keep their data and
+   are packed (o2n/pack.h) instead of given back as zero. The game places
+   other textures over them (about 260 at texture_size 128 in Kokiri Forest),
+   which then read zero there: white and black flicker, spikes. A packed chunk
+   comes back with its data when the CPU touches it or a GPU block maps it
+   (gpu_commit_room). */
+#define O2N_CUT_PACK 1
+static uint64_t g_cut_kept; /* bytes of left-out levels kept for packing */
+
 static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
                                 uint64_t buf_room);
 
@@ -3523,6 +3532,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
 static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
                                 uint64_t buf_room)
 {
+#if O2N_CUT_PACK
+    (void)o2n_pack_restore_range(addr, size); /* o2n-local: packed cut levels */
+#endif
     bool lazy = o2n_commit_inside(&g_o2n_commit, addr);
     uint64_t gb = lazy ? 0 : gb_need(addr, size);
     uint64_t need = (lazy ? o2n_commit_unmapped(&g_o2n_commit, addr, size) : 0) + gb;
@@ -5066,7 +5078,23 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
     uint64_t chunk = lazy ? 1ull << c->shift : O2N_GB_CHUNK;
     uint64_t lo = (a + chunk - 1) & ~(chunk - 1), hi = (a + lead) & ~(chunk - 1);
     uint64_t got = 0, run = 0, run_lo = 0;
-    for (uint64_t ca = lo; ca <= hi; ca += chunk) {
+#if O2N_CUT_PACK
+    /* o2n-local: with packing on nothing is dropped here; the range is noted
+       below and o2n_nvn_pool_spans_pack lets packing take its chunks. */
+    bool keep = o2n_pack_on();
+    if (keep) {
+        g_cut_kept += lead;
+        static bool said;
+        if (!said) {
+            said = true;
+            O2N_INFO("NVN: levels left out (texture_size) keep their data: packing takes them "
+                     "instead of giving them back as zero (o2n-local)");
+        }
+    }
+#else
+    const bool keep = false;
+#endif
+    for (uint64_t ca = lo; ca <= hi && !keep; ca += chunk) {
         bool take = ca < hi;
         for (const NvnRange *e = h->ranges; take && e; e = e->next) {
             uint64_t elo = (uint64_t)(uintptr_t)h->cpu + e->lo;
@@ -25558,8 +25586,60 @@ static uint32_t service_call(NvnCall *c)
 #define ZERO_SAMPLE_STRIDE 61 /* chunks; not a power of two, so not always a window's first */
 #define ZERO_SAMPLE_PAGE 0x1000u
 
+#if O2N_CUT_PACK
+/* o2n-local: a pool's GPU blocks inside its cut range, sorted and merged
+   (gaps under 64 KiB joined), for o2n_nvn_pool_spans_pack. Its callers keep
+   at most O2N_NVN_MAX_POOLS spans: a pool whose blocks there do not fit in
+   CUT_SPANS_MAX, or once CUT_SPANS_BUDGET of them went out in this call, is
+   left out whole as before. Reclaim thread only. */
+#define CUT_SPANS_MAX 256u
+#define CUT_SPANS_BUDGET 2048u
+typedef struct {
+    uint64_t lo, hi;
+} CutSpan;
+static CutSpan g_cut_spans[CUT_SPANS_MAX];
+
+static int cut_span_cmp(const void *a, const void *b)
+{
+    uint64_t x = ((const CutSpan *)a)->lo, y = ((const CutSpan *)b)->lo;
+    return x < y ? -1 : x > y;
+}
+
+/* The merged blocks of h inside [a_lo, a_hi) in g_cut_spans; how many, or
+   CUT_SPANS_MAX + 1 if they do not fit. */
+static uint32_t cut_blocks(const NvnPoolHost *h, uint64_t base, uint64_t a_lo, uint64_t a_hi)
+{
+    uint32_t n = 0;
+    for (const NvnRange *r = __atomic_load_n(&h->ranges, __ATOMIC_ACQUIRE); r; r = r->next) {
+        if (base + r->hi > a_lo && base + r->lo < a_hi) {
+            if (n == CUT_SPANS_MAX) {
+                return CUT_SPANS_MAX + 1;
+            }
+            g_cut_spans[n].lo = base + r->lo;
+            g_cut_spans[n].hi = base + r->hi;
+            n++;
+        }
+    }
+    qsort(g_cut_spans, n, sizeof(CutSpan), cut_span_cmp);
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (m && g_cut_spans[i].lo <= g_cut_spans[m - 1].hi + 0x10000u) {
+            if (g_cut_spans[i].hi > g_cut_spans[m - 1].hi) {
+                g_cut_spans[m - 1].hi = g_cut_spans[i].hi;
+            }
+        } else {
+            g_cut_spans[m++] = g_cut_spans[i];
+        }
+    }
+    return m;
+}
+#endif
+
 void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
 {
+#if O2N_CUT_PACK
+    uint32_t budget = CUT_SPANS_BUDGET;
+#endif
     for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
         const NvnPoolHost *h = &g_nvn.pools[s - 1];
         if (!h->used || !h->cpu || !h->size) {
@@ -25569,6 +25649,30 @@ void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size)
             !__atomic_load_n(&h->ranges, __ATOMIC_ACQUIRE)) {
             continue;
         }
+#if O2N_CUT_PACK
+        /* o2n-local: the chunks inside the levels textures left out
+           (texture_size) are packable, but those under a GPU block. */
+        uint64_t base = (uint64_t)(uintptr_t)h->cpu;
+        uint64_t clo = h->cut_lo, chi = h->cut_hi;
+        if (chi && !h->mb && !h->vp && !(h->flags & NVN_POOL_VIRTUAL) && chi <= h->size) {
+            uint64_t a_lo = (base + clo + 0xFFFFull) & ~0xFFFFull;
+            uint64_t a_hi = (base + chi) & ~0xFFFFull;
+            uint32_t m = a_hi > a_lo ? cut_blocks(h, base, a_lo, a_hi) : CUT_SPANS_MAX + 1;
+            if (m <= CUT_SPANS_MAX && m + 2 <= budget) {
+                budget -= m + 2;
+                if (a_lo > base) {
+                    fn(ctx, base, a_lo - base);
+                }
+                if (base + h->size > a_hi) {
+                    fn(ctx, a_hi, base + h->size - a_hi);
+                }
+                for (uint32_t i = 0; i < m; i++) {
+                    fn(ctx, g_cut_spans[i].lo, g_cut_spans[i].hi - g_cut_spans[i].lo);
+                }
+                continue;
+            }
+        }
+#endif
         fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
     }
     share_spans(fn, ctx);
