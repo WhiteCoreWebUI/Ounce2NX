@@ -629,11 +629,16 @@ typedef struct {
        an all-zero or not finite position (a vertex the workgroup did not
        write), which the Switch 1 draws as slivers from the screen's centre
        (Zelda: the dotted lines its bloom turns into white streaks), and
-       counts them for each mesh shader. An invalid line sets
-       mesh_bad_line; the boot refuses. */
+       counts them for each mesh shader. gpu_mesh_cond = on|off (off, EVT163;
+       needs gpu_mesh_task_args): a task-fed mesh draw under the game's
+       conditional rendering launches its mesh workgroups only when the
+       condition holds. Without it only the draw itself follows the
+       condition, and a rejected one costs its whole compute work. An
+       invalid line sets mesh_bad_line; the boot refuses. */
     uint32_t mesh_task_args;
     uint32_t mesh_indexed;
     uint32_t mesh_cull;
+    uint32_t mesh_cond;
     uint32_t mesh_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU

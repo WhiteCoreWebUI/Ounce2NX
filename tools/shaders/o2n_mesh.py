@@ -49,6 +49,11 @@ its finished workgroups in task parameter 7 (from 0) against task parameter 4 (t
 dispatched), and the last one writes what meshfix_csh.glsl would into the mesh parameter block,
 bound at SB_TARGS: the runtime then runs no meshfix between the task and mesh dispatches.
 
+A dispatch of no mesh workgroups runs one (meshfix_csh.glsl; the draw takes none of its outputs):
+in a task-fed mesh shader that one only writes its primitives' indices as unused ones. Up to EVT163
+it ran the whole body on task 0's payload: 58 to 440 us for each draw the game's condition rejected
+(gpu_mesh_cond), 16 to 25 of them a frame.
+
 gpu_mesh_indexed: with mesh parameter 7 bit 0 set, a mesh shader of 3 vertices a primitive writes
 an unused primitive's indices as its workgroup's vertex 0 (a triangle of no area) instead of
 0xffffffff, so the index words can be drawn as an index buffer with vertex_shader(i, indexed=True)
@@ -505,20 +510,32 @@ def wrap_compute(glsl, i):
     body = bound_loops(compact_raw(_MAIN.sub("void o2n_mesh_body()", glsl)))
     nw, max_v, max_p, verts, threads = words_of(i), i["max_v"], i["max_p"], i["verts"], i["threads"]
     out, prim = lay[2] >> 2, lay[3]
+    unused = "%s0xffffffffu" % ("(o2n_mp[7] & 1u) != 0u ? g * %du : " % max_v if verts == 3 else "")
+    live_start = live_end = ""
     copies = "".join("            o2n_mv[o + %du] = shared_memory[b + %du];\n" % (k, k * BLOCK) for k in range(nw))
     if i["task"]:
         # Its task's payload into the input, its number among the task's mesh workgroups as its own.
         pw = i["payload"] // 4
         decl = (f"layout (binding = {SB_TPAY}, std430) readonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};\n"
                 f"layout (binding = {SB_TMAP}, std430) readonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};\n")
-        start = f"""    uint gi = o2n_mp[0] + gl_WorkGroupID.x;
-    uint tt = 0u;
-    uint kk = 0u;
-    if (gi < min(o2n_mp[3], o2n_mp[2]))
+        # The whole workgroup takes the same way, so that its barriers stay matched.
+        live_start = f"""    uint gi = o2n_mp[0] + gl_WorkGroupID.x;
+    if (gi >= min(o2n_mp[3], o2n_mp[2]))
     {{
-        tt = min(o2n_tmap[2u * gi], max(o2n_mp[14], 1u) - 1u);
-        kk = o2n_tmap[2u * gi + 1u];
+        // No task launched this workgroup (module docstring): unused primitives only.
+        uint g = gl_WorkGroupID.x;
+        uint unused = {unused};
+        for (uint n = lid; n < {max_p * verts}u; n += {threads}u)
+        {{
+            o2n_mi[g * {max_p * verts}u + n] = unused;
+        }}
     }}
+    else
+    {{
+"""
+        live_end = "    }\n"
+        start = f"""    uint tt = min(o2n_tmap[2u * gi], max(o2n_mp[14], 1u) - 1u);
+    uint kk = o2n_tmap[2u * gi + 1u];
     uint stride = o2n_mp[13];
     uint pw = min({pw}u, stride);
     for (uint w = lid; w < pw; w += {threads}u)
@@ -549,7 +566,7 @@ layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }
 void main()
 {{
     uint lid = gl_LocalInvocationID.x;
-    for (uint i = lid; i < {words}u; i += {threads}u)
+{live_start}    for (uint i = lid; i < {words}u; i += {threads}u)
     {{
         shared_memory[i] = 0u;
     }}
@@ -568,7 +585,7 @@ void main()
 {copies}    }}
     uint np = min(shared_memory[{prim >> 2}] >> 24, {max_p}u);
     // gpu_mesh_indexed (module docstring): an unused triangle as one of no area.
-    uint unused = {"(o2n_mp[7] & 1u) != 0u ? g * %du : " % max_v if verts == 3 else ""}0xffffffffu;
+    uint unused = {unused};
     for (uint n = lid; n < {max_p * verts}u; n += {threads}u)
     {{
         uint idx = unused;
@@ -579,7 +596,7 @@ void main()
         }}
         o2n_mi[g * {max_p * verts}u + n] = idx;
     }}
-}}
+{live_end}}}
 """
 
 

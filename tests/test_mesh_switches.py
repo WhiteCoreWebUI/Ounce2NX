@@ -36,6 +36,36 @@ def body_for(size):
     return BODY%((size+3)//4)
 
 
+class DummyWorkgroup(unittest.TestCase):
+    '''The one mesh workgroup a dispatch of none runs (meshfix_csh.glsl: max(n, 1)).'''
+    def setUp(self):
+        i=mesh_info(task=True)
+        self.glsl=om.wrap_compute(body_for(om.memory(i)[1]),i)
+        self.main=self.glsl[self.glsl.rindex('void main()'):]
+
+    def test_skips_the_body_and_writes_only_unused_primitives(self):
+        self.assertIn('if (gi >= min(o2n_mp[3], o2n_mp[2]))',self.main)
+        dead,live=self.main.split('\n    else\n')
+        for gone in ('o2n_mesh_body','shared_memory','barrier','o2n_mv','o2n_tmap','o2n_tpay'):
+            self.assertNotIn(gone,dead)
+            if gone!='o2n_mesh_body':
+                self.assertIn(gone,live)
+        # as many indices as the live way writes, each an unused primitive's
+        self.assertIn('for (uint n = lid; n < 378u; n += 32u)',dead)
+        self.assertIn('for (uint n = lid; n < 378u; n += 32u)',live)
+        self.assertIn('o2n_mi[g * 378u + n] = unused;',dead)
+        self.assertEqual(re.findall('uint unused = .*;',dead),re.findall('uint unused = .*;',live))
+        self.assertEqual(live.count('o2n_mesh_body();'),1)
+        self.assertEqual(self.main.count('{'),self.main.count('}'))
+
+    def test_a_mesh_shader_without_a_task_has_no_such_way(self):
+        i=mesh_info()
+        main=om.wrap_compute(body_for(om.memory(i)[1]),i)
+        main=main[main.rindex('void main()'):]
+        self.assertNotIn('else',main)
+        self.assertEqual(main.count('{'),main.count('}'))
+
+
 class TaskArgs(unittest.TestCase):
     def setUp(self):
         i=task_info()

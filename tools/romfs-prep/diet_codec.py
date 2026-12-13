@@ -235,13 +235,34 @@ def _ktx_read(path):
     n = struct.unpack_from("<I", d, o)[0]
     a = np.frombuffer(d, dtype=np.uint8, count=n, offset=o + 4).reshape(h, w, comp)
     if comp < 4:
+        # astcenc writes a grey picture as R and a grey one with alpha as R, G: grey, alpha
         full = np.full((h, w, 4), 255, dtype=np.uint8)
-        full[:, :, :comp] = a
+        full[:, :, :3] = a if comp == 3 else a[:, :, :1]
+        if comp == 2:
+            full[:, :, 3] = a[:, :, 1]
         a = full
     return a
 
 
+_astc_checked = False
+
+
+def _astc_check(tmp):
+    """Once a process: a block of one colour, white with alpha 0, has to come back as that. Up to
+    EVT163 the alpha of a grey picture ended in its green and its alpha became 255: 123 of Ocarina
+    of Time's menu textures (a slot's highlight, shades, soft shadows) were opaque squares."""
+    global _astc_checked
+    if not _astc_checked:
+        _astc_checked = True
+        b = bytes.fromhex("fcfdffffffffffffffffffffffff0000")
+        px = astc_decode(b, 4, 4, 4, 4, True, tmp)
+        if (px != (255, 255, 255, 0)).any():
+            _astc_checked = False  # the next file in this process has to stop here too
+            raise ValueError("astcenc's KTX pictures are not read as they should: %s" % px[0, 0].tolist())
+
+
 def astc_decode(data, w, h, bw, bh, srgb, tmp):
+    _astc_check(tmp)
     src, dst = os.path.join(tmp, "in.astc"), os.path.join(tmp, "out.ktx")
     with open(src, "wb") as f:
         f.write(b"\x13\xab\xa1\x5c" + bytes([bw, bh, 1]) + w.to_bytes(3, "little") + h.to_bytes(3, "little")

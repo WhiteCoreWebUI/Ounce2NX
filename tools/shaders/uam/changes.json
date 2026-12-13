@@ -42,6 +42,11 @@
       "id": "843bbceb695087ca",
       "what": "a raw global atomic (o2nGlobalAtomic*) keeps its 64-bit address: nvc0's lowering added storage buffer 0's base to it, and the atomic wrote past the GPU's memory (Zelda, EVT103-EVT108)",
       "rule": [{"glsl": "o2nGlobalAtomic"}]
+    },
+    {
+      "id": "7a5a8454816c1adf",
+      "what": "an integer times -(2^k - 1) or -(2^k + 1) keeps its sign (P4rfa1t/Ounce2NX 7749df3): both negated operands of ISCADD are another encoding, plus one, so x * -3 came out as 5x + 1. A block reached by a tree edge and then a cross edge, the exit of a main function that returns early, is no longer left out of the code (nmorgowicz/Ounce2NX 10db3ac, P4rfa1t/Ounce2NX 96ed2e9). Optimization can make such a multiply from any source, so every shader is compiled again",
+      "rule": [{"glsl": "^"}]
     }
   ]
 }

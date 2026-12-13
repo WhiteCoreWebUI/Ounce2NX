@@ -80,6 +80,10 @@ int o2n_pack_prepare(uint64_t chunk, uint64_t *hash);
 bool o2n_pack_commit(uint64_t chunk, uint64_t hash);
 /* Frees a prepared chunk's data that was not committed. */
 void o2n_pack_cancel(uint64_t chunk);
+/* Maps the store's empty pages again up to their count (o2n/packstore.h), at
+   a stage's start and in each pause once it has unmapped its chunks: nobody
+   can take that memory first then. */
+void o2n_pack_store_fill(void);
 /* True if the chunk may be packed now (not packed, not backed off). */
 bool o2n_pack_candidate(uint64_t chunk);
 /* The service thread gives back shader code (o2n_gb_drop, o2n_commit_drop)

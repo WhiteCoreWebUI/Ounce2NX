@@ -19,13 +19,12 @@
 #include "o2n/giveback.h"
 #include "o2n/log.h"
 #include "o2n/pack.h"
+#include "o2n/packstore.h"
 #include "o2n/reclaim.h"
 #include "o2n/swap.h"
 
 #define CHUNK 0x10000u
-#define STORE_KEEP_PAGES 64u /* 4 MiB */
-#define UNIT 512u
-#define UPP (CHUNK / UNIT) /* units a store page */
+#define UNIT O2N_PSTORE_UNIT
 #define MAX_PACKED (48u * 1024u) /* kept packed only below this */
 #define BACKOFF_GIVE_UP 5
 #define REJECT_SECONDS 300u
@@ -64,17 +63,18 @@ static Slot *g_oseg[OSEG_MAX];
 static uint64_t g_obase, g_onchunks;
 static uint32_t g_osegs;
 static bool g_own;
-static uint64_t g_store, g_npages;
-static uint64_t (*g_pbits)[2];
-static uint8_t *g_pused;
-static uint8_t *g_pmapped;
+static uint64_t g_store;
+static O2nPackStore g_room; /* the store's pages and units (o2n/packstore.h) */
+/* Empty store pages kept mapped: a batch (reclaim.c PACK_BATCH, 48 chunks of
+   MAX_PACKED at most) fits in 36, whatever is free. */
+#define STORE_SPARE 64u
 extern uint32_t g_section_aborts;
 static uint32_t g_quiet_restores; /* restores without pausing the game (restore quiet) */
 static uint64_t g_tmp; /* a stack-region alias for restores */
 static bool g_on;
 
 static struct {
-    uint64_t packed_now, own_now, units_now, pages_now, packs, faults, ranges, discards, cancels,
+    uint64_t packed_now, own_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
         held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full;
@@ -184,75 +184,38 @@ bool o2n_pack_lazy_on(void)
     return g_on && !g_lazy_off;
 }
 
-/* ---- the store: 64 KiB pages of 512-byte units, a blob in one page */
+/* ---- the store (o2n/packstore.h) */
 
-static bool run_find(uint64_t p, uint32_t k, uint32_t *at)
+static uint32_t store_map(uint64_t page)
 {
-    uint32_t n = 0;
-    for (uint32_t u = 0; u < UPP; u++) {
-        if ((g_pbits[p][u / 64] >> (u % 64)) & 1) {
-            n = 0;
-            continue;
-        }
-        if (++n == k) {
-            *at = u + 1 - k;
-            return true;
-        }
-    }
-    return false;
+    return o2n_commit_svc_map(g_store + page * CHUNK, CHUNK);
+}
+
+static uint32_t store_unmap(uint64_t page)
+{
+    return o2n_commit_svc_unmap(g_store + page * CHUNK, CHUNK);
 }
 
 /* Locked. Returns a unit + 1, or 0. */
 static uint32_t units_alloc(uint32_t k)
 {
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint64_t p = 0; p < g_npages; p++) {
-            if ((pass == 0) != (g_pmapped[p] != 0) || UPP - g_pused[p] < k) {
-                continue;
-            }
-            uint32_t at;
-            if (!run_find(p, k, &at)) {
-                continue;
-            }
-            if (!g_pmapped[p]) {
-                if (o2n_commit_svc_map(g_store + p * CHUNK, CHUNK)) {
-                    g_st.page_failed++;
-                    return 0;
-                }
-                g_pmapped[p] = 1;
-                g_st.pages_now++;
-            }
-            for (uint32_t u = at; u < at + k; u++) {
-                g_pbits[p][u / 64] |= 1ull << (u % 64);
-            }
-            g_pused[p] = (uint8_t)(g_pused[p] + k);
-            g_st.units_now += k;
-            return (uint32_t)(p * UPP + at + 1);
-        }
-    }
-    return 0;
+    uint32_t ref = o2n_pstore_alloc(&g_room, k);
+    g_st.page_failed += !ref;
+    return ref;
 }
 
 /* Locked. */
 static void units_free(uint32_t ref, uint32_t bytes)
 {
-    uint32_t k = (bytes + UNIT - 1) / UNIT;
-    uint64_t p = (ref - 1) / UPP;
-    uint32_t at = (ref - 1) % UPP;
-    for (uint32_t u = at; u < at + k; u++) {
-        g_pbits[p][u / 64] &= ~(1ull << (u % 64));
-    }
-    g_pused[p] = (uint8_t)(g_pused[p] - k);
-    g_st.units_now -= k;
-    /* With the swap, STORE_KEEP_PAGES empty pages stay mapped: the packed data
-       moves on to the swap file each tick, and a store that gave every page
-       back found no memory for the next batch once none was free ("the store
-       refused room" at 0 MiB of store, the game stalled at the Kokiri door). */
-    if (!g_pused[p] && g_pmapped[p] && !(o2n_swap_on() && g_st.pages_now <= STORE_KEEP_PAGES)) {
-        if (!o2n_commit_svc_unmap(g_store + p * CHUNK, CHUNK)) {
-            g_pmapped[p] = 0;
-            g_st.pages_now--;
-        }
+    o2n_pstore_free(&g_room, ref, (bytes + UNIT - 1) / UNIT);
+}
+
+/* A paused thread may hold the lock: then not now. */
+void o2n_pack_store_fill(void)
+{
+    if (g_on && trylock()) {
+        o2n_pstore_fill(&g_room);
+        unlock();
     }
 }
 
@@ -506,17 +469,21 @@ bool o2n_pack_init(uint64_t store, uint64_t store_size)
         return false;
     }
     g_nchunks = c->cap >> 16;
-    g_npages = store_size / CHUNK;
+    const uint64_t npages = store_size / CHUNK;
     uint64_t words = (g_nchunks + 63) / 64;
     uint64_t *bits = calloc(words, 8);
     g_lslot = calloc(g_nchunks, sizeof(Slot));
-    g_pbits = calloc(g_npages, 16);
-    g_pused = calloc(g_npages, 1);
-    g_pmapped = calloc(g_npages, 1);
-    if (!bits || !g_lslot || !g_pbits || !g_pused || !g_pmapped) {
+    g_room.bits = calloc(npages, 16);
+    g_room.used = calloc(npages, 1);
+    g_room.mapped = calloc(npages, 1);
+    if (!bits || !g_lslot || !g_room.bits || !g_room.used || !g_room.mapped) {
         O2N_ERR("memory packing: off (no memory for its tables)");
         return false;
     }
+    g_room.npages = npages;
+    g_room.keep = STORE_SPARE;
+    g_room.map = store_map;
+    g_room.unmap = store_unmap;
     g_store = store;
     virtmemLock();
     void *t = virtmemFindStack(CHUNK, 0x4000);
@@ -1443,7 +1410,7 @@ void o2n_pack_log(bool final)
              "dropped; %lu left for good; %u own segments",
              (unsigned long)((g_st.packed_now * CHUNK) >> 20),
              (unsigned long)((g_st.own_now * CHUNK) >> 20),
-             (unsigned long)((g_st.pages_now * CHUNK) >> 20), (unsigned long)g_st.packs,
+             (unsigned long)((g_room.pages * CHUNK) >> 20), (unsigned long)g_st.packs,
              (unsigned long)g_st.own_packs,
              (unsigned long)(g_st.raw ? g_st.comp * 100 / g_st.raw : 0),
              (unsigned long)g_st.faults, (unsigned long)g_st.ranges,
@@ -1474,10 +1441,15 @@ void o2n_pack_log(bool final)
     }
     O2N_INFO("memory packing:   restores kept the game paused %lu ms in all; %u restores put "
              "off for a pinned thread, %lu pinned threads let go at the entry; %lu dropped by "
-             "zero fills, %lu by unmaps",
+             "zero fills, %lu by unmaps; the store's pages are %lu%% full, %u more empty",
              (unsigned long)(armTicksToNs(g_st.held_ticks) / 1000000ull), (unsigned)g_pinned_retry,
              (unsigned long)__atomic_load_n(&g_o2n_unpin_count, __ATOMIC_RELAXED),
-             (unsigned long)g_drop_zf, (unsigned long)(g_st.discards - g_drop_zf));
+             (unsigned long)g_drop_zf, (unsigned long)(g_st.discards - g_drop_zf),
+             (unsigned long)(g_room.pages > g_room.spare
+                                 ? g_room.units * 100 /
+                                       ((g_room.pages - g_room.spare) * O2N_PSTORE_UPP)
+                                 : 0),
+             (unsigned)g_room.spare);
     O2N_INFO("memory packing:   pinned threads asked the supervisor for %u chunks, %u restored "
              "for them, %u asks with the queue full",
              __atomic_load_n(&g_pin_reqs, __ATOMIC_RELAXED), g_pin_done,
@@ -1500,7 +1472,7 @@ void o2n_pack_log_stage(uint64_t ns, uint64_t scanned, uint64_t read, uint32_t r
              store_full ? " (the store refused room)" : "",
              (unsigned long)((g_st.packed_now * CHUNK) >> 20),
              (unsigned long)((g_st.own_now * CHUNK) >> 20),
-             (unsigned long)((g_st.pages_now * CHUNK) >> 20), (unsigned long)g_st.noted,
+             (unsigned long)((g_room.pages * CHUNK) >> 20), (unsigned long)g_st.noted,
              (unsigned long)g_st.young, (unsigned long)g_st.rejects,
              (unsigned long)g_st.changed, (unsigned long)g_st.unreadable,
              (unsigned long)(g_st.faults + g_st.ranges), (unsigned long)g_st.faults);

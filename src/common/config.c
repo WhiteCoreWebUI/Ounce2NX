@@ -1228,7 +1228,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->pool_share_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_mesh_task_args") == 0 ||
-                   strcmp(key, "gpu_mesh_indexed") == 0 || strcmp(key, "gpu_mesh_cull") == 0) {
+                   strcmp(key, "gpu_mesh_indexed") == 0 || strcmp(key, "gpu_mesh_cull") == 0 ||
+                   strcmp(key, "gpu_mesh_cond") == 0) {
             static const char *const k_mo[] = {"off", "on"};
             int i2 = lookup(val, k_mo, 2);
             if (i2 < 0) {
@@ -1239,6 +1240,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mesh_indexed = (uint32_t)i2;
             } else if (strcmp(key, "gpu_mesh_cull") == 0) {
                 gi->mesh_cull = (uint32_t)i2;
+            } else if (strcmp(key, "gpu_mesh_cond") == 0) {
+                gi->mesh_cond = (uint32_t)i2;
             } else {
                 gi->mesh_task_args = (uint32_t)i2;
             }

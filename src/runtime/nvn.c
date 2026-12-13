@@ -4845,10 +4845,26 @@ static void nvnCommandBufferSetMemoryCallbackData(O2nNvnCmd *c, void *d)
 static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int64_t off,
                                              size_t n)
 {
-    if (!p || off < 0 || (uint64_t)off + n > p->size) {
+    if (!p || off < 0 || (uint64_t)off >= p->size) {
         ONCE("NVN: command memory outside its pool (offset 0x%lx, size 0x%lx)",
              (unsigned long)off, (unsigned long)n);
         return;
+    }
+    if (n > p->size - (uint64_t)off) {
+        /* A title gives a pool's last piece past its end (Zelda: 0x200 bytes
+           at 0xffe18 of a 1 MiB pool). Refused whole, as up to EVT162, its
+           command buffer had no memory and dropped every record of a list
+           recorded once at load, indexed and mesh draws among them (30 to 48
+           command buffers a run). The part inside the pool is used, as
+           ad3333m/Ounce2NX 16b96f3 does. */
+        static uint32_t clipped;
+        const uint32_t k = __atomic_fetch_add(&clipped, 1, __ATOMIC_RELAXED);
+        if (k < 8 || !(k & (k + 1))) {
+            O2N_INFO("NVN: command memory past its pool's end (offset 0x%lx, size 0x%lx, pool "
+                     "0x%lx): the part inside is used (%u so far)",
+                     (unsigned long)off, (unsigned long)n, (unsigned long)p->size, k + 1);
+        }
+        n = p->size - (uint64_t)off;
     }
     NvnPoolHost *h = pool_host(p);
     if (h && !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED)) {

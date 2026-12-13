@@ -270,6 +270,8 @@ void o2n_nvn_set_pool_share(uint32_t kib);
 void o2n_nvn_set_reserve(uint32_t mib);
 /* gpu_mesh_task_args, gpu_mesh_indexed (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_mesh_task_args(bool on);
+/* gpu_mesh_cond (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_mesh_cond(bool on);
 void o2n_nvn_set_mesh_indexed(bool on);
 /* gpu_mesh_cull (o2n/config.h): drop mesh primitives with a vertex at an
    all-zero or not finite position. Boot, before the game. */

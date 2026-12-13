@@ -1693,8 +1693,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->reserve_bad_line);
     }
     if (gi->mesh_bad_line) {
-        FAIL("%s line %u: gpu_mesh_task_args, gpu_mesh_indexed and gpu_mesh_cull must be on or "
-             "off",
+        FAIL("%s line %u: gpu_mesh_task_args, gpu_mesh_indexed, gpu_mesh_cull and gpu_mesh_cond "
+             "must be on or off",
              O2N_GAME_INFO_NAME, gi->mesh_bad_line);
     }
     if (gi->cached_pools_bad_line) {
@@ -2442,6 +2442,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_mesh_task_args(gi->mesh_task_args != 0);
     o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
     o2n_nvn_set_mesh_cull(gi->mesh_cull != 0);
+    o2n_nvn_set_mesh_cond(gi->mesh_cond != 0);
+    if (gi->mesh_cond) {
+        O2N_INFO("%s: task-fed mesh draws under the game's conditional rendering launch their mesh "
+                 "workgroups only when the condition holds (gpu_mesh_cond on%s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->mesh_task_args ? "" : "; it needs gpu_mesh_task_args, which is off");
+    }
     if (gi->mesh_cull) {
         O2N_INFO("%s: mesh draws drop their primitives with a vertex at an all-zero or not "
                  "finite position (gpu_mesh_cull on)",
