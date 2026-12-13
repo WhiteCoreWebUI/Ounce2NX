@@ -71,8 +71,8 @@
    (full) or one of these. Larger textures with a mip chain are drawn from
    their first level that fits, and the memory of the levels above it is
    given back (nvn.c tex_cut). */
-#define O2N_TEXTURE_SIZE_COUNT 4u
-extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256 */
+#define O2N_TEXTURE_SIZE_COUNT 5u
+extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256, 128 */
 /* The recording buffer an application hands am (libnx, switchbrew: 0x6000000). */
 #define O2N_VIDEO_CAPTURE_BYTES 0x6000000ull
 
@@ -393,6 +393,10 @@ typedef struct {
     /* handheld_clocks = retail | memory_1600 | system; retail without the
        line. An invalid value keeps retail and sets clocks_bad_line. */
     O2nHandheldClocks handheld_clocks;
+    /* o2n-local: report_mode = system | handheld. handheld: am's GetOperationMode and
+       GetPerformanceMode answer handheld / normal even when docked, so the game keeps its
+       handheld settings (far less broken here) while the dock's clocks stay. */
+    bool report_handheld;
     uint32_t clocks_bad_line;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
        the console has no way to use (e.g. movies without a decoder for their
@@ -665,6 +669,10 @@ typedef struct {
        from). 1: own only. */
     uint32_t memory_pack_own;
     uint32_t memory_pack_bad_line;
+    /* memory_swap = <MiB>: packed chunks move to a file of this size on the SD
+       card (o2n/swap.h), so they hold no memory any more. 0 (the default): off. */
+    uint32_t memory_swap_mib;
+    uint32_t memory_swap_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks
        for. A line with an option (declared above) holds only while that

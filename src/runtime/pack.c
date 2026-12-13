@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* Packed memory: see o2n/pack.h.
 
    o2n_pack_fault and o2n_pack_own_fault run in the exception entry, on its
@@ -19,8 +20,10 @@
 #include "o2n/log.h"
 #include "o2n/pack.h"
 #include "o2n/reclaim.h"
+#include "o2n/swap.h"
 
 #define CHUNK 0x10000u
+#define STORE_KEEP_PAGES 64u /* 4 MiB */
 #define UNIT 512u
 #define UPP (CHUNK / UNIT) /* units a store page */
 #define MAX_PACKED (48u * 1024u) /* kept packed only below this */
@@ -45,6 +48,8 @@ typedef struct {
     uint64_t seen;   /* the hash an earlier read found */
     uint32_t packed_s; /* when it was last packed (seconds), 0 never */
     uint32_t back_s;   /* when it last came back or was dropped (seconds), 0 never */
+    uint32_t spill;    /* swap file slot + 1 its packed data is in (o2n/swap.h), or 0 */
+    uint32_t gen;      /* counts its commits: a spill or a swap read of an older one is stale */
 } Slot;
 
 static uint32_t g_lock;
@@ -63,6 +68,8 @@ static uint64_t g_store, g_npages;
 static uint64_t (*g_pbits)[2];
 static uint8_t *g_pused;
 static uint8_t *g_pmapped;
+extern uint32_t g_section_aborts;
+static uint32_t g_quiet_restores; /* restores without pausing the game (restore quiet) */
 static uint64_t g_tmp; /* a stack-region alias for restores */
 static bool g_on;
 
@@ -70,8 +77,41 @@ static struct {
     uint64_t packed_now, own_now, units_now, pages_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
-        held_ticks;
+        held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full;
 } g_st;
+
+/* Swap (o2n/swap.h): the file's slots, a bit each (under the pack lock), and the
+   committed chunks the spill thread has yet to move. */
+static uint64_t *g_swap_bits;
+static uint32_t g_swap_slots, g_swap_cur;
+#define RING 16384u
+static uint64_t g_ring[RING];
+static uint32_t g_ring_head, g_ring_tail;
+
+/* Locked. A free slot + 1, or 0. */
+static uint32_t swap_alloc(void)
+{
+    for (uint32_t k = 0; k < g_swap_slots; k++) {
+        uint32_t i = g_swap_cur + k;
+        if (i >= g_swap_slots) {
+            i -= g_swap_slots;
+        }
+        if (!((g_swap_bits[i / 64] >> (i % 64)) & 1)) {
+            g_swap_bits[i / 64] |= 1ull << (i % 64);
+            g_swap_cur = i + 1 < g_swap_slots ? i + 1 : 0;
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* Locked. */
+static void swap_free(uint32_t slot1)
+{
+    uint32_t i = slot1 - 1;
+    g_swap_bits[i / 64] &= ~(1ull << (i % 64));
+}
+
 
 static uint8_t g_scratch[MAX_PACKED + 1024];
 /* The chunk as prepare read it: a chunk marked mapped can still be out of
@@ -204,7 +244,11 @@ static void units_free(uint32_t ref, uint32_t bytes)
     }
     g_pused[p] = (uint8_t)(g_pused[p] - k);
     g_st.units_now -= k;
-    if (!g_pused[p] && g_pmapped[p]) {
+    /* With the swap, STORE_KEEP_PAGES empty pages stay mapped: the packed data
+       moves on to the swap file each tick, and a store that gave every page
+       back found no memory for the next batch once none was free ("the store
+       refused room" at 0 MiB of store, the game stalled at the Kokiri door). */
+    if (!g_pused[p] && g_pmapped[p] && !(o2n_swap_on() && g_st.pages_now <= STORE_KEEP_PAGES)) {
         if (!o2n_commit_svc_unmap(g_store + p * CHUNK, CHUNK)) {
             g_pmapped[p] = 0;
             g_st.pages_now--;
@@ -482,6 +526,16 @@ bool o2n_pack_init(uint64_t store, uint64_t store_size)
     virtmemUnlock();
     __atomic_store_n(&g_o2n_pack_bits, bits, __ATOMIC_RELEASE);
     g_on = true;
+    uint32_t slots = o2n_swap_start();
+    if (slots) {
+        uint64_t *sb = calloc((slots + 63) / 64, 8);
+        if (sb) {
+            g_swap_bits = sb;
+            __atomic_store_n(&g_swap_slots, slots, __ATOMIC_RELEASE);
+        } else {
+            O2N_ERR("memory swap: off (no memory for its slot bits)");
+        }
+    }
     O2N_INFO("memory packing: on; store 0x%lx+%lu MiB, restore alias 0x%lx; mapped 64 KiB "
              "chunks of the lazy heap outside the NVN pools are kept LZ4-packed while unused, "
              "when the process runs short",
@@ -525,7 +579,7 @@ bool o2n_pack_candidate(uint64_t chunk)
 {
     Where w;
     if (!g_on || !where(chunk, true, &w) || (!w.own && g_lazy_off) || bit_get(w.bits, w.idx) ||
-        w.s->ref) {
+        w.s->ref || w.s->spill) {
         return false;
     }
     return w.s->backn < BACKOFF_GIVE_UP && now_s() >= w.s->until;
@@ -573,7 +627,7 @@ int o2n_pack_prepare(uint64_t chunk, uint64_t *hash)
         g_st.noted++;
         return 0;
     }
-    if (t - s->seen_s < O2N_PACK_COLD_SECONDS) {
+    if (t - s->seen_s < (o2n_swap_on() ? O2N_PACK_COLD_SECONDS_SWAP : O2N_PACK_COLD_SECONDS)) {
         g_st.young++;
         return 0;
     }
@@ -669,6 +723,14 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
     }
     g_st.packed_now++;
     g_st.packs++;
+    s->gen++;
+    if (g_swap_slots) {
+        if (g_ring_head - g_ring_tail < RING) {
+            g_ring[g_ring_head++ % RING] = chunk;
+        } else {
+            g_st.ring_full++;
+        }
+    }
     s->packn = (uint8_t)(s->packn < 255 ? s->packn + 1 : 255);
     s->packed_s = now_s() | 1;
     g_st.raw += CHUNK;
@@ -689,16 +751,146 @@ static uint32_t g_ph[O2N_GATE_MAX_THREADS];
 static bool g_pp[O2N_GATE_MAX_THREADS];
 static uint32_t g_npp;
 
-static void others_pause(void)
+
+/* A paused thread inside an SDK preemption-free section (its TLS word at
+   +0x100: disable count, interrupt flag). Kept paused there, it may hold a
+   lock another thread spins for with preemption off; that thread cannot be
+   descheduled, and pausing it waits for good (the menu froze, then the
+   supervisor). Pausers let such a thread go at once and try again later. */
+/* Each thread's TLS address, seen once it was paused: before pausing it
+   again, its section word tells whether the kernel has it pinned. Pausing a
+   pinned thread waits until it is let go, maybe for good. */
+#define TLS_SLOTS 64
+static Handle g_tls_h[TLS_SLOTS];
+static uint64_t g_tls_a[TLS_SLOTS];
+
+static void tls_note(Handle h, uint64_t tls)
+{
+    uint32_t free_i = TLS_SLOTS;
+    for (uint32_t i = 0; i < TLS_SLOTS; i++) {
+        Handle c = __atomic_load_n(&g_tls_h[i], __ATOMIC_ACQUIRE);
+        if (c == h) {
+            __atomic_store_n(&g_tls_a[i], tls, __ATOMIC_RELEASE);
+            return;
+        }
+        if (!c && free_i == TLS_SLOTS) {
+            free_i = i;
+        }
+    }
+    if (free_i < TLS_SLOTS) {
+        Handle z = 0;
+        if (__atomic_compare_exchange_n(&g_tls_h[free_i], &z, h, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_tls_a[free_i], tls, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static uint32_t g_pinned_skips;
+
+/* false: the thread is pinned now (section count 1..255, interrupt flag set);
+   do not pause it. */
+bool o2n_thread_may_pause(Handle h)
+{
+    /* Off: ThreadContext.tpidr is TPIDR_EL0, the SDK's thread pointer in the
+       heap, not the kernel TLS region (TPIDRRO_EL0) that holds the disable
+       count; the word read there was heap data (0xffffffff, 0x200 seen), and
+       a read of a packed chunk faulted in the exception entry (SceneLowPriority
+       crash). A pinned thread no longer stays pinned: o2n_unpin_tramp brings
+       the memory in itself. */
+    (void)h;
+    return true;
+}
+
+__attribute__((unused)) static bool thread_may_pause_tls(Handle h)
+{
+    for (uint32_t i = 0; i < TLS_SLOTS; i++) {
+        if (__atomic_load_n(&g_tls_h[i], __ATOMIC_ACQUIRE) == h) {
+            uint64_t a = __atomic_load_n(&g_tls_a[i], __ATOMIC_ACQUIRE);
+            if (!a) {
+                return true;
+            }
+            uint32_t w = *(const volatile uint32_t *)(uintptr_t)(a + 0x100);
+            uint32_t count = w & 0xffffu, flag = w >> 16;
+            if (count && count <= 0xffu && flag) {
+                __atomic_add_fetch(&g_pinned_skips, 1, __ATOMIC_RELAXED);
+                return false;
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+void o2n_thread_tls_note(Handle h, uint64_t tls)
+{
+    if (tls) {
+        tls_note(h, tls);
+    }
+}
+
+bool o2n_thread_in_section(Handle h)
+{
+    (void)h;
+    return false; /* off: see o2n_thread_may_pause */
+}
+
+__attribute__((unused)) static bool thread_in_section_tls(Handle h)
+{
+    ThreadContext ctx;
+    if (R_FAILED(svcGetThreadContext3(&ctx, h)) || !ctx.tpidr) {
+        return false;
+    }
+    tls_note(h, ctx.tpidr);
+    /* The low half is the disable count. Some threads keep 0xffffffff there
+       for good (not the SDK use of the word): not a section. */
+    uint32_t w = *(const volatile uint32_t *)(uintptr_t)(ctx.tpidr + 0x100);
+    uint32_t count = w & 0xffffu;
+    if (count == 0 || count > 0xffu) {
+        return false; /* real counts are small; 0x200, 0xffff seen kept for good */
+    }
+    /* A real section lasts microseconds: a thread found in one at 3 pauses in a
+       row uses the word otherwise, and is not waited for. */
+    static Handle s_last;
+    static uint32_t s_seen;
+    if (h == s_last) {
+        if (++s_seen >= 3) {
+            return false;
+        }
+    } else {
+        s_last = h;
+        s_seen = 1;
+    }
+    return true;
+}
+
+static void others_resume(void);
+static uint32_t g_section_backoffs;
+
+static bool others_pause(void)
 {
     u64 self = 0;
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
     g_npp = o2n_gate_threads(g_ph, O2N_GATE_MAX_THREADS);
     for (uint32_t i = 0; i < g_npp; i++) {
         u64 tid = 0;
-        g_pp[i] = !(R_SUCCEEDED(svcGetThreadId(&tid, g_ph[i])) && tid == self) &&
-                  R_SUCCEEDED(svcSetThreadActivity(g_ph[i], ThreadActivity_Paused));
+        bool me = R_SUCCEEDED(svcGetThreadId(&tid, g_ph[i])) && tid == self;
+        if (!me && !o2n_thread_may_pause(g_ph[i])) {
+            g_npp = i;
+            others_resume();
+            g_section_backoffs++;
+            return false;
+        }
+        g_pp[i] = !me && R_SUCCEEDED(svcSetThreadActivity(g_ph[i], ThreadActivity_Paused));
+        if (g_pp[i] && o2n_thread_in_section(g_ph[i])) {
+            /* Everyone paused so far goes again; the restore tries later. */
+            g_npp = i + 1;
+            others_resume();
+            g_section_backoffs++;
+            return false;
+        }
     }
+    return true;
 }
 
 static void others_resume(void)
@@ -746,7 +938,90 @@ static uint64_t alias_find(void)
     return 0;
 }
 
-static uint32_t restore(uint64_t chunk, bool fault)
+/* ---- the swap file's reads (o2n/swap.h). The read lock is taken before
+   the pack lock, never while holding it, and is held from the request to
+   the unpack, so the reader's buffer stays the asker's. */
+static uint32_t g_rlock;
+
+static inline void rlock(void)
+{
+    for (uint32_t i = 0; __atomic_exchange_n(&g_rlock, 1, __ATOMIC_ACQUIRE); i++) {
+        svcSleepThread(i < 4 ? 0 : 50000);
+    }
+}
+
+static inline void runlock(void)
+{
+    __atomic_store_n(&g_rlock, 0, __ATOMIC_RELEASE);
+}
+
+/* Read locked: slot1's data into g_o2n_swap_rbuf. 0 when it is there. */
+static int32_t swap_read(uint32_t slot1, uint32_t len)
+{
+    return o2n_swap_read_fp(slot1 - 1, (len + 511u) & ~511u);
+}
+
+/* ---- the spill's side (swap.c) */
+
+bool o2n_pack_spill_take(uint8_t *buf, uint32_t *len, uint32_t *slot, uint64_t *chunk,
+                         uint32_t *gen)
+{
+    if (!__atomic_load_n(&g_swap_slots, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    lock();
+    while (g_ring_tail != g_ring_head) {
+        uint64_t c = g_ring[g_ring_tail % RING];
+        Where w;
+        if (!where(c, false, &w) || !bit_get(w.bits, w.idx) || !w.s->ref || w.s->spill) {
+            g_ring_tail++;
+            continue;
+        }
+        uint32_t sl = swap_alloc();
+        if (!sl) {
+            break; /* the file is full: the chunk stays in the store, and in the ring */
+        }
+        g_ring_tail++;
+        const uint8_t *src = blob(w.s->ref);
+        uint32_t n = w.s->len;
+        for (uint32_t k = 0; k < n; k++) {
+            buf[k] = src[k];
+        }
+        for (uint32_t k = n; k < ((n + 511u) & ~511u); k++) {
+            buf[k] = 0;
+        }
+        *len = n;
+        *slot = sl - 1;
+        *chunk = c;
+        *gen = w.s->gen;
+        unlock();
+        return true;
+    }
+    unlock();
+    return false;
+}
+
+void o2n_pack_spill_done(uint64_t chunk, uint32_t gen, uint32_t slot, bool written)
+{
+    Where w;
+    lock();
+    if (written && where(chunk, false, &w) && bit_get(w.bits, w.idx) && w.s->gen == gen &&
+        w.s->ref && !w.s->spill) {
+        units_free(w.s->ref, w.s->len);
+        w.s->ref = 0;
+        w.s->spill = slot + 1;
+        g_st.spilled_now++;
+        g_st.spills++;
+    } else {
+        swap_free(slot + 1);
+        if (!written) {
+            g_st.spill_failed++;
+        }
+    }
+    unlock();
+}
+
+static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
 {
     O2nCommit *c = &g_o2n_commit;
     Where w;
@@ -756,17 +1031,60 @@ static uint32_t restore(uint64_t chunk, bool fault)
     Slot *s = w.s;
     uint32_t rc = 0;
     bool paused = false;
+    uint32_t have = 0, have_gen = 0; /* the slot + 1 in the read buffer, and its commit */
     for (uint32_t tries = 0;; tries++) {
         lock();
         if (!bit_get(w.bits, w.idx)) {
             unlock();
+            if (have) {
+                runlock();
+            }
             return 0;
+        }
+        if (s->spill != have || (have && s->gen != have_gen)) {
+            /* In the swap file (or moved there since): read it first, without the pack
+               lock, so the reader may run while others restore from the store. */
+            uint32_t sp = s->spill, len = s->len, gen = s->gen;
+            unlock();
+            if (have) {
+                runlock();
+                have = 0;
+            }
+            if (sp) {
+                rlock();
+                if (swap_read(sp, len)) {
+                    runlock();
+                    g_st.swap_failed++;
+                    g_st.restore_failed++;
+                    return 0xfffeu;
+                }
+                have = sp;
+                have_gen = gen;
+            }
+            continue;
         }
         /* Not while a reclaim pass has the game paused (its resume would
            undo ours, ours its): the pass lock, then the game's threads. */
+        if (quiet) {
+            /* The thread is in an SDK preemption-free section (restore_safe): pausing
+               the others could wait for good on one pinned behind a lock this thread
+               holds (the kernel pauses a pinned thread only once it is let go). The
+               chunk is mapped and aliased away one SVC apart, the game running. */
+            rc = o2n_commit_svc_map(chunk, CHUNK);
+            if (!rc) {
+                g_quiet_restores++;
+                break;
+            }
+            unlock();
+        } else {
         o2n_pause_lock();
         u64 t0 = armGetSystemTick();
-        others_pause();
+        if (!others_pause()) {
+            o2n_pause_unlock();
+            unlock();
+            svcSleepThread(1000000ull);
+            continue;
+        }
         rc = o2n_commit_svc_map(chunk, CHUNK);
         if (!rc) {
             paused = true;
@@ -776,8 +1094,12 @@ static uint32_t restore(uint64_t chunk, bool fault)
         others_resume();
         o2n_pause_unlock();
         unlock();
+        }
         if (!o2n_commit_rc_waits(rc) || tries >= O2N_COMMIT_OOM_TRIES) {
             g_st.restore_failed++;
+            if (have) {
+                runlock();
+            }
             return rc;
         }
         __atomic_store_n(&c->oom_want, 1, __ATOMIC_RELEASE);
@@ -812,7 +1134,7 @@ static uint32_t restore(uint64_t chunk, bool fault)
     if (!alias) {
         g_st.alias_failed++;
     }
-    int32_t got = lz_dec(blob(s->ref), s->len, dst, CHUNK);
+    int32_t got = lz_dec(have ? g_o2n_swap_rbuf : blob(s->ref), s->len, dst, CHUNK);
     if (alias) {
         svcUnmapMemory((void *)(uintptr_t)g_tmp, (void *)(uintptr_t)chunk, CHUNK);
     }
@@ -823,7 +1145,14 @@ static uint32_t restore(uint64_t chunk, bool fault)
     if (got != (int32_t)CHUNK) {
         g_st.restore_failed++;
     }
-    units_free(s->ref, s->len);
+    if (s->spill) {
+        swap_free(s->spill);
+        s->spill = 0;
+        g_st.spilled_now--;
+        g_st.swap_backs++;
+    } else {
+        units_free(s->ref, s->len);
+    }
     s->ref = 0;
     s->seen_s = 0;
     s->back_s = now_s() | 1;
@@ -848,7 +1177,13 @@ static uint32_t restore(uint64_t chunk, bool fault)
         g_st.gave_up++;
     }
     s->until = now_s() + (30u << (n < 4 ? n - 1 : 3));
+    if (quiet) {
+        s->backn = 255; /* touched in a preemption-free section: never packed again */
+    }
     unlock();
+    if (have) {
+        runlock();
+    }
     return got == (int32_t)CHUNK ? 0 : 0xffffu;
 }
 
@@ -865,6 +1200,35 @@ static uint32_t restore(uint64_t chunk, bool fault)
 extern uint64_t g_o2n_unpin_count;
 static uint32_t g_pinned_retry;
 
+/* Chunks a pinned thread faulted on, for the supervisor to restore
+   (o2n_pack_pinned_tick). A thread in an SDK preemption-free section that
+   touches a packed chunk is pinned at every try: it could never restore the
+   chunk itself, and spun in the exception entry for good (the menu froze with
+   the lazy heap packed: game logic stopped in o2n_unpin_tramp, sound and
+   frames went on). */
+#define PIN_REQS 16u
+static uint64_t g_pin_req[PIN_REQS];
+static uint32_t g_pin_reqs, g_pin_done, g_pin_full;
+
+static void pin_request(uint64_t chunk)
+{
+    for (uint32_t i = 0; i < PIN_REQS; i++) {
+        uint64_t v = __atomic_load_n(&g_pin_req[i], __ATOMIC_ACQUIRE);
+        if (v == chunk) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < PIN_REQS; i++) {
+        uint64_t z = 0;
+        if (__atomic_compare_exchange_n(&g_pin_req[i], &z, chunk, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_fetch_add(&g_pin_reqs, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_fetch_add(&g_pin_full, 1, __ATOMIC_RELAXED);
+}
+
 static uint32_t restore_safe(uint64_t chunk, bool fault)
 {
     volatile uint16_t *t = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
@@ -873,16 +1237,62 @@ static uint32_t restore_safe(uint64_t chunk, bool fault)
     if (t[1]) {
         t[0] = saved;
         g_pinned_retry++;
+        pin_request(chunk & ~(uint64_t)(CHUNK - 1));
         return 0;
     }
-    uint32_t rc = restore(chunk & ~(uint64_t)(CHUNK - 1), fault);
+    uint32_t rc = restore(chunk & ~(uint64_t)(CHUNK - 1), fault, saved != 0);
     t[0] = saved;
     return rc;
+}
+
+/* The supervisor's tick: the chunks pinned threads wait for. */
+void o2n_pack_pinned_tick(void)
+{
+    for (uint32_t i = 0; i < PIN_REQS; i++) {
+        uint64_t chunk = __atomic_load_n(&g_pin_req[i], __ATOMIC_ACQUIRE);
+        if (!chunk) {
+            continue;
+        }
+        (void)restore(chunk, false, false);
+        __atomic_store_n(&g_pin_req[i], 0, __ATOMIC_RELEASE);
+        g_pin_done++;
+    }
+}
+
+void o2n_pack_pinned_counts(uint32_t *reqs, uint32_t *done, uint32_t *full)
+{
+    *reqs = __atomic_load_n(&g_pin_reqs, __ATOMIC_RELAXED);
+    *done = g_pin_done;
+    *full = __atomic_load_n(&g_pin_full, __ATOMIC_RELAXED);
 }
 
 uint32_t o2n_pack_fault(uint64_t chunk)
 {
     return restore_safe(chunk, true);
+}
+
+/* From o2n_unpin_tramp (commit_asm.s): a thread that faulted inside an SDK
+   preemption-free section, now unpinned and out of the exception. Its
+   disable count is cleared while the memory comes in (so the SVCs below are
+   allowed), then set back; the access is retried after. Packed chunks
+   (either space) come back; plain lazy chunks are mapped. */
+static uint32_t g_section_faults;
+void o2n_pack_section_fault(uint64_t far)
+{
+    __atomic_add_fetch(&g_section_faults, 1, __ATOMIC_RELAXED);
+    uint64_t chunk = far & ~(uint64_t)(CHUNK - 1);
+    volatile uint16_t *t = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
+    uint16_t saved = t[0];
+    t[0] = 0;
+    if (t[1]) {
+        t[0] = saved;
+        return;
+    }
+    (void)restore(chunk, true, saved != 0); /* 0 at once when the chunk is not packed */
+    if (o2n_commit_inside(&g_o2n_commit, chunk)) {
+        (void)o2n_commit_range(&g_o2n_commit, chunk, CHUNK);
+    }
+    t[0] = saved;
 }
 
 uint32_t o2n_pack_own_fault(uint64_t chunk)
@@ -945,7 +1355,13 @@ static uint32_t discard_one(uint64_t chunk)
     }
     lock();
     if (bit_get(w.bits, w.idx)) {
-        units_free(w.s->ref, w.s->len);
+        if (w.s->spill) {
+            swap_free(w.s->spill);
+            w.s->spill = 0;
+            g_st.spilled_now--;
+        } else {
+            units_free(w.s->ref, w.s->len);
+        }
         w.s->ref = 0;
         w.s->seen_s = 0;
         w.s->back_s = now_s() | 1;
@@ -980,7 +1396,8 @@ void o2n_pack_crash_note(const char *name, uint64_t addr)
     O2N_ERR("  pack: %s 0x%lx (%s chunk 0x%lx): %s; packed %u times, last %ld s ago; came back "
             "%u times, last %ld s ago; read for packing %ld s ago (now %u s)",
             name, (unsigned long)addr, w.own ? "own" : "lazy",
-            (unsigned long)(addr & ~(uint64_t)(CHUNK - 1)), packed ? "PACKED NOW" : "mapped",
+            (unsigned long)(addr & ~(uint64_t)(CHUNK - 1)),
+            packed ? (s->spill ? "PACKED NOW, in the swap file" : "PACKED NOW") : "mapped",
             s->packn, s->packed_s ? (long)(now - s->packed_s) : -1L, s->backn,
             s->back_s ? (long)(now - s->back_s) : -1L, s->seen_s ? (long)(now - s->seen_s) : -1L,
             now);
@@ -1042,12 +1459,29 @@ void o2n_pack_log(bool final)
              (unsigned long)g_st.alias_moves, (unsigned long)g_tmp,
              (unsigned long)g_st.page_failed, (unsigned long)g_st.unreadable,
              (unsigned long)g_st.not_plain);
+    if (g_swap_slots) {
+        uint64_t rd, rms, rmax, wr, wf;
+        o2n_swap_counts(&rd, &rms, &rmax, &wr, &wf);
+        O2N_INFO("memory swap: %lu MiB of packed chunks in the swap file now (%lu of %u slots); "
+                 "%lu moved there in all, %lu came back from it (%lu reads, %lu ms in all, the "
+                 "longest %lu us); %lu writes, %lu failed; %lu reads failed; %lu commits the "
+                 "spill queue had no room for",
+                 (unsigned long)((g_st.spilled_now * CHUNK) >> 20),
+                 (unsigned long)g_st.spilled_now, g_swap_slots, (unsigned long)g_st.spills,
+                 (unsigned long)g_st.swap_backs, (unsigned long)rd, (unsigned long)rms,
+                 (unsigned long)rmax, (unsigned long)wr, (unsigned long)(wf + g_st.spill_failed),
+                 (unsigned long)g_st.swap_failed, (unsigned long)g_st.ring_full);
+    }
     O2N_INFO("memory packing:   restores kept the game paused %lu ms in all; %u restores put "
              "off for a pinned thread, %lu pinned threads let go at the entry; %lu dropped by "
              "zero fills, %lu by unmaps",
              (unsigned long)(armTicksToNs(g_st.held_ticks) / 1000000ull), (unsigned)g_pinned_retry,
              (unsigned long)__atomic_load_n(&g_o2n_unpin_count, __ATOMIC_RELAXED),
              (unsigned long)g_drop_zf, (unsigned long)(g_st.discards - g_drop_zf));
+    O2N_INFO("memory packing:   pinned threads asked the supervisor for %u chunks, %u restored "
+             "for them, %u asks with the queue full",
+             __atomic_load_n(&g_pin_reqs, __ATOMIC_RELAXED), g_pin_done,
+             __atomic_load_n(&g_pin_full, __ATOMIC_RELAXED));
 }
 
 void o2n_pack_log_stage(uint64_t ns, uint64_t scanned, uint64_t read, uint32_t ready,
@@ -1115,4 +1549,23 @@ void o2n_pack_locks(uint32_t *lock, uint32_t *pausing, uint32_t *droppers)
 void o2n_pack_pause_end(void)
 {
     __atomic_store_n(&g_pausing, 0, __ATOMIC_SEQ_CST);
+}
+
+/* The counters the stall snapshot writes (boot.c o2n_wd_snapshot), read
+   without a lock: the log may be stuck when they are wanted. */
+int o2n_pack_snap_counts(char *out, unsigned size)
+{
+    return snprintf(out, size,
+                    "pack: faults %lu, restore failed %lu, packs %lu, packed now %lu MiB; swap backs "
+                    "%lu, swap failed %lu, spilled now %lu; unpins %lu, restores put off for a "
+                    "pinned thread %u, pinned asks %u, done %u, full %u, quiet restores %u, section backoffs %u, pass aborts %u, pinned skips %u, section faults %u; pack lock %u, read lock %u\n",
+                    (unsigned long)g_st.faults, (unsigned long)g_st.restore_failed,
+                    (unsigned long)g_st.packs, (unsigned long)(g_st.packed_now >> 20),
+                    (unsigned long)g_st.swap_backs, (unsigned long)g_st.swap_failed,
+                    (unsigned long)g_st.spilled_now,
+                    (unsigned long)__atomic_load_n(&g_o2n_unpin_count, __ATOMIC_RELAXED),
+                    g_pinned_retry, __atomic_load_n(&g_pin_reqs, __ATOMIC_RELAXED), g_pin_done,
+                    __atomic_load_n(&g_pin_full, __ATOMIC_RELAXED), g_quiet_restores, g_section_backoffs, __atomic_load_n(&g_section_aborts, __ATOMIC_RELAXED), __atomic_load_n(&g_pinned_skips, __ATOMIC_RELAXED), __atomic_load_n(&g_section_faults, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_lock, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_rlock, __ATOMIC_RELAXED));
 }

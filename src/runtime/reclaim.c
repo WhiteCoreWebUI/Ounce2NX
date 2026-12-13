@@ -18,11 +18,15 @@
 #include "o2n/loader.h"
 #include "o2n/pack.h"
 #include "o2n/reclaim.h"
+#include "o2n/swap.h"
+extern uint32_t g_section_aborts;
 
 /* A pass runs when less than this is free in the process. The NVN service
    keeps 128 MiB free for the game's own heap when it maps GPU memory
    (GPU_MAP_HEADROOM), so this leaves room for GPU memory on top. */
-#define RECLAIM_BELOW (512ull << 20)
+/* With swap (o2n/swap.h) more is kept free: the GPU pools cannot wait for a pass (a mesh draw over
+   pages a pool found no room for faulted the GPU with 200 MiB free). */
+#define RECLAIM_BELOW (o2n_swap_on() ? (768ull << 20) : (512ull << 20))
 /* At most this much per pass, and passes at least this far apart (ns). */
 #define RECLAIM_MAX_PASS (512ull << 20)
 #define RECLAIM_EVERY_NS (2000ull * 1000000ull)
@@ -44,7 +48,7 @@
 #define RECLAIM_BG_GAP_NS (25ull * 1000000ull)
 /* Below this free, the supervisor's pass runs as before: at the supervisor's
    priority and with the long pauses. */
-#define RECLAIM_URGENT (256ull << 20)
+#define RECLAIM_URGENT (o2n_swap_on() ? (384ull << 20) : (256ull << 20))
 /* A pass for a failed map wants at least this much on top. */
 #define RECLAIM_OOM_WANT (128ull << 20)
 /* The short spacing below RECLAIM_URGENT only after a pass that gave back
@@ -735,16 +739,36 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
     o2n_pause_lock();
     u64 t0 = armGetSystemTick();
+    bool sect = false;
     for (uint32_t i = 0; i < n; i++) {
         u64 tid = 0;
         paused[i] = false;
+        if (sect) {
+            continue;
+        }
         if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
             g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
             ok = false;
             continue;
         }
+        if (!o2n_thread_may_pause(handles[i])) {
+            g_section_aborts++;
+            ok = false;
+            sect = true;
+            continue;
+        }
         Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
         paused[i] = R_SUCCEEDED(rc);
+        if (paused[i] && o2n_thread_in_section(handles[i])) {
+            /* In an SDK preemption-free section (pack.c o2n_thread_in_section): let it
+               go, pause no more, and leave this pass for later. */
+            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
+            paused[i] = false;
+            g_section_aborts++;
+            ok = false;
+            sect = true;
+            continue;
+        }
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue; /* a closed handle: the thread exited */
         }
@@ -857,10 +881,12 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
    at most a pause, PACK_PREP_NS of reading before it; a stage packs at most
    PACK_MAX_PASS and stops after PACK_STAGE_NS (run 31: a stage with no
    bound ran 25 s, the game slowed down and the status lines stopped). */
-#define PACK_BATCH 48
+uint32_t g_section_aborts; /* pauses left: a thread was in a preemption-free section */
+#define PACK_BATCH 96 /* o2n-local: array size; 48 a pause, 96 when urgent (g_pack_lim) */
 #define PACK_PREP_NS (6ull * 1000000ull)
 #define PACK_STAGE_NS (300ull * 1000000ull)
-#define PACK_MAX_PASS (96ull << 20)
+#define PACK_URGENT_LEFT (256ull << 20)
+#define PACK_MAX_PASS (o2n_swap_on() ? (192ull << 20) : (96ull << 20))
 static uint64_t g_pack_cursor;
 static uint64_t g_pack_own_cursor;
 static uint64_t g_pack_read;
@@ -870,13 +896,17 @@ static uint32_t g_pack_turn; /* lazy and own batches take turns */
 static struct {
     uint64_t addr, hash;
 } g_pack_cand[PACK_BATCH];
+/* o2n-local: under PACK_URGENT_LEFT free a pause takes twice the chunks and reading time
+   (docked, the game reached the forest before 200 MiB were packed and ran out). */
+static uint32_t g_pack_lim = 48;
+static uint64_t g_pack_prep_ns = PACK_PREP_NS;
 
 static uint32_t pack_pick(uint64_t *scanned, uint64_t total)
 {
     const O2nCommit *c = &g_o2n_commit;
     uint32_t n = 0;
     u64 t0 = armGetSystemTick();
-    while (n < PACK_BATCH && *scanned < total) {
+    while (n < g_pack_lim && *scanned < total) {
         uint64_t idx = g_pack_cursor < total ? g_pack_cursor : 0;
         g_pack_cursor = idx + 1;
         (*scanned)++;
@@ -896,7 +926,7 @@ static uint32_t pack_pick(uint64_t *scanned, uint64_t total)
             g_pack_full = true;
             break;
         }
-        if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+        if (armTicksToNs(armGetSystemTick() - t0) >= g_pack_prep_ns) {
             break;
         }
     }
@@ -914,7 +944,7 @@ static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total)
                       ? g_pack_own_cursor
                       : g_own_lo;
     uint64_t wraps = 0;
-    while (n < PACK_BATCH && *scanned < total && wraps < 2 && !g_pack_full) {
+    while (n < g_pack_lim && *scanned < total && wraps < 2 && !g_pack_full) {
         if (at >= g_own_hi) {
             at = g_own_lo;
             wraps++;
@@ -934,7 +964,7 @@ static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total)
         uint64_t c = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
         bool early = false;
         for (; c + OWN_CHUNK <= bend; c += OWN_CHUNK) {
-            if (n >= PACK_BATCH || g_pack_full) {
+            if (n >= g_pack_lim || g_pack_full) {
                 early = true;
                 break;
             }
@@ -955,14 +985,14 @@ static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total)
                 g_pack_full = true;
                 break;
             }
-            if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+            if (armTicksToNs(armGetSystemTick() - t0) >= g_pack_prep_ns) {
                 c += OWN_CHUNK;
                 early = true;
                 break;
             }
         }
         at = early && c < bend ? c : bend;
-        if (armTicksToNs(armGetSystemTick() - t0) >= PACK_PREP_NS) {
+        if (armTicksToNs(armGetSystemTick() - t0) >= g_pack_prep_ns) {
             break;
         }
     }
@@ -989,15 +1019,35 @@ static bool pack_batch(uint32_t n, uint64_t *got)
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
     o2n_pause_lock();
     u64 t0 = armGetSystemTick();
+    bool sect = false;
     for (uint32_t i = 0; i < nt; i++) {
         u64 tid = 0;
         paused[i] = false;
+        if (sect) {
+            continue;
+        }
         if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
             ok = false;
             continue;
         }
+        if (!o2n_thread_may_pause(handles[i])) {
+            g_section_aborts++;
+            ok = false;
+            sect = true;
+            continue;
+        }
         Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
         paused[i] = R_SUCCEEDED(rc);
+        if (paused[i] && o2n_thread_in_section(handles[i])) {
+            /* In an SDK preemption-free section (pack.c o2n_thread_in_section): let it
+               go, pause no more, and leave this pass for later. */
+            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
+            paused[i] = false;
+            g_section_aborts++;
+            ok = false;
+            sect = true;
+            continue;
+        }
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue;
         }
@@ -1056,6 +1106,7 @@ static bool pack_batch(uint32_t n, uint64_t *got)
 }
 
 #define PACK_OWN_BELOW (1024ull << 20)
+#define PACK_OWN_BELOW_SWAP (1536ull << 20)
 
 static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *stopped)
 {
@@ -1076,7 +1127,10 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
     /* The game's own memory only below PACK_OWN_BELOW free (run 49 test:
        with both packed from 2 GiB free the game's logic froze in the menu;
        run 44, own memory only below 1 GiB, did not). */
-    bool own_stage = g_pack_own && free_bytes() < PACK_OWN_BELOW && own_spans();
+    /* With swap the packed chunks leave the process: from more free on. */
+    bool own_stage = g_pack_own &&
+                     free_bytes() < (o2n_swap_on() ? PACK_OWN_BELOW_SWAP : PACK_OWN_BELOW) &&
+                     own_spans();
     g_spans_for_pack = false;
     /* memory_pack = own: no lazy turns, and no stage without own memory. */
     bool lazy_stage = o2n_pack_lazy_on();
@@ -1094,11 +1148,18 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
     while (got < want && scanned < total && !g_pack_full &&
            resource_left() > RECLAIM_RESOURCE_SPARE &&
            armTicksToNs(armGetSystemTick() - t0) < PACK_STAGE_NS) {
-        bool low = have_prio &&
+        /* Short of memory, the reading keeps the supervisor's priority: at the
+           lowest one it starved while the game loaded (2711 chunks read in a
+           stage at first, 215 at the stall), the moment packing was needed. */
+        bool urgent = resource_left() < PACK_URGENT_LEFT;
+        g_pack_lim = urgent ? 96u : 48u;
+        g_pack_prep_ns = urgent ? 2u * PACK_PREP_NS : PACK_PREP_NS;
+        bool low = have_prio && !urgent &&
                    R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_SCAN_PRIORITY));
         bool wide = have_mask && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3,
                                                                   RECLAIM_SCAN_CORES));
-        bool own = own_stage && (!lazy_stage || (g_pack_turn++ & 1));
+        uint32_t turn = g_pack_turn++;
+        bool own = own_stage && (!lazy_stage || (turn & 1));
         uint32_t n = own ? pack_pick_own(&scanned, total) : pack_pick(&scanned, total);
         if (wide) {
             svcSetThreadCoreMask(CUR_THREAD_HANDLE, -3, mask);
@@ -1191,6 +1252,10 @@ static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
     }
     /* Then packing: unused chunks kept compressed (o2n/pack.h). */
     if (!stopped && got < want && o2n_pack_on()) {
+        /* o2n-local: EVT162 off. On 4 GB with swap the supervisor alone packed half as
+           much (495 vs 996 MiB in the same Kokiri run; 4 of 156 MiB asked a stage) and
+           the game stalled at 0 MiB. The service packs itself again, as in EVT161. */
+#if 0
         if (service) {
             /* The supervisor packs it (g_pack_ask). */
             uint64_t asked = want - got;
@@ -1199,6 +1264,9 @@ static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
             }
             g_pack_asks++;
         } else if (!failed && quiet_now(&g_pack_quiet_until)) {
+#else
+        if ((service || !failed) && quiet_now(&g_pack_quiet_until)) {
+#endif
             g_pack_skips++;
         } else {
             uint64_t asked = want - got;
@@ -1253,15 +1321,22 @@ static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
    that reached the scene stable. */
 #define PACK_EARLY (1024ull << 20)
 #define PACK_EARLY_EVERY_NS (2000ull * 1000000ull)
+/* With swap (o2n/swap.h): from 1.5 GiB free, every 500 ms, with memory_pack = own (with the
+   lazy heap included these passes froze the menu; from 512 MiB the store found no room left
+   for what it packed once a save loaded). */
+#define PACK_EARLY_SWAP (1536ull << 20)
+#define PACK_EARLY_EVERY_SWAP_NS (500ull * 1000000ull)
 static u64 g_pack_early_last;
 
 static void pack_early(uint64_t left)
 {
-    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() || left >= PACK_EARLY) {
+    if (!g_ready || !g_o2n_commit.enabled || !o2n_pack_on() ||
+        left >= (o2n_swap_on() ? PACK_EARLY_SWAP : PACK_EARLY)) {
         return;
     }
     u64 now = armGetSystemTick();
-    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) < PACK_EARLY_EVERY_NS) {
+    if (g_pack_early_last && armTicksToNs(now - g_pack_early_last) <
+                                 (o2n_swap_on() ? PACK_EARLY_EVERY_SWAP_NS : PACK_EARLY_EVERY_NS)) {
         return;
     }
     if (quiet_now(&g_pack_quiet_until)) {
@@ -1285,7 +1360,7 @@ static void pack_early(uint64_t left)
 /* The packing stage a graphics service pass left (g_pack_ask), on the
    supervisor: whatever the free memory reads (the GPU's headroom is what
    was short). */
-static void pack_asked(void)
+__attribute__((unused)) static void pack_asked(void) /* o2n-local: EVT162 off */
 {
     if (!__atomic_load_n(&g_pack_ask, __ATOMIC_ACQUIRE) || !g_ready ||
         !g_o2n_commit.enabled || !o2n_pack_on()) {
@@ -1383,6 +1458,8 @@ static void reserve_tick(bool oom, uint64_t *left, uint32_t frame)
 
 void o2n_reclaim_tick(void)
 {
+    o2n_pack_pinned_tick();
+    o2n_swap_spill();
     u64 t = armGetSystemTick();
     if (!g_heap_sampled || armTicksToNs(t - g_heap_sampled) >= HEAP_SAMPLE_NS) {
         g_heap_sampled = t;
@@ -1406,10 +1483,12 @@ void o2n_reclaim_tick(void)
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
     reserve_tick(oom, &left, frame);
+#if 0 /* o2n-local: EVT162 off (see pass) */
     if (!oom) {
         pack_asked();
         left = free_bytes();
     }
+#endif
     if (!oom && left >= RECLAIM_BELOW) {
         pack_early(left);
     }

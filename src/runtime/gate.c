@@ -325,6 +325,27 @@ void o2n_gate_reset(void)
 
 static uint64_t raw_info(uint32_t id);
 
+/* The runtime's own use (its heap, image and set-up) before the game's
+   modules are loaded: UsedMemorySize and UsedNonSystemMemorySize then. With
+   lazy memory it is left out of the used and total memory the game is told
+   (lazy_info), so the game sees what it uses itself, as on a Switch 2 where
+   there is no runtime; total minus used, which games size their heap from,
+   stays the same. A title that checks its code and data against a budget at
+   boot (one compared UsedNonSystemMemorySize, 294 MiB with the runtime's 176
+   in it, against 137 MiB) stops otherwise. Not reset with the gate. */
+static uint64_t g_own_used7, g_own_used22;
+
+void o2n_gate_note_own_use(void)
+{
+    g_own_used7 = raw_info(7);
+    g_own_used22 = raw_info(22);
+}
+
+static uint64_t less_own(uint64_t v, uint64_t own)
+{
+    return v > own ? v - own : 0;
+}
+
 void o2n_gate_lazy_setup(uint64_t base, uint64_t cap, uint64_t heap, uint64_t alias)
 {
     g_o2n_gate.lazy_base = base;
@@ -744,16 +765,17 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         v = g->lazy_cap;
         break;
     case 6: /* TotalMemorySize */
-        v = g->lazy_used7 + g->lazy_heap;
+        v = less_own(g->lazy_used7 + g->lazy_heap, g_own_used7);
         break;
     case 21: /* TotalNonSystemMemorySize */
-        v = g->lazy_used22 + g->lazy_heap;
+        v = less_own(g->lazy_used22 + g->lazy_heap, g_own_used22);
         break;
     case 7:    /* UsedMemorySize */
     case 22: { /* UsedNonSystemMemorySize */
         uint64_t raw = raw_info(id), mapped = o2n_commit_bytes(&g_o2n_commit);
         v = (raw > mapped ? raw - mapped : 0) + HEAP_HEADROOM +
             __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE);
+        v = less_own(v, id == 7 ? g_own_used7 : g_own_used22);
         break;
     }
     default:

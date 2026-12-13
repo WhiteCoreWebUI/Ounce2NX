@@ -231,6 +231,8 @@ bool o2n_ipc_kbd_config_fix(uint8_t *cfg, uint64_t size, O2nKbdFix *f);
 /* Milliseconds since boot, for the uptime on am message lines. NULL, the
    default and the host's: no uptime. */
 void o2n_ipc_set_clock(uint64_t (*ms)(void));
+/* o2n-local: answer am's operation / performance mode as handheld / normal. */
+void o2n_ipc_set_report_handheld(bool on);
 
 /* Called with the game's new focus state (1 in focus, 2 out of focus, 3 in
    the background) each time it asks and the answer changed. NULL, the

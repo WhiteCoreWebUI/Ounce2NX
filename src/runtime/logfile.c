@@ -75,8 +75,9 @@ void o2n_logfile_pump(void)
     uint64_t dropped = o2n_log_dropped();
     if (dropped != g_dropped_seen) {
         char line[96];
-        int n = snprintf(line, sizeof(line), "E log ring overflow: %llu lines dropped so far",
-                         (unsigned long long)dropped);
+        int n = snprintf(line, sizeof(line),
+                         "E log ring overflow: %llu lines dropped so far (%llu never committed)",
+                         (unsigned long long)dropped, (unsigned long long)o2n_log_stuck_skipped());
         sink(NULL, line, (size_t)n);
         g_dropped_seen = dropped;
     }

@@ -190,6 +190,8 @@ __wrap___libnx_exception_entry:
     stp     x2, x3, [x4, #0x58]
     ldr     w2, [x1, #F_PSTATE]
     str     w2, [x4, #0x68]
+    ldr     x2, [x1, #F_FAR]
+    str     x2, [x4, #0xb8]         /* the fault address: the tramp maps it */
     adrp    x5, g_o2n_unpin_count
     add     x5, x5, :lo12:g_o2n_unpin_count
     atomic_inc x5
@@ -789,7 +791,68 @@ o2n_unpin_tramp:
     stp     x13, x14, [x0, #0x90]
     stp     x15, x16, [x0, #0xa0]
     str     x17, [x0, #0xb0]
+    stp     x0, x18, [sp, #-0x10]!
     svc     #0x36                   /* SynchronizePreemptionState: unpinned */
+    /* A fault taken with the disable count set pins the thread again, so
+       retrying the access would loop here for good (719426 unpins at an
+       intro freeze). The memory is brought in now, out of the exception
+       and unpinned, on the thread's stack with every SIMD register kept;
+       the retry at the trap then finds it mapped. */
+    ldr     x0, [sp]
+    /* On a stack of the slot's own (16 KiB): the game thread's may be small,
+       and the restore may read the swap file through fsp-srv. */
+    mov     x9, sp
+    adrp    x10, g_o2n_unpin_slots
+    add     x10, x10, :lo12:g_o2n_unpin_slots
+    sub     x11, x0, x10
+    mov     x12, #UNPIN_SLOT
+    udiv    x11, x11, x12
+    add     x11, x11, #1
+    lsl     x11, x11, #14
+    adrp    x10, g_o2n_tramp_stacks
+    add     x10, x10, :lo12:g_o2n_tramp_stacks
+    add     x10, x10, x11
+    mov     sp, x10
+    str     x9, [sp, #-0x10]!
+    sub     sp, sp, #0x200
+    stp     q0, q1, [sp, #0x000]
+    stp     q2, q3, [sp, #0x020]
+    stp     q4, q5, [sp, #0x040]
+    stp     q6, q7, [sp, #0x060]
+    stp     q8, q9, [sp, #0x080]
+    stp     q10, q11, [sp, #0x0a0]
+    stp     q12, q13, [sp, #0x0c0]
+    stp     q14, q15, [sp, #0x0e0]
+    stp     q16, q17, [sp, #0x100]
+    stp     q18, q19, [sp, #0x120]
+    stp     q20, q21, [sp, #0x140]
+    stp     q22, q23, [sp, #0x160]
+    stp     q24, q25, [sp, #0x180]
+    stp     q26, q27, [sp, #0x1a0]
+    stp     q28, q29, [sp, #0x1c0]
+    stp     q30, q31, [sp, #0x1e0]
+    ldr     x0, [x0, #0xb8]
+    bl      o2n_pack_section_fault
+    ldp     q0, q1, [sp, #0x000]
+    ldp     q2, q3, [sp, #0x020]
+    ldp     q4, q5, [sp, #0x040]
+    ldp     q6, q7, [sp, #0x060]
+    ldp     q8, q9, [sp, #0x080]
+    ldp     q10, q11, [sp, #0x0a0]
+    ldp     q12, q13, [sp, #0x0c0]
+    ldp     q14, q15, [sp, #0x0e0]
+    ldp     q16, q17, [sp, #0x100]
+    ldp     q18, q19, [sp, #0x120]
+    ldp     q20, q21, [sp, #0x140]
+    ldp     q22, q23, [sp, #0x160]
+    ldp     q24, q25, [sp, #0x180]
+    ldp     q26, q27, [sp, #0x1a0]
+    ldp     q28, q29, [sp, #0x1c0]
+    ldp     q30, q31, [sp, #0x1e0]
+    add     sp, sp, #0x200
+    ldr     x9, [sp], #0x10
+    mov     sp, x9
+    ldp     x0, x18, [sp], #0x10
 o2n_unpin_trap:
     .inst   0x00000000              /* udf: back to the entry */
     .size   o2n_unpin_tramp, . - o2n_unpin_tramp
@@ -799,6 +862,10 @@ o2n_unpin_trap:
     .global g_o2n_unpin_slots
 g_o2n_unpin_slots:
     .space  UNPIN_SLOTS * UNPIN_SLOT
+    .balign 16
+    .global g_o2n_tramp_stacks
+g_o2n_tramp_stacks:
+    .space  UNPIN_SLOTS * 16384
     .global g_o2n_unpin_count
     .balign 8
 g_o2n_unpin_count:

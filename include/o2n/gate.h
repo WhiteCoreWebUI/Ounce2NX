@@ -191,6 +191,9 @@ extern O2nGatePhys g_o2n_gate_phys;
 void o2n_gate_phys_status(bool final);
 
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
+/* Boot, before the game's modules are loaded: notes the runtime's own used
+   memory, which lazy memory leaves out of what the game is told (gate.c). */
+void o2n_gate_note_own_use(void);
 void o2n_gate_lazy_setup(uint64_t base, uint64_t cap, uint64_t heap, uint64_t alias);
 
 /* Records the first stop and signals the supervisor. Safe on any thread. */

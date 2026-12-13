@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include "o2n/boot.h"
 
 #include <switch.h>
@@ -15,6 +16,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/dump.h"
 #include "o2n/gate.h"
+#include "o2n/swap.h"
 #include "o2n/gamelog.h"
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
@@ -893,6 +895,139 @@ static void sup_wd_thread(Handle h, const char *who, bool chain)
     }
 }
 
+/* The watchdog's report into a buffer and a file of its own (o2n/swap.h): the
+   supervisor's watchdog thread is not started (the game uses every thread), and
+   a stuck supervisor writes neither stall reports nor the log file. */
+static char g_snap[48 * 1024];
+static size_t g_snap_n;
+
+static void snapf(const char *fmt, ...)
+{
+    if (g_snap_n >= sizeof(g_snap) - 1) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_snap + g_snap_n, sizeof(g_snap) - g_snap_n, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        g_snap_n += (size_t)n;
+        if (g_snap_n > sizeof(g_snap) - 1) {
+            g_snap_n = sizeof(g_snap) - 1;
+        }
+    }
+}
+
+/* The thread's TLS word at +0x100 (the SDK's preemption disable count and
+   interrupt flag), through its TLS address in the kernel's thread context. */
+static uint32_t tls_word(uint64_t tls)
+{
+    if (!tls || !o2n_gate_readable(tls + 0x100, 4)) {
+        return 0xffffffffu;
+    }
+    return *(const volatile uint32_t *)(uintptr_t)(tls + 0x100);
+}
+
+/* Each thread's registers first, every thread running again before anything
+   is described: describing an address may take a lock a paused thread holds
+   (the first snapshot that described while paused hung the graphics thread). */
+#define SNAP_MAX (O2N_GATE_MAX_THREADS + 1)
+static ThreadContext g_snap_ctx[SNAP_MAX];
+static u64 g_snap_tid[SNAP_MAX];
+static Result g_snap_rc[SNAP_MAX], g_snap_prc[SNAP_MAX];
+
+static void snap_take(uint32_t i, Handle h)
+{
+    g_snap_tid[i] = 0;
+    svcGetThreadId(&g_snap_tid[i], h);
+    if (!o2n_thread_may_pause(h)) {
+        g_snap_prc[i] = 0xdead; /* pinned: not paused */
+        g_snap_rc[i] = 0xdead;
+        return;
+    }
+    g_snap_prc[i] = svcSetThreadActivity(h, ThreadActivity_Paused);
+    g_snap_rc[i] = svcGetThreadContext3(&g_snap_ctx[i], h);
+    if (R_SUCCEEDED(g_snap_prc[i])) {
+        svcSetThreadActivity(h, ThreadActivity_Runnable);
+    }
+    if (R_SUCCEEDED(g_snap_rc[i])) {
+        o2n_thread_tls_note(h, g_snap_ctx[i].tpidr);
+    }
+}
+
+static void snap_write(uint32_t i, const char *who)
+{
+    char pc[48], lr[48], fr[48];
+    const ThreadContext *ctx = &g_snap_ctx[i];
+    if (R_FAILED(g_snap_rc[i])) {
+        snapf("%s thread %lu: registers not read (pause 0x%x, context 0x%x)\n", who,
+              (unsigned long)g_snap_tid[i], g_snap_prc[i], g_snap_rc[i]);
+        return;
+    }
+    o2n_gate_describe(ctx->pc.x, pc, sizeof(pc));
+    o2n_gate_describe(ctx->lr, lr, sizeof(lr));
+    snapf("%s thread %lu: pc %s lr %s sp 0x%lx x0 0x%lx x1 0x%lx x2 0x%lx x3 0x%lx x19 0x%lx "
+          "TLS+0x100 0x%x%s\n",
+          who, (unsigned long)g_snap_tid[i], pc, lr, (unsigned long)ctx->sp,
+          (unsigned long)ctx->cpu_gprs[0].x, (unsigned long)ctx->cpu_gprs[1].x,
+          (unsigned long)ctx->cpu_gprs[2].x, (unsigned long)ctx->cpu_gprs[3].x,
+          (unsigned long)ctx->cpu_gprs[19].x, (unsigned)tls_word(ctx->tpidr),
+          R_SUCCEEDED(g_snap_prc[i]) ? "" : " (paused already)");
+    uint64_t fp = ctx->fp;
+    snapf("   ");
+    for (int k = 0; k < 16 && fp && !(fp & 7) && o2n_gate_readable(fp, 16); k++) {
+        const volatile uint64_t *f = (const volatile uint64_t *)(uintptr_t)fp;
+        uint64_t ret = f[1], up = f[0];
+        o2n_gate_describe(ret, fr, sizeof(fr));
+        snapf(" %s", fr);
+        if (up <= fp) {
+            break;
+        }
+        fp = up;
+    }
+    snapf("\n");
+}
+
+void o2n_wd_snapshot(uint64_t stall_ms)
+{
+    g_snap_n = 0;
+    uint32_t pl = 0, pausing = 0, droppers = 0;
+    o2n_pack_locks(&pl, &pausing, &droppers);
+    {
+        /* First the counters alone, no thread paused: if a pause below hangs,
+           this much is on the SD. */
+        char pc[640];
+        int k = o2n_pack_snap_counts(pc, sizeof(pc));
+        if (k > 0) {
+            o2n_swap_write_text("/switch/ounce2nx/stall-snapshot.txt", pc, (size_t)k);
+        }
+    }
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
+    snap_take(0, envGetMainThreadHandle());
+    for (uint32_t i = 0; i < n && i + 1 < SNAP_MAX; i++) {
+        snap_take(i + 1, handles[i]);
+    }
+    snapf("stall snapshot: no frame for %lu ms (frame %u); supervisor step \"%s\", beat %lu; "
+          "pause lock %s, pack lock %u, pack pausing %u, shader drops %u\n",
+          (unsigned long)stall_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+          g_sup_step, (unsigned long)__atomic_load_n(&g_sup_beat, __ATOMIC_RELAXED),
+          o2n_pause_lock_taken() ? "taken" : "free", pl, pausing, droppers);
+    {
+        char pc[640];
+        if (o2n_pack_snap_counts(pc, sizeof(pc)) > 0) {
+            snapf("%s", pc);
+        }
+    }
+    snap_write(0, "supervisor");
+    for (uint32_t i = 0; i < n && i + 1 < SNAP_MAX; i++) {
+        snap_write(i + 1, "game");
+    }
+    o2n_swap_write_text("/switch/ounce2nx/stall-snapshot.txt", g_snap, g_snap_n);
+    O2N_ERR("stall snapshot: %lu bytes written to sdmc:/switch/ounce2nx/stall-snapshot.txt",
+            (unsigned long)g_snap_n);
+}
+
 static void sup_wd_main(void *arg)
 {
     (void)arg;
@@ -1658,6 +1793,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     const O2nModuleLayout *last = &g_b.lay.mod[g_b.lay.count - 1];
     uint64_t modules_end = last->offset + last->size;
+    o2n_gate_note_own_use();
     log_memory("before load");
     o2n_logfile_pump();
 
@@ -2520,6 +2656,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (gi->memory_pack_own) {
             o2n_pack_lazy_off();
         }
+        if (gi->memory_swap_bad_line) {
+            O2N_ERR("game.ini line %u: memory_swap must be MiB up to 4095; no swap",
+                    gi->memory_swap_bad_line);
+        } else {
+            o2n_swap_set(gi->memory_swap_mib);
+        }
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
@@ -2601,6 +2743,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     boot_step("SaltyNX and the clocks");
     o2n_saltynx_find();
     handheld_clocks(gi);   /* needs sm, which closes below */
+    o2n_ipc_set_report_handheld(gi->report_handheld);
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
     boost_threads(); /* needs sm too */
     boot_step("closing the launcher's applet");

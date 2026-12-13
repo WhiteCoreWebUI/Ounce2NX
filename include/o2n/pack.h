@@ -71,6 +71,9 @@ uint32_t o2n_pack_unmap_ahead(uint64_t addr, uint64_t size);
    earlier read is compressed into the store. 1 with *hash set if it is
    ready to pack, 0 if not now, -1 if the store refused room (stop). */
 #define O2N_PACK_COLD_SECONDS 5u
+/* With the swap file (o2n/swap.h) chunks go cold sooner: a scene load outran
+   the packing at 5 s (most chunks were not cold yet when memory ran out). */
+#define O2N_PACK_COLD_SECONDS_SWAP 3u
 int o2n_pack_prepare(uint64_t chunk, uint64_t *hash);
 /* With the game paused: if the chunk still hashes to hash, packs it (marks,
    unmaps). True if it is packed now. Otherwise its prepared data is freed. */
@@ -101,3 +104,17 @@ void o2n_pack_crash_note(const char *name, uint64_t addr);
 /* One reclaim pass's packing stage (rate-limited). */
 void o2n_pack_log_stage(uint64_t ns, uint64_t scanned, uint64_t read, uint32_t ready,
                         uint64_t packed_bytes, uint32_t pauses, bool store_full);
+
+/* Restores the chunks pinned threads faulted on (the supervisor's tick). */
+void o2n_pack_pinned_tick(void);
+void o2n_pack_pinned_counts(uint32_t *reqs, uint32_t *done, uint32_t *full);
+
+/* Counters for the stall snapshot (no lock). */
+int o2n_pack_snap_counts(char *out, unsigned size);
+
+#include <switch.h>
+/* A paused thread inside an SDK preemption-free section (pack.c). */
+bool o2n_thread_in_section(Handle h);
+/* false: the thread is pinned by the kernel now; pausing it could wait for good. */
+bool o2n_thread_may_pause(Handle h);
+void o2n_thread_tls_note(Handle h, uint64_t tls);

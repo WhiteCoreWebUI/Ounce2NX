@@ -56,7 +56,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->video_capture = false;
 }
 
-const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT] = {2048, 1024, 512, 256};
+const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT] = {2048, 1024, 512, 256, 128};
 
 /* "full" (0) or one of o2n_texture_sizes; false otherwise. */
 static bool parse_texture_size(const char *v, uint32_t *out)
@@ -1009,6 +1009,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->gone_line = lineno;
                 gi->gone_key = (uint32_t)gone_index(key);
             }
+        } else if (strcmp(key, "report_mode") == 0) {
+            if (strcmp(val, "handheld") == 0) {
+                gi->report_handheld = true;
+            } else if (strcmp(val, "system") == 0) {
+                gi->report_handheld = false;
+            }
         } else if (strcmp(key, "handheld_clocks") == 0) {
             static const char *const k_clk[] = {"retail", "memory_1600", "system"};
             int c = lookup(val, k_clk, 3);
@@ -1255,6 +1261,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->pool_parts_mib = (uint32_t)u;
             } else if (!gi->pool_parts_bad_line) {
                 gi->pool_parts_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_swap") == 0) {
+            if (parse_u64(val, &u) && u <= 4095) {
+                gi->memory_swap_mib = (uint32_t)u;
+            } else if (!gi->memory_swap_bad_line) {
+                gi->memory_swap_bad_line = lineno;
             }
         } else if (strcmp(key, "memory_pack") == 0) {
             static const char *const k_pk[] = {"off", "on", "own"};

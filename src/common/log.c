@@ -20,6 +20,10 @@ static Slot g_ring[RING_SLOTS];
 static uint64_t g_head;
 static uint64_t g_tail;
 static uint64_t g_dropped;
+/* Slots skipped as never committed (o2n_log_drain). */
+#define STUCK_DRAINS 20u
+static uint64_t g_stuck_tail = ~0ull, g_stuck_skipped;
+static uint32_t g_stuck_drains;
 static int g_level = O2N_LOG_INFO;
 
 static const char *const k_prefix[] = {"E ", "I ", "D ", "T "};
@@ -205,7 +209,22 @@ size_t o2n_log_drain(O2nLogSink sink, void *ctx)
                 g_tail = tail + 1;
                 continue;
             }
-            break; /* reserved but not committed yet */
+            /* Reserved but not committed yet. A writer that never commits (a thread
+               stopped inside commit) would hold every later line back for good: after
+               STUCK_DRAINS drains at the same slot it is skipped and counted. */
+            if (tail == g_stuck_tail) {
+                if (++g_stuck_drains >= STUCK_DRAINS) {
+                    __atomic_fetch_add(&g_dropped, 1, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&g_stuck_skipped, 1, __ATOMIC_RELAXED);
+                    g_tail = tail + 1;
+                    g_stuck_drains = 0;
+                    continue;
+                }
+            } else {
+                g_stuck_tail = tail;
+                g_stuck_drains = 1;
+            }
+            break;
         }
         size_t len = s->len;
         if (len > sizeof(buf)) {
@@ -225,6 +244,11 @@ size_t o2n_log_drain(O2nLogSink sink, void *ctx)
         lines++;
     }
     return lines;
+}
+
+uint64_t o2n_log_stuck_skipped(void)
+{
+    return __atomic_load_n(&g_stuck_skipped, __ATOMIC_RELAXED);
 }
 
 uint64_t o2n_log_dropped(void)

@@ -44,6 +44,7 @@
 #include "o2n/gfx.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/swap.h"
 #include "o2n/reclaim.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
@@ -86,6 +87,7 @@ static void gmem_cmd_destroy(DkCmdBuf cb)
    memory is committed: a large step is memory the game cannot have). */
 #define GPU_ARENA_MAX (512ull << 20)
 #define BIG_ALLOC (256u << 10)
+#define DK_ARENA_MIN (64u << 10)
 /* GPU local memory ("scratch") per warp that each queue reserves. A shader's
    module states what it needs (per_warp_scratch_sz: local memory per thread
    x 32, plus 0x800 call/return stack for compute); one that needs more than
@@ -504,7 +506,10 @@ static DkResult dk_alloc(void *user, size_t align, size_t size, void **out)
     if (size >= SIDE_MIN && g_side_tier >= 0 && align <= 0x10000) {
         p = side_alloc(size);
     }
-    if (!p && size >= BIG_ALLOC && align <= O2N_SLAB_PAGE) {
+    /* deko3d's allocations from DK_ARENA_MIN go to the GPU arena: 152 of 0x3e000
+       bytes (just under BIG_ALLOC) failed in a runtime heap with 28 MiB free in
+       pieces once the door to the Kokiri forest opened. */
+    if (!p && size >= DK_ARENA_MIN && align <= O2N_SLAB_PAGE) {
         p = arena_alloc(align, size);
     }
     if (!p) {
@@ -9851,6 +9856,8 @@ static bool mcull_ready(void)
     return true;
 }
 
+static uint64_t g_mcull_four; /* checks with the position taken as the whole 4-word vertex */
+
 /* The counters' slot of mesh shader key. */
 static uint32_t mcull_slot(uint64_t key)
 {
@@ -9889,6 +9896,20 @@ static void mesh_cull(DkCmdBuf cb, const NvnProgHost *p, const NvnShader *ms, Dk
                       bool gpu_n, uint32_t n, DkBufExtents vtx, DkBufExtents idx, bool indexed)
 {
     const NvnMeshInfo *mi = &p->mi;
+    /* Header not read (the code was given back: the prekey, shaders.prekey) but
+       4 words a vertex in the pack: a mesh shader writes all four position
+       words, so the vertex is its position (no point size, no attribute).
+       Kokiri forest: d4171cf9adf0504b and e8c667282ba7bd9b, half the mesh draws,
+       were left unchecked this way and kept their NaN slivers. */
+    NvnMeshInfo four;
+    if (!mi->sph_words && mi->words == 4u) {
+        four = *mi;
+        four.sph_words = 4u;
+        four.pos_word = 0u;
+        four.pos_all = true;
+        mi = &four;
+        g_mcull_four++;
+    }
     if (!mi->sph_words || mi->sph_words != mi->words || !mi->pos_all ||
         mi->pos_word + 4u > mi->words) {
         /* Its position's words are not known (the code was given back
@@ -20800,6 +20821,16 @@ void o2n_nvn_idle(void)
                   &copied);
     GUARD_END(&g);
     g_ovl.stall_presents++;
+    {
+        /* Once a run, 12 s into a stop: where the supervisor and the game's
+           threads are (o2n/swap.h o2n_wd_snapshot), since a stuck supervisor
+           reports nothing. */
+        static bool snapped;
+        if (!snapped && since >= 12000000000ull) {
+            snapped = true;
+            o2n_wd_snapshot(since / 1000000ull);
+        }
+    }
     if (g_ovl.stall_presents <= 3 || (g_ovl.stall_presents & (g_ovl.stall_presents - 1)) == 0) {
         O2N_INFO("NVN: no present from the game for %lu ms (frame %lu): its last picture was "
                  "presented again with the stall banner (%lu stall presents so far)",

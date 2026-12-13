@@ -1570,6 +1570,11 @@ static void (*g_focus_hook)(int focus);
 static uint32_t g_am_lines;
 static int g_focus = -1;
 static int g_op_mode = -1, g_perf_mode = -1;
+static bool g_report_hh;
+void o2n_ipc_set_report_handheld(bool on)
+{
+    g_report_hh = on;
+}
 
 int o2n_ipc_operation_mode(void)
 {
@@ -1645,6 +1650,19 @@ static void am_note(const O2nIpcCall *c, const O2nIpcMsg *resp)
            when it changes. The game picks its render sizes by them. */
         bool op = c->req.cmd == 5;
         int v = op ? resp->payload[0] : (int)o2n_rd32(resp->payload);
+        if (g_report_hh && v != 0) {
+            /* The payload is the game's TLS message, read after this returns. */
+            uint8_t *pl = (uint8_t *)(uintptr_t)resp->payload;
+            if (op) {
+                pl[0] = 0;
+            } else {
+                o2n_wr32(pl, 0);
+            }
+            if (__atomic_fetch_add(&g_am_lines, 1, __ATOMIC_RELAXED) < AM_LINES) {
+                O2N_INFO("am: report_mode = handheld: %s %d answered as 0", op ? "operation mode" : "performance mode", v);
+            }
+            v = 0;
+        }
         if (v != __atomic_exchange_n(op ? &g_op_mode : &g_perf_mode, v, __ATOMIC_RELAXED) &&
             __atomic_fetch_add(&g_am_lines, 1, __ATOMIC_RELAXED) < AM_LINES) {
             O2N_INFO("am: %s %d (%s) at uptime %lu ms", op ? "operation mode" : "performance mode",
