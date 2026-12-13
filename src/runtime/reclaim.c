@@ -1303,9 +1303,16 @@ static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
     }
     /* Then packing: unused chunks kept compressed (o2n/pack.h). */
     if (!stopped && got < want && o2n_pack_on()) {
+        /* o2n-local: EVT162 off (again after the EVT164 merge). On 4 GB with swap the
+           supervisor's stages packed 0-10 MiB of 50-90 asked in Kokiri (350-400 MiB packed in
+           all, about 1 GiB with the service packing) and memory stayed at 0. */
+#if 0
         if (service) {
             pack_ask(want - got); /* the supervisor packs it */
         } else if (!failed && quiet_now(&g_pack_quiet_until)) {
+#else
+        if ((service || !failed) && quiet_now(&g_pack_quiet_until)) {
+#endif
             g_pack_skips++;
         } else {
             uint64_t asked = want - got;
@@ -1403,7 +1410,7 @@ static void pack_early(uint64_t left)
    below PACK_HURRY. Below PACK_SELF also with nothing asked: a pass of the
    supervisor's own comes only every 2 s when the last one gave less than
    RECLAIM_NOW_WORTH. */
-static void pack_asked(void)
+__attribute__((unused)) static void pack_asked(void) /* o2n-local: EVT162 off */
 {
     const uint64_t left = free_bytes();
     const bool due = g_pack_last_got >= PACK_WORTH ||
@@ -1533,10 +1540,12 @@ void o2n_reclaim_tick(void)
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
     reserve_tick(oom, &left, frame);
+#if 0 /* o2n-local: EVT162 off (see pass) */
     if (!oom) {
         pack_asked();
         left = free_bytes();
     }
+#endif
     if (!oom && left >= RECLAIM_BELOW) {
         pack_early(left);
     }
