@@ -3548,8 +3548,20 @@ static void gb_status(void)
    which then read zero there: white and black flicker, spikes. A packed chunk
    comes back with its data when the CPU touches it or a GPU block maps it
    (gpu_commit_room). */
-#define O2N_CUT_PACK 1
+#define O2N_CUT_PACK 0
+/* o2n-local: packing them was too slow for a scene load (Kokiri: 488 MiB cut,
+   none given back, 0 MiB free for 40 s). Instead the drop waits CUT_DELAY_NS
+   (cut_drop): the textures the game places over those levels mostly come with
+   the load, and a texture's own block keeps its chunks from the drop. Below
+   CUT_DELAY_LOW free it drops at once, as before. */
+#define O2N_CUT_DELAY 1
+#if O2N_CUT_DELAY
+static uint32_t g_cut_pend_head, g_cut_pend_n; /* cut_drop queue (service thread) */
+static uint64_t g_cut_delayed, g_cut_stale, g_cut_early;
+#endif
+#if O2N_CUT_PACK
 static uint64_t g_cut_kept; /* bytes of left-out levels kept for packing */
+#endif
 
 static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
                                 uint64_t buf_room);
@@ -5115,7 +5127,7 @@ static void shader_seen(uint64_t addr, uint64_t size)
 static uint64_t g_cut_tex, g_cut_bytes, g_cut_given;
 static uint32_t g_cut_refused, g_cut_over;
 
-static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
+static void cut_drop_now(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
 {
     const O2nCommit *c = &g_o2n_commit;
     uint64_t a = (uint64_t)(uintptr_t)h->cpu + off;
@@ -5631,6 +5643,12 @@ static void cut_log(void)
              (unsigned long)(__atomic_load_n(&g_cut_given, __ATOMIC_RELAXED) >> 20),
              __atomic_load_n(&g_cut_refused, __ATOMIC_RELAXED), g_cut_over, g_fine_blocks,
              (unsigned long)(g_fine_bytes >> 20));
+#if O2N_CUT_DELAY
+    O2N_INFO("memory:   texture_size drops (o2n-local): %lu waited, %lu given back early (memory "
+             "short), %lu left (texture finalized or pool gone), %u waiting now",
+             (unsigned long)g_cut_delayed, (unsigned long)g_cut_early,
+             (unsigned long)g_cut_stale, g_cut_pend_n);
+#endif
 }
 
 static void top_log(void)
@@ -5827,6 +5845,90 @@ static void vp_seen(uint32_t w, uint32_t h)
              w == g_rt_w && h == g_rt_h ? "" : " (sizes differ)");
 }
 
+#if O2N_CUT_DELAY
+/* o2n-local: drops waiting (service thread only). An entry goes only while
+   its texture is the same one, not finalized, and its pool the same. */
+#define CUT_DELAY_NS (8ull * 1000000000ull)
+#define CUT_DELAY_LOW (384ull << 20)
+#define CUT_PENDING_MAX 8192u
+typedef struct {
+    const NvnTexHost *tex;
+    NvnPoolHost *pool;
+    uint64_t off, lead, at;
+    uint32_t slot, tex_gen, pool_serial;
+} CutPending;
+static CutPending g_cut_pend[CUT_PENDING_MAX];
+
+static uint64_t cut_free_now(void)
+{
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    return total > used ? total - used : 0;
+}
+
+/* Drops the entries that waited long enough, or all of them when memory is
+   short. */
+static void cut_pending_tick(void)
+{
+    if (!g_cut_pend_n) {
+        return;
+    }
+    uint64_t now = armTicksToNs(armGetSystemTick());
+    bool low = cut_free_now() < CUT_DELAY_LOW;
+    while (g_cut_pend_n) {
+        CutPending *e = &g_cut_pend[g_cut_pend_head];
+        if (!low && now - e->at < CUT_DELAY_NS) {
+            break;
+        }
+        g_cut_pend_head = (g_cut_pend_head + 1) % CUT_PENDING_MAX;
+        g_cut_pend_n--;
+        const NvnTexHost *t = e->tex;
+        if (!t->used || t->fini || !t->cut || t->gen != e->tex_gen || !e->pool->used ||
+            e->pool->serial != e->pool_serial) {
+            g_cut_stale++;
+            continue;
+        }
+        if (low && now - e->at < CUT_DELAY_NS) {
+            g_cut_early++;
+        }
+        cut_drop_now(e->slot, e->pool, e->off, e->lead);
+    }
+}
+
+static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead,
+                     const NvnTexHost *tex)
+{
+    static bool said;
+    if (!said) {
+        said = true;
+        O2N_INFO("NVN: levels left out (texture_size) are given back %u s after their texture's "
+                 "image is made (at once below %u MiB free), so textures placed over them first "
+                 "keep their data (o2n-local)",
+                 (unsigned)(CUT_DELAY_NS / 1000000000ull), (unsigned)(CUT_DELAY_LOW >> 20));
+    }
+    if (g_cut_pend_n == CUT_PENDING_MAX) {
+        cut_pending_tick();
+    }
+    if (g_cut_pend_n == CUT_PENDING_MAX || cut_free_now() < CUT_DELAY_LOW) {
+        cut_pending_tick();
+        cut_drop_now(slot, h, off, lead);
+        return;
+    }
+    CutPending *e = &g_cut_pend[(g_cut_pend_head + g_cut_pend_n) % CUT_PENDING_MAX];
+    e->tex = tex;
+    e->pool = h;
+    e->off = off;
+    e->lead = lead;
+    e->at = armTicksToNs(armGetSystemTick());
+    e->slot = slot;
+    e->tex_gen = tex->gen;
+    e->pool_serial = h->serial;
+    g_cut_pend_n++;
+    g_cut_delayed++;
+}
+#endif
+
 /* A texture with levels left out has its image: what they held goes. */
 static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uint64_t lead)
 {
@@ -5835,7 +5937,11 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     }
     __atomic_add_fetch(&g_cut_tex, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_cut_bytes, lead, __ATOMIC_RELAXED);
-    cut_drop(h->pool, ph, off, lead);
+#if O2N_CUT_DELAY
+    cut_drop(h->pool, ph, off, lead, h);
+#else
+    cut_drop_now(h->pool, ph, off, lead);
+#endif
 }
 
 static uint32_t tex_init(NvnCall *c)
@@ -20955,6 +21061,9 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx)
     bisect_tick(w->presents);
     g_sc_nimg = w->nimg;
     fp_present(qslot);
+#if O2N_CUT_DELAY
+    cut_pending_tick(); /* o2n-local */
+#endif
     ts_poll();
     o2n_saltynx_present();
     pass_present(w->presents);
