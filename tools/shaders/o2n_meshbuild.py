@@ -1,6 +1,7 @@
 """Builds the Switch 1 form of NVN2 mesh shaders (tools/shaders/o2n_mesh.py) from their translation.
 
 usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
+                        [--direct-task] [--fast] [--flat-raw]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -17,6 +18,16 @@ per-primitive outputs gets none: its draws stay unindexed (o2n_mesh.py).
 
 --direct-out: the mesh shaders' bodies store their vertices and indices in the buffers themselves
 (o2n_mesh.py, direct output). Only the compute shaders change: no other shader, nor the runtime.
+
+--direct-task: the same for the task shaders' payloads (o2n_mesh.py, direct payload).
+
+--fast: the mesh and task compute shaders are compiled for latency (uam --o2n-fast, and
+o2n_mesh.pure_flush in their text): the same results sooner. Some take more registers (Ocarina of Time's
+most used task shader 72 for 60, so 7 warps a partition for 8), which the shorter code more than pays for.
+
+--flat-raw: their loads through the raw-address table with one rare branch (o2n_mesh.flat_raw), which
+lets several be on their way at once. These need a runtime whose table has the chunk index
+(include/o2n/gmem.h, o2n_gmem_index; Zelda, EVT172): with an older one their raw loads fault.
 """
 import concurrent.futures as cf
 import json
@@ -28,10 +39,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_mesh as om  # noqa: E402
 
 
-def compile_one(uam, out, name, text, stage):
+def compile_one(uam, out, name, text, stage, fast=False):
     g = os.path.join(out, "glsl", name + ".glsl")
     open(g, "w").write(text)
-    r = subprocess.run([uam, "-s", stage, "-o", os.path.join(out, "dksh", name + ".dksh"), g],
+    r = subprocess.run([uam] + (["--o2n-fast"] if fast else []) +
+                       ["-s", stage, "-o", os.path.join(out, "dksh", name + ".dksh"), g],
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise ValueError("uam (%s): %s" % (stage, (r.stdout + r.stderr).strip().replace("\n", " | ")[:400]))
@@ -42,7 +54,7 @@ def vs_meta(key):
     return {"key": key, "stage": "vs", "cbufs": [], "sbufs": [], "textures": [], "images": []}
 
 
-def build(uam, gdir, out, j, indexed=False, direct=False):
+def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -57,13 +69,13 @@ def build(uam, gdir, out, j, indexed=False, direct=False):
     if any(b.get("binding", 0) >= own for b in meta.get("sbufs", [])):
         raise ValueError("a storage buffer of the game's at binding %d or above" % own)
     if task:
-        compile_one(uam, out, k, om.wrap_task(src, i), "comp")
+        compile_one(uam, out, k, om.wrap_task(src, i, direct_task, fast, flat), "comp", fast)
         meta["stage"] = "cs"
         meta["task"] = True
         json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
         return
     vk = om.vs_key(k)
-    compile_one(uam, out, k, om.wrap_compute(src, i, direct), "comp")
+    compile_one(uam, out, k, om.wrap_compute(src, i, direct, fast, flat), "comp", fast)
     compile_one(uam, out, vk, om.vertex_shader(i), "vert")
     if indexed and i["verts"] == 3 and not i["primitive"]:
         ik = om.vsi_key(k)
@@ -77,8 +89,9 @@ def build(uam, gdir, out, j, indexed=False, direct=False):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ("--indexed-vs", "--direct-out")]
-    indexed, direct = "--indexed-vs" in sys.argv[1:], "--direct-out" in sys.argv[1:]
+    names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw")
+    args = [a for a in sys.argv[1:] if a not in names]
+    indexed, direct, direct_task, fast, flat = (a in sys.argv[1:] for a in names)
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
@@ -86,7 +99,7 @@ def main():
     ok, failed = 0, []
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct)) for j in jobs]
+        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()

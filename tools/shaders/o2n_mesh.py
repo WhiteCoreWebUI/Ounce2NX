@@ -84,6 +84,19 @@ shifts without branches (short_shifts). All 496 of Ocarina of Time's mesh shader
 memory in the two forms direct_out takes; another shader keeps the older wrapper.
 The order of the stores to one address (cleared, then the body's, then an unused primitive's) is the
 program's: a workgroup of 32 threads is one warp, and a barrier stands between the steps.
+
+Direct payload (wrap_task(direct=True), o2n_meshbuild.py --direct-task): the same for a task shader of
+at most 32 threads. Its payload's words are zeroed in the payload buffer, 16 bytes a store, and the
+body's stores go there; shared memory keeps two words, the mesh workgroups the task launches and where
+they begin. No barrier stands between the zeroing and the body's stores (one warp issues its stores in
+the program's order), and a task that launches nothing also writes its payload, which no one reads. With
+gpu_mesh_task_args one atomic does what three did one after the other: task parameter 7 then holds the
+finished workgroups in its low TASK_DONE_BITS and the mesh workgroups reserved above them, so the
+workgroup that finds itself the last knows the sum; parameter 12 gets the sum too. The buffers hold
+what the older wrapper gives: the runtime does not know the difference.
+
+pure_flush (fast=True, o2n_meshbuild.py --fast): the translator's denormal flushes written as mix(), for
+uam --o2n-fast.
 """
 import re
 import struct
@@ -98,6 +111,9 @@ SB_TPAY, SB_TMAP = 11, 12  # a task-fed mesh shader's: the tasks' payloads, each
 SB_TARGS = 12  # a task shader's: the mesh parameter block, for gpu_mesh_task_args
 TASK_COUNT_AT = 4  # the payload header word that holds the mesh workgroups a task launches
 TASK_MAX_LAUNCH = 1024  # more from one task are taken as this many
+# Bits of task parameter 7 that count the finished workgroups in wrap_task_direct: for at most 1024 of them
+# (the runtime's MESH_TASK_MAX is 256), whose launches (TASK_MAX_LAUNCH each) fit the other 21.
+TASK_DONE_BITS = 11
 SPH = 0x80
 
 
@@ -207,9 +223,10 @@ def task_memory(i):
     return [0, INPUT, out, count], count + 16
 
 
-def wrap_task(glsl, i):
+def wrap_task(glsl, i, direct=False, fast=False, flat=False):
     """The translated task shader with the wrapper's main (module docstring): its workgroup's number
-    set, the body, then its payload and launched mesh workgroups written out."""
+    set, the body, then its payload and launched mesh workgroups written out. direct: the body stores
+    its payload itself, when it has the form for it. fast: pure_flush. flat: flat_raw."""
     lay, size = task_memory(i)
     m = _SHARED.search(glsl)
     if not m:
@@ -219,7 +236,13 @@ def wrap_task(glsl, i):
         raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
     if len(_MAIN.findall(glsl)) != 1:
         raise ValueError("not one main() in the translated body")
-    body = bound_loops(compact_raw(_MAIN.sub("void o2n_task_body()", glsl)))
+    body = bound_loops(raw_body(_MAIN.sub("void o2n_task_body()", glsl), flat))
+    if fast:
+        body = pure_flush(body)[0]
+    if direct:
+        changed, _why = task_direct(short_shifts(body)[0], i)
+        if changed is not None:
+            return wrap_task_direct(changed, i)
     threads, pw = i["threads"], i["payload"] // 4
     out, base_at = lay[2] >> 2, (lay[3] >> 2) + 2
     return body + f"""
@@ -299,6 +322,195 @@ void main()
             o2n_ta[12] = 0u;
             memoryBarrierBuffer();
         }}
+    }}
+}}
+"""
+
+
+# The denormal flush the translator writes around a compare's inputs, (abs(X) < 1.17549435E-38 ? 0.0 : X),
+# as a select the compiler (uam --o2n-fast) sees through: it becomes the compare's own flush bit, where
+# the conditional expression becomes a branch. Same value for every X, NaN included.
+_PF_HEAD = "(abs("
+_PF_TAIL = " < 1.17549435E-38 ? 0.0 : "
+
+
+def pure_flush(glsl):
+    """(the text with its denormal flushes written as mix(), how many)."""
+    out, at, count = [], 0, 0
+    while True:
+        s = glsl.find(_PF_HEAD, at)
+        if s < 0:
+            return "".join(out) + glsl[at:], count
+        e, depth = s + len(_PF_HEAD), 1
+        while depth and e < len(glsl):
+            depth += (glsl[e] == "(") - (glsl[e] == ")")
+            e += 1
+        x = glsl[s + len(_PF_HEAD):e - 1]
+        whole = _PF_HEAD + x + ")" + _PF_TAIL + x + ")"
+        if glsl.startswith(whole, s):
+            out.append(glsl[at:s] + "mix(%s, 0.0, abs(%s) < 1.17549435E-38)" % (pure_flush(x)[0], pure_flush(x)[0]))
+            at = s + len(whole)
+            count += 1
+        else:
+            out.append(glsl[at:s + len(_PF_HEAD)])
+            at = s + len(_PF_HEAD)
+
+
+# A task shader's stores to its output area: the header's count, words at constant places, and one of a
+# list at <temporary> + <constant>.
+_TD_STORE = re.compile(r"^(\s*)shared_memory\[(.+?)\] = (.*);$")
+_TD_AT = re.compile(r"^int\(uint\((.+) \+ (0x[0-9A-Fa-f]+|\d+)\) >> 2\)$")
+
+
+def task_direct(body, i):
+    """(the translated task body with its payload stores going to the payload buffer, None), or
+    (None, why not): module docstring, direct payload."""
+    lay, _size = task_memory(i)
+    out, pw = lay[2] >> 2, i["payload"] // 4
+    if i["threads"] > BLOCK:
+        return None, "%d threads a workgroup" % i["threads"]
+    res = []
+    for l in body.split("\n"):
+        if "shared_memory[" not in l or l.startswith("shared "):
+            res.append(l)
+            continue
+        m = _TD_STORE.match(l)
+        head, at, text = (m[1], m[2], m[3]) if m else ("", "", l)
+        text = re.sub(r"\bshared_memory\[0\]", "o2n_group", text)
+        if "shared_memory[" in text or "shared_memory[" in at:
+            return None, "shared memory read as %s" % l.strip()[:80]
+        if not m:
+            res.append(text)
+            continue
+        if _DO_CONST.fullmatch(at):
+            w = int(at, 0) - out
+            if not 0 <= w < pw:
+                return None, "a word stored at %s" % at
+            res.append("%s%s(%du, %s);" % (head, "o2n_count" if w == TASK_COUNT_AT // 4 else "o2n_word", w, text))
+            continue
+        a = _TD_AT.match(at)
+        if not a or int(a[2], 0) < (out + 4) * 4:
+            return None, "a word stored at %s" % at
+        res.append("%so2n_item((uint(%s + %s) >> 2) - %du, %s);" % (head, a[1], a[2], out, text))
+    return "\n".join(res), None
+
+
+def wrap_task_direct(body, i):
+    """The wrapper of a body task_direct changed."""
+    pw, threads = i["payload"] // 4, i["threads"]
+    wide = 4 if pw % 4 == 0 else 1  # words a zeroing store writes: the payloads are pw words apart
+    clear = []
+    for a in range(0, pw // wide, threads):
+        left = pw // wide - a
+        clear.append("%so2n_tpay%s[z + lid + %du] = %s;\n" % (
+            "if (lid < %du) " % left if left < threads else "", "4" if wide == 4 else "", a,
+            "uvec4(0u)" if wide == 4 else "0u"))
+    decl = f"""// Ounce2NX direct payload (tools/shaders/o2n_mesh.py): where the body's payload words go.
+shared uint o2n_launch;
+shared uint o2n_before;
+uint o2n_group = 0u, o2n_pb = 0u;
+layout (binding = {SB_PARAM}, std430) buffer _o2n_tp {{ uint o2n_tp[]; }};
+layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};
+{f"layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_tpay4 {{ uvec4 o2n_tpay4[]; }};" if wide == 4 else ""}
+layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_tmap {{ uvec2 o2n_tmap[]; }};
+layout (binding = {SB_TARGS}, std430) buffer _o2n_ta {{ uint o2n_ta[]; }};
+
+{SHORT_SHIFTS.strip()}
+
+void o2n_word(uint w, uint v)
+{{
+    o2n_tpay[o2n_pb + w] = v;
+}}
+
+void o2n_count(uint w, uint v)
+{{
+    o2n_tpay[o2n_pb + w] = v;
+    o2n_launch = v;
+}}
+
+void o2n_item(uint w, uint v)
+{{
+    if (w < {pw}u)
+    {{
+        o2n_tpay[o2n_pb + w] = v;
+    }}
+}}"""
+    body = _SHARED.sub(lambda m: decl, body)
+    step = f"""            for (uint k = lid + {threads}u; k < n; k += {threads}u)
+            {{
+                if (base + k < p14)
+                {{
+                    o2n_tmap[base + k] = uvec2(t, k);
+                }}
+            }}
+"""
+    return body + f"""
+// Ounce2NX task wrapper (tools/shaders/o2n_mesh.py): a payload of {pw} words, direct payload.
+void main()
+{{
+    uint lid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    // All the parameters in one trip to memory.
+    uint p0 = o2n_tp[0], p1 = o2n_tp[1], p2 = o2n_tp[2], p3 = o2n_tp[3], p4 = o2n_tp[4];
+    uint p13 = o2n_tp[13], p14 = o2n_tp[14], p15 = o2n_tp[15];
+    // A dispatch of no tasks runs one workgroup (meshfix_csh.glsl): it launches nothing.
+    bool live = t < min(p3, p2);
+    uint n = 0u;
+    o2n_launch = 0u;
+    if (live)
+    {{
+        o2n_group = p0 + t;
+        o2n_pb = t * p15;
+        uint z = o2n_pb{" >> 2" if wide == 4 else ""};
+        {"        ".join(clear)}        o2n_task_body();
+    }}
+    memoryBarrierShared();
+    barrier();
+    n = live ? min(o2n_launch, {TASK_MAX_LAUNCH}u) : 0u;
+    // gpu_mesh_task_args: one atomic both reserves the mesh workgroups (bits {TASK_DONE_BITS} up) and counts
+    // the finished workgroup (the bits under), so the one that finds itself the last also knows the
+    // sum. Without it, the reservation is word 12's, as meshfix_csh.glsl reads it.
+    bool args = p1 != 0u;
+    uint room = 0u, each = 0u;
+    if (lid == 0u)
+    {{
+        if (args)
+        {{
+            room = o2n_ta[2];
+            each = o2n_ta[1];
+            atomicAdd(o2n_tp[12], n);
+        }}
+        o2n_before = atomicAdd(o2n_tp[args ? 7u : 12u], args ? (n << {TASK_DONE_BITS}) | 1u : n);
+    }}
+    memoryBarrierShared();
+    barrier();
+    uint before = o2n_before, base = args ? before >> {TASK_DONE_BITS} : before;
+    if (lid < n)
+    {{
+        if (base + lid < p14)
+        {{
+            o2n_tmap[base + lid] = uvec2(t, lid);
+        }}
+        if (n > {threads}u)
+        {{
+{step}        }}
+    }}
+    // The last workgroup to finish writes the mesh dispatch's and draw's arguments (meshfix_csh.glsl's).
+    if (args && lid == 0u && (before & {(1 << TASK_DONE_BITS) - 1}u) + 1u == max(p4, 1u))
+    {{
+        uint count = base + n;
+        uint m = min(count, room);
+        o2n_ta[0] = p13;
+        o2n_ta[3] = count;
+        o2n_ta[4] = max(m, 1u);
+        o2n_ta[5] = 1u;
+        o2n_ta[6] = 1u;
+        o2n_ta[8] = m * each;
+        o2n_ta[9] = 1u;
+        o2n_ta[10] = 0u;
+        o2n_ta[11] = 0u;
+        o2n_ta[12] = 0u;
+        memoryBarrierBuffer();
     }}
 }}
 """
@@ -530,6 +742,98 @@ def cache_raw_entry(glsl):
 def compact_raw(glsl):
     """The translated body with its raw helpers compacted (compact_raw_search, cache_raw_entry)."""
     return cache_raw_entry(compact_raw_search(glsl)[0])[0]
+
+
+# A raw helper still ends every basic block twice: at the test of the entry it keeps and at the test
+# that the address lies in an entry at all, whose two ways meet in the returned value. A Maxwell
+# shader waits at such a place for the loads before it, so a shader's raw loads went out one by one,
+# each after the data of the one before. flat_raw writes the helper with one rare branch, the search;
+# the load itself is always made: an address in no entry gets a delta that leads to 16 zero bytes
+# (the empty row 0 of the table, whose words 4 and 5 hold the table's own GPU address), so it reads
+# 0 as before. The search starts from the index of the address's 2 MiB chunk (include/o2n/gmem.h,
+# o2n_gmem_index: word 7 of row chunk & 0x1fff), which also serves a chunk with several ranges or
+# holes: mostly no step, at most the chunk's few. Without an index entry it takes all 13. Rows past
+# the last start at the highest address, so a step needs no bound. Needs a runtime with that index.
+_FR_HEAD = re.compile(r"^int (LoadMultiRaw(?:V4)?)\(int a0, int a1\)$")
+_FR_VARS = re.compile(r"\bo2n_rl(\d+)_d0\b")
+_FR_TAB = re.compile(r"\b(\w+)\.data\[temp_\d+ \* 8 \+ 5\];$")
+_FR_LOAD = {
+    "LoadMultiRaw": re.compile(r"^        return int\(o2nGlobalLoad\(uvec2\(uint\(temp_\d+\), uint\(temp_\d+ \+ \(temp_\d+ \? 1 : 0\)\)\)\)\);$"),
+    "LoadMultiRawV4": re.compile(r"^        temp_\d+ = uintBitsToFloat\(o2nGlobalVector4\(uvec2\(uint\(temp_\d+\), uint\(temp_\d+ \+ \(temp_\d+ \? 1 : 0\)\)\), "
+                                 r"gmem_vec\[0\], gmem_vec\[1\], gmem_vec\[2\]\)\);$"),
+}
+_FR_BODY = """    uint o2n_a0 = uint(a0), o2n_a1 = uint(a1);
+    if (!((RL_s1 < o2n_a1 || RL_s1 == o2n_a1 && RL_s0 <= o2n_a0) && (o2n_a1 < RL_e1 || o2n_a1 == RL_e1 && o2n_a0 < RL_e0)))
+    {
+        // Ounce2NX (o2n_mesh.py flat_raw)
+        uint o2n_c = o2n_a1 << 11 | o2n_a0 >> 21;
+        uint o2n_h = TAB.data[(o2n_c & 0x1FFFu) * 8u + 7u];
+        bool o2n_k = o2n_h >> 17 == (o2n_c >> 13) + 1u && o2n_a1 < 0x20000u;
+        uint o2n_i = o2n_k ? o2n_h & 0x1FFFu : 0u;
+        uint o2n_s = o2n_k ? (1u << (o2n_h >> 13 & 15u)) >> 1 : 4096u;
+        for (; o2n_s != 0u; o2n_s >>= 1)
+        {
+            uint o2n_n = o2n_i + o2n_s;
+            uint o2n_t = TAB.data[o2n_n * 8u + 1u];
+            uint o2n_u = TAB.data[o2n_n * 8u];
+            o2n_i = o2n_t < o2n_a1 || o2n_t == o2n_a1 && o2n_u <= o2n_a0 ? o2n_n : o2n_i;
+        }
+        RL_s0 = TAB.data[o2n_i * 8u];
+        RL_s1 = TAB.data[o2n_i * 8u + 1u];
+        RL_e0 = TAB.data[o2n_i * 8u + 2u];
+        RL_e1 = TAB.data[o2n_i * 8u + 3u];
+        RL_d0 = TAB.data[o2n_i * 8u + 4u];
+        RL_d1 = TAB.data[o2n_i * 8u + 5u];
+        if (!((RL_s1 < o2n_a1 || RL_s1 == o2n_a1 && RL_s0 <= o2n_a0) && (o2n_a1 < RL_e1 || o2n_a1 == RL_e1 && o2n_a0 < RL_e0)))
+        {
+            uint o2n_z = TAB.data[4];
+            RL_d1 = TAB.data[5] - o2n_a1 - (o2n_z < o2n_a0 ? 1u : 0u);
+            RL_d0 = o2n_z - o2n_a0;
+            RL_s1 = 0xFFFFFFFFu;
+            RL_e0 = 0u;
+            RL_e1 = 0u;
+        }
+    }
+    uint o2n_l = o2n_a0 + RL_d0;
+    uvec2 o2n_p = uvec2(o2n_l, o2n_a1 + RL_d1 + (o2n_l < o2n_a0 ? 1u : 0u));"""
+_FR_RET = {
+    "LoadMultiRaw": "    return int(o2nGlobalLoad(o2n_p));",
+    "LoadMultiRawV4": "    return int(o2nGlobalVector4(o2n_p, gmem_vec[0], gmem_vec[1], gmem_vec[2]));",
+}
+
+
+def flat_raw(glsl):
+    """(a compact_raw body, its raw helpers rewritten with one rare branch, how many); the body
+    unchanged and 0 if a helper does not have the expected form."""
+    lines = glsl.split("\n")
+    out, done, i = [], 0, 0
+    while i < len(lines):
+        m = _FR_HEAD.match(lines[i])
+        if not m or lines[i + 1] != "{":
+            if re.match(r"^\w+ \w*MultiRaw\w*\(.*\)$", lines[i]):
+                return glsl, 0
+            out.append(lines[i])
+            i += 1
+            continue
+        j = lines.index("}", i + 2)
+        body = lines[i + 2:j]
+        rl = {x for l in body for x in _FR_VARS.findall(l)}
+        tab = {x[1] for x in map(_FR_TAB.search, body) if x}
+        loads = [l for l in body if "o2nGlobal" in l]
+        if len(rl) != 1 or len(tab) != 1 or len(loads) != 1 or not _FR_LOAD[m[1]].match(loads[0]) or body[-1] != "    return 0;":
+            return glsl, 0
+        out += lines[i:i + 2]
+        out += _FR_BODY.replace("RL_", "o2n_rl%s_" % rl.pop()).replace("TAB", tab.pop()).split("\n")
+        out += [_FR_RET[m[1]], "}"]
+        done += 1
+        i = j + 1
+    return "\n".join(out), done
+
+
+def raw_body(glsl, flat):
+    """compact_raw, and flat_raw if asked for."""
+    glsl = compact_raw(glsl)
+    return flat_raw(glsl)[0] if flat else glsl
 
 
 def bound_loops(glsl):
@@ -883,10 +1187,11 @@ void main()
 """
 
 
-def wrap_compute(glsl, i, direct=False):
+def wrap_compute(glsl, i, direct=False, fast=False, flat=False):
     """The translated body (a compute shader whose main is the mesh shader's) with the wrapper's main:
     the stage memory zeroed and the workgroup's number set, the body, then the vertices and indices
-    copied out (module docstring). direct: the body stores them itself, when it has the form for it."""
+    copied out (module docstring). direct: the body stores them itself, when it has the form for it.
+    fast: pure_flush. flat: flat_raw."""
     lay, size = memory(i)
     m = _SHARED.search(glsl)
     if not m:
@@ -896,7 +1201,9 @@ def wrap_compute(glsl, i, direct=False):
         raise ValueError("shared_memory holds %d words, the stage memory needs %d bytes" % (words, size))
     if len(_MAIN.findall(glsl)) != 1:
         raise ValueError("not one main() in the translated body")
-    body = bound_loops(compact_raw(_MAIN.sub("void o2n_mesh_body()", glsl)))
+    body = bound_loops(raw_body(_MAIN.sub("void o2n_mesh_body()", glsl), flat))
+    if fast:
+        body = pure_flush(body)[0]
     if direct:
         changed, missing = direct_out(short_shifts(body)[0], i)
         if changed is not None:

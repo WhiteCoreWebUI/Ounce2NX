@@ -43,3 +43,21 @@ bool o2n_gmem_build(O2nGmemMap *map, const O2nGmemList *list, void *scratch, uin
  * 32-bit words, low halves first. Hints never reference a partial chunk. */
 size_t o2n_gmem_words(const O2nGmemMap *map);
 bool o2n_gmem_write(const O2nGmemMap *map, uint32_t *words, size_t capacity);
+
+/* A second index over a table o2n_gmem_write made, for shaders built with
+ * o2n_meshbuild.py --flat-raw: the hint above serves only a 2 MiB chunk that
+ * one range covers, so an address in any other chunk took the search of all
+ * the rows, 13 reads one after the other. Word 7 of row (chunk & 0x1fff) holds
+ * (chunk >> 13) + 1 << 17 | steps << 13 | row: the first row of a range in the
+ * chunk, and how many halving steps from there reach the last one. Row 0 keeps
+ * its count there, so chunks of that slot, the later one of two chunks on a
+ * slot and those past 2^49 have none and are searched. words holds all
+ * O2N_GMEM_TABLE_WORDS: the rows past the last get the highest start, so no
+ * search step needs a bound. The shaders that read it also send an address
+ * in no range to row 0, through the table's own GPU address in its words 4
+ * and 5, which the caller writes. */
+#define O2N_GMEM_TABLE_WORDS (O2N_GMEM_MAX_ENTRIES * O2N_GMEM_ENTRY_WORDS)
+typedef struct {
+    uint32_t chunks, several, deepest, left; /* with ranges; with more than one; most steps; not indexed */
+} O2nGmemIndex;
+void o2n_gmem_index(uint32_t *words, O2nGmemIndex *stats);

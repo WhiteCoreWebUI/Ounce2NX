@@ -8429,6 +8429,7 @@ static bool g_gmem_no_cpu;
 static uint32_t g_gmem_mode_lines;
 static bool g_gmem_prev_valid, g_gmem_prev_ok;
 static uint32_t g_gmem_prev_n_words;
+static O2nGmemIndex g_gmem_index;
 static void *g_gmem_scratch;
 static size_t g_gmem_scratch_size;
 static uint64_t g_gmem_builds, g_gmem_reuses;
@@ -8648,6 +8649,10 @@ static O2nGmemSnapshot *gmem_snapshot_create(void *ctx, const void *data, uint32
     }
     uint8_t *cpu = dkMemBlockGetCpuAddr(snapshot->mem);
     memcpy(cpu, data, bytes);
+    /* Where the shaders of --flat-raw read 0 for an address in no range
+       (gmem.h, o2n_gmem_index): row 0, which is empty. */
+    const uint64_t own = dkMemBlockGetGpuAddr(snapshot->mem);
+    memcpy(cpu + 16, &own, sizeof(own));
     memset(cpu + log_offset, 0, log_bytes);
     snapshot->snapshot.data = cpu;
     snapshot->snapshot.bytes = bytes;
@@ -8803,7 +8808,22 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         g_gmem_list = t;
         g_gmem_prev_valid = true;
         g_gmem_prev_ok = ok;
-        g_gmem_prev_n_words = ok ? (uint32_t)o2n_gmem_words(&map) : 0;
+        g_gmem_prev_n_words = 0;
+        if (ok) {
+            const O2nGmemIndex was = g_gmem_index;
+            o2n_gmem_index(g_gmem_words, &g_gmem_index);
+            g_gmem_prev_n_words = O2N_GMEM_TABLE_WORDS;
+            static uint32_t lines;
+            if (lines < 24 && (!lines || g_gmem_index.deepest > was.deepest ||
+                               g_gmem_index.chunks >= was.chunks + 256)) {
+                lines++;
+                O2N_INFO("NVN: the global-address table's index: %u chunks of 2 MiB hold its %u "
+                         "ranges, %u of them more than one (at most %u steps to find it), %u "
+                         "chunks left to the search of all rows",
+                         g_gmem_index.chunks, needed, g_gmem_index.several, g_gmem_index.deepest,
+                         g_gmem_index.left);
+            }
+        }
         if (!ok) {
             return NULL;
         }
@@ -8821,6 +8841,9 @@ static GmemSnapshot *gmem_table(DkCmdBuf cb)
         ctx->next = g_gmem_contexts;
         g_gmem_contexts = ctx;
     }
+    /* The table this command buffer reads now holds its own address there. */
+    const uint64_t own = ctx->cache.current ? ((GmemSnapshot *)ctx->cache.current)->map.addr : 0;
+    memcpy(g_gmem_words + 4, &own, sizeof(own));
     GmemSnapshot *got = (GmemSnapshot *)o2n_gmem_cache_get(&ctx->cache, g_gmem_words,
                                                            (uint32_t)(words * 4), &g_gmem_ops, ctx);
     ctx->gen = gen;

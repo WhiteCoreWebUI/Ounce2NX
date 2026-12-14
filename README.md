@@ -22,7 +22,7 @@ Other games are untested.
 ## Zelda: Ocarina of Time (this fork)
 
 This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest
-tested build is EVT170 (2026-12-14).
+tested build is EVT171 (2026-12-14).
 
 <img src="docs/zelda-evt/evt167.jpg" width="480" alt="EVT167: the Spirit Temple on a Switch 1, on battery">
 
@@ -138,9 +138,11 @@ Nintendo. Game names belong to their owners.
   ([5afa1fe](https://github.com/traumzip/Ounce2NX/commit/5afa1fe))
 - [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX): the shader compiler's
   products by negative constants
-  ([7749df3](https://github.com/P4rfa1t/Ounce2NX/commit/7749df3b493be0c4cd6a09cf1158491cd26d917b))
-  and the exit of shaders that return early
-  ([96ed2e9](https://github.com/P4rfa1t/Ounce2NX/commit/96ed2e95316f6f9708768348a3f32314737e07aa))
+  ([7749df3](https://github.com/P4rfa1t/Ounce2NX/commit/7749df3b493be0c4cd6a09cf1158491cd26d917b)),
+  the exit of shaders that return early
+  ([96ed2e9](https://github.com/P4rfa1t/Ounce2NX/commit/96ed2e95316f6f9708768348a3f32314737e07aa)),
+  and the idea behind the quicker reads by GPU address in mesh shaders
+  ([traumzip/Ounce2NX#60](https://github.com/traumzip/Ounce2NX/pull/60))
 - [nmorgowicz](https://github.com/nmorgowicz/Ounce2NX): the same exit fix,
   in the form used here
   ([10db3ac](https://github.com/nmorgowicz/Ounce2NX/commit/10db3ac1bfeb4ff52b1fe8b0212e97b827ad6c77))

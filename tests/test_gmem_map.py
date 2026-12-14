@@ -45,6 +45,9 @@ class GmemMap(unittest.TestCase):
                                            c.POINTER(c.c_uint32)]
         cls.lib.o2n_gmem_build.restype = c.c_bool
 
+        cls.lib.o2n_gmem_index.argtypes = [c.POINTER(c.c_uint32), c.POINTER(c.c_uint32 * 4)]
+        cls.lib.o2n_gmem_index.restype = None
+
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
@@ -61,6 +64,70 @@ class GmemMap(unittest.TestCase):
         out = (c.c_uint32 * n)()
         self.assertTrue(self.lib.o2n_gmem_write(c.byref(self.map), out, n))
         return list(out)
+
+    def indexed(self):
+        """The whole table with its chunk index, and the index's numbers."""
+        out = (c.c_uint32 * 65536)()
+        self.assertTrue(self.lib.o2n_gmem_write(c.byref(self.map), out, 65536))
+        for i in range((self.map.count + 1) * 8, 65536):
+            out[i] = 0xEEEEEEEE  # what an earlier, longer table left
+        stats = (c.c_uint32 * 4)()
+        self.lib.o2n_gmem_index(out, c.byref(stats))
+        return list(out), list(stats)
+
+    def flat_lookup(self, words, address):
+        """Mirrors o2n_mesh.py flat_raw: (the host address or None, steps taken, index used)."""
+        def word64(index):
+            return words[index] | words[index + 1] << 32
+        chunk = address >> 21 & 0xFFFFFFFF
+        hint = words[(chunk & 0x1FFF) * 8 + 7]
+        known = hint >> 17 == (chunk >> 13) + 1 and address >> 32 < 0x20000
+        row = hint & 0x1FFF if known else 0
+        step = (1 << (hint >> 13 & 15)) >> 1 if known else 4096
+        steps = 0
+        while step:
+            self.assertLess(row + step, 8192)  # no read past the table
+            if word64((row + step) * 8) <= address:
+                row += step
+            step >>= 1
+            steps += 1
+        held = word64(row * 8) <= address < word64(row * 8 + 2)
+        return ((address + word64(row * 8 + 4)) & (2**64 - 1) if held else None), steps, known
+
+    def test_chunk_index(self):
+        rng = random.Random(172)
+        for round_ in range(60):
+            self.setUp()
+            size = rng.choice((0x1000, 0x10000, 0x200000))
+            base = rng.choice((0x500000000, 0x3FFE00000, 0x1AC3800000, 0x91200000000, (1 << 49) - 0x400000))
+            for _ in range(rng.randrange(1, 60)):
+                self.add(base + rng.randrange(96) * size, rng.randrange(1, 9) * 0x1000, rng.randrange(1 << 28) << 12)
+            if round_ % 3 == 0:  # another chunk on a slot that may be taken, and a range of many chunks
+                self.add(base + (1 << 34), 0x5000, 0x7000)
+                self.add(0x600000000, rng.choice((0x600000, 0x480000000)), 0x600000000)
+            words, (chunks, several, deepest, left) = self.indexed()
+            self.assertEqual(words[7], self.map.count + 1)
+            self.assertLessEqual(several, chunks)
+            for i in range(self.map.count):
+                r = self.ranges[i]
+                for a in (r.start, r.start - 1, r.end - 1, r.end, (r.start + r.end) // 2, rng.randrange(r.start, r.end),
+                          r.start + 0x200000, 0, 0x10, 2**64 - 16):
+                    a &= 2**64 - 1
+                    got, steps, known = self.flat_lookup(words, a)
+                    want = next((a - q.start + q.host for q in self.ranges[:self.map.count] if q.start <= a < q.end), None)
+                    self.assertEqual(got, None if want is None else want & (2**64 - 1), hex(a))
+                    if known:
+                        self.assertLessEqual(steps, deepest)
+
+    def test_chunk_index_serves_holes(self):
+        # 2 MiB with 16 ranges and holes between them: four steps, not thirteen
+        for i in range(16):
+            self.add(0x500200000 + i * 0x20000, 0x10000, 0x500200000 + i * 0x20000)
+        words, stats = self.indexed()
+        self.assertEqual(stats, [1, 1, 4, 0])
+        self.assertEqual(self.flat_lookup(words, 0x500200000 + 5 * 0x20000 + 8), (0x500200000 + 5 * 0x20000 + 8, 4, True))
+        self.assertEqual(self.flat_lookup(words, 0x500200000 + 5 * 0x20000 + 0x10000), (None, 4, True))
+        self.assertEqual(words[:4], [0, 0, 0, 0])  # what an address in no range reads
 
     def lookup(self, words, address):
         # Mirrors the shader's compact-table search, with checked reads:

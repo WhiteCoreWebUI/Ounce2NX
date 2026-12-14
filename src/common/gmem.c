@@ -273,3 +273,75 @@ bool o2n_gmem_write(const O2nGmemMap *map, uint32_t *words, size_t capacity)
     }
     return true;
 }
+
+#define GMEM_INDEX_TOP (1ull << 28) /* chunks: the tag has 15 bits */
+
+static void index_put(uint32_t *words, uint64_t chunk, uint32_t first, uint32_t last,
+                      O2nGmemIndex *st)
+{
+    uint32_t steps = 0;
+    while ((1u << steps) < last - first + 1) {
+        steps++;
+    }
+    st->chunks++;
+    st->several += last != first;
+    if (steps > st->deepest) {
+        st->deepest = steps;
+    }
+    const uint32_t slot = (uint32_t)chunk & (O2N_GMEM_MAX_ENTRIES - 1);
+    uint32_t *w = words + slot * O2N_GMEM_ENTRY_WORDS + 7;
+    if (!slot || *w || first + (1u << steps) > O2N_GMEM_MAX_ENTRIES) {
+        st->left++;
+        return;
+    }
+    *w = (uint32_t)((chunk >> 13) + 1) << 17 | steps << 13 | first;
+}
+
+void o2n_gmem_index(uint32_t *words, O2nGmemIndex *stats)
+{
+    O2nGmemIndex st = {0, 0, 0, 0};
+    const uint32_t rows = words[7] < O2N_GMEM_MAX_ENTRIES ? words[7] : O2N_GMEM_MAX_ENTRIES;
+    for (uint32_t i = rows * O2N_GMEM_ENTRY_WORDS; i < O2N_GMEM_TABLE_WORDS; i++) {
+        words[i] = i % O2N_GMEM_ENTRY_WORDS < 2 ? 0xFFFFFFFFu : 0;
+    }
+    /* The ranges are disjoint and in order, so a chunk's rows follow each other. */
+    uint64_t chunk = UINT64_MAX;
+    uint32_t first = 0;
+    for (uint32_t i = 1; i < rows; i++) {
+        const uint32_t *e = words + i * O2N_GMEM_ENTRY_WORDS;
+        const uint64_t a = (e[0] | (uint64_t)e[1] << 32) >> O2N_GMEM_HINT_SHIFT;
+        uint64_t b = ((e[2] | (uint64_t)e[3] << 32) - 1) >> O2N_GMEM_HINT_SHIFT;
+        if (a >= GMEM_INDEX_TOP) {
+            if (chunk != UINT64_MAX) {
+                index_put(words, chunk, first, i - 1, &st);
+                chunk = UINT64_MAX;
+            }
+            break;
+        }
+        if (b >= GMEM_INDEX_TOP) {
+            b = GMEM_INDEX_TOP - 1;
+        }
+        if (a != chunk) {
+            if (chunk != UINT64_MAX) {
+                index_put(words, chunk, first, i - 1, &st);
+            }
+            chunk = a;
+            first = i;
+        }
+        if (b > a) {
+            index_put(words, a, first, i, &st);
+            /* past one round of the slots every one is taken */
+            for (uint64_t c = a + 1; c < b && c - a <= O2N_GMEM_MAX_ENTRIES; c++) {
+                index_put(words, c, i, i, &st);
+            }
+            chunk = b;
+            first = i;
+        }
+    }
+    if (chunk != UINT64_MAX) {
+        index_put(words, chunk, first, rows - 1, &st);
+    }
+    if (stats) {
+        *stats = st;
+    }
+}

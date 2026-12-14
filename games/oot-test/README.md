@@ -6,8 +6,8 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT170** (`0.1.120-evt170`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt170-12-14). Rows marked
+Latest tested build: **EVT171** (`0.1.121-evt171`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt171-12-14). Rows marked
 EVT167 were last measured in that build.
 
 | What | State |
@@ -18,7 +18,8 @@ EVT167 were last measured in that build.
 | Picture in play | Whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
-| A stretch of 2717 frames in play, on battery | 43 to 46 ms a frame, about 22 fps |
+| Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps |
+| The slowest place so far, on battery | 64 to 85 ms a frame, mostly mesh draws |
 | Doors between rooms | Work |
 | Warp with the ocarina | **Crashes** in its loading screen, with no memory free |
 | Single slow frames | The two with a save picture took 115 and 123 ms in EVT169 (0.2 to 0.8 s before). More saves have to confirm it |
@@ -34,9 +35,9 @@ play is smooth.
 
 ## What is left
 
-- Speed: in EVT170 the GPU was busy for 32 to 38 ms of a 43 to 46 ms frame.
-  An estimated 18 ms a frame of the runtime's own CPU time were wasted on
-  searches. EVT171 takes them out, with some of the GPU's work on the mist.
+- Speed: in EVT171 the GPU is the limit, idle for only 1 to 5 ms a frame. The
+  mesh shaders mostly wait for memory. EVT172 makes them wait less. After that
+  come the pixel shaders of the colour pass.
 - Memory for the warp: the next scene loads while the old one still stands.
   Packing memory to a file on the SD card is too slow for it, and the warp has
   to work right after the game starts. So less has to be in use: some 1.45 GiB

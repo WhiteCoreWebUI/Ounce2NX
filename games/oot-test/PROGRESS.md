@@ -1849,4 +1849,36 @@ The warp with the ocarina:
   every frame.
 - The log's count of lights reads the larger grids the game uses.
 
+**Result.** Tested on 2026-12-14, in handheld mode, with the GPU at 614 MHz.
+- Most of the play took 35 to 43 ms a frame (about 24 to 28 fps; EVT170: 43 to
+  46 ms). The best stretch took 35.3 ms. 30 fps needs 33.3.
+- The search is fixed: sending the game's drawing to the GPU takes 3 to 5 ms a
+  frame, where it took 23 to 28. The GPU is the limit now, and is idle for only
+  1 to 5 ms a frame.
+- One place took 64 to 85 ms (frames 9038 to 10371). Of 74 ms of GPU work there,
+  28 went to the mesh draws of the colour pass.
+- The mist's velocity was left out in every other frame, as planned. The log
+  ended normally.
+
+### EVT172 (12-14)
+
+**Change.** The mesh draws, which wait for memory more than they compute.
+- A mesh shader reads its vertices by GPU address. Each read looked up the
+  address in a table first, in up to 13 steps, and the code around it made the
+  shader wait for one read before it sent the next. The look-up now starts at
+  the address's 2 MiB block and has one branch that is rarely taken. The read
+  itself is always sent: an address outside the game's memory is led to zero
+  bytes, so it still reads 0 and cannot stop the GPU.
+- The shader compiler keeps track of reads that are under way from one block of
+  code to the next, and waits only where a value is needed. This part of the
+  compiler is not in the repository yet.
+- The faster task and compute shaders prepared for EVT168 are in as well.
+- In a model of one thread group, the three shaders that cost most in the slow
+  place take 0.55 of the time of EVT171's. The console has to confirm it.
+- The new fix pack needs this build. EVT171's pack also works with it.
+- The idea comes from P4rfa1t, whose pull request
+  [traumzip/Ounce2NX#60](https://github.com/traumzip/Ounce2NX/pull/60) takes the
+  look-up out of the shaders. We keep the check, because some of this game's
+  address ranges have holes.
+
 **Result.** Not tested yet.
