@@ -655,6 +655,7 @@ bool o2n_pack_is_raw(uint64_t chunk)
 #define RAW_LATER_S 5u
 #define CARD_STEADY_MOST (6ull << 30)
 typedef enum { RAW_NEVER, RAW_LATER, RAW_NOW } RawRoom;
+static bool g_card_rest; /* o2n_pack_card_rest */
 
 static RawRoom raw_room(void)
 {
@@ -663,7 +664,7 @@ static RawRoom raw_room(void)
         return RAW_NEVER;
     }
     return o2n_pstore_waiting(&g_room) >= RAW_WAITING ||
-                   (!g_pack_burst && g_st.card_wrote >= CARD_STEADY_MOST)
+                   (!g_pack_burst && ((g_card_rest && !g_testing) || g_st.card_wrote >= CARD_STEADY_MOST))
                ? RAW_LATER
                : RAW_NOW;
 }
@@ -968,6 +969,11 @@ static bool g_card_hurry;
 void o2n_pack_card_hurry(bool on)
 {
     g_card_hurry = on;
+}
+
+void o2n_pack_card_rest(bool on)
+{
+    g_card_rest = on;
 }
 
 uint64_t o2n_pack_card_write(bool urgent)

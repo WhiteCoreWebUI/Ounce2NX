@@ -231,6 +231,16 @@ void o2n_gate_log_backtrace(int level, uint64_t fp);
 /* True if every page of [addr, addr + size) is mapped readable
    (svcQueryMemory). Safe on any thread. */
 bool o2n_gate_readable(uint64_t addr, uint64_t size);
+
+/* The calling game thread just read value from the GPU-written word p
+   (nvnEventGetValue; flush: its pages are cached). When the presenting
+   thread sleeps next, for up to O2N_EVENT_SLEEP_MAX_NS, the sleep ends once
+   the word changes: Zelda reads such a word after every present and sleeps
+   1 ms between the reads, so the next frame's work started up to 1.5 ms
+   after the GPU was done with this one. */
+#define O2N_EVENT_SLEEP_MAX_NS 2000000ull
+#define O2N_EVENT_SLEEP_STEP_NS 100000ull
+void o2n_gate_event_read(volatile uint32_t *p, uint32_t value, bool flush);
 /* Mapped readable and writable over the whole range. */
 bool o2n_gate_writable(uint64_t addr, uint64_t size);
 

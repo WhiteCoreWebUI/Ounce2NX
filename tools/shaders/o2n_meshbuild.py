@@ -1,7 +1,7 @@
 """Builds the Switch 1 form of NVN2 mesh shaders (tools/shaders/o2n_mesh.py) from their translation.
 
 usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
-                        [--direct-task] [--fast] [--flat-raw]
+                        [--direct-task] [--fast] [--flat-raw] [--skip-hidden=<list>]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -28,6 +28,10 @@ most used task shader 72 for 60, so 7 warps a partition for 8), which the shorte
 --flat-raw: their loads through the raw-address table with one rare branch (o2n_mesh.flat_raw), which
 lets several be on their way at once. These need a runtime whose table has the chunk index
 (include/o2n/gmem.h, o2n_gmem_index; Zelda, EVT172): with an older one their raw loads fault.
+
+--skip-hidden=<list>: the mesh shaders of the list ("<key> own" or "<key> tri" a line, # comments) leave
+out the attributes of vertices no pixel of the depth buffer shows, where the runtime's gpu_mesh_hidden
+asks for it (o2n_hidden.py, which tells the two forms apart). Needs --direct-out.
 """
 import concurrent.futures as cf
 import json
@@ -36,6 +40,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import o2n_hidden as oh  # noqa: E402
 import o2n_mesh as om  # noqa: E402
 
 
@@ -54,7 +59,7 @@ def vs_meta(key):
     return {"key": key, "stage": "vs", "cbufs": [], "sbufs": [], "textures": [], "images": []}
 
 
-def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False):
+def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False, hidden=None):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -75,7 +80,15 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
         json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
         return
     vk = om.vs_key(k)
-    compile_one(uam, out, k, om.wrap_compute(src, i, direct, fast, flat), "comp", fast)
+    text = om.wrap_compute(src, i, direct, fast, flat)
+    if hidden and k in hidden:
+        pos = [n for n, (a, _c) in enumerate(i["vertex"]) if a is None]
+        if len(pos) != 4 or i["threads"] != om.BLOCK or i["verts"] != 3:
+            raise ValueError("--skip-hidden: not triangles of whole positions from %d threads" % om.BLOCK)
+        text, facts = oh.skip_hidden(text, hidden[k] == "own", tuple(pos))
+        print("%s: %d of %d loads only for vertices that may be seen" % (
+            k, facts["loads skipped"], facts["loads skipped"] + facts["loads before"]))
+    compile_one(uam, out, k, text, "comp", fast)
     compile_one(uam, out, vk, om.vertex_shader(i), "vert")
     if indexed and i["verts"] == 3 and not i["primitive"]:
         ik = om.vsi_key(k)
@@ -88,9 +101,28 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
     json.dump(vs_meta(vk), open(os.path.join(out, "meta", vk + ".json"), "w"))
 
 
+def hidden_list(path):
+    """{key: "own" or "tri"} of a --skip-hidden list."""
+    res = {}
+    with open(path) as f:
+        lines = f.readlines()
+    for n, l in enumerate(lines, 1):
+        w = l.split("#")[0].split()
+        if not w:
+            continue
+        if len(w) != 2 or len(w[0]) != 16 or w[1] not in ("own", "tri"):
+            raise SystemExit("%s line %d: a shader key and own or tri" % (path, n))
+        res[w[0].lower()] = w[1]
+    return res
+
+
 def main():
     names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw")
-    args = [a for a in sys.argv[1:] if a not in names]
+    args = [a for a in sys.argv[1:] if a not in names and not a.startswith("--skip-hidden=")]
+    hidden = {}
+    for a in sys.argv[1:]:
+        if a.startswith("--skip-hidden="):
+            hidden.update(hidden_list(a.split("=", 1)[1]))
     indexed, direct, direct_task, fast, flat = (a in sys.argv[1:] for a in names)
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
@@ -99,7 +131,8 @@ def main():
     ok, failed = 0, []
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat)) for j in jobs]
+        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat,
+                                     hidden)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()

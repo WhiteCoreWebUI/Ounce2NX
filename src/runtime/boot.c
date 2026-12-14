@@ -1760,6 +1760,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "shader keys (%u at most)",
              O2N_GAME_INFO_NAME, gi->mesh_batch_bad_line, O2N_MESH_BATCH_TASKS_MAX);
     }
+    if (gi->mesh_hidden_bad_line) {
+        FAIL("%s line %u: gpu_mesh_hidden must be off, on or alternate, gpu_mesh_hidden_shaders "
+             "16-digit shader keys (%u at most)",
+             O2N_GAME_INFO_NAME, gi->mesh_hidden_bad_line, O2N_MESH_HIDDEN_MAX);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -1786,7 +1791,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->memory_warp_bad_line) {
         FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on or "
-             "off, memory_oom_wait seconds, 0 to 120",
+             "off, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_budget_bad_line) {
@@ -2567,6 +2572,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->mesh_batch == O2N_MESH_BATCH_ON ? "on" : "alternate", gi->mesh_batch_ntasks,
                  gi->mesh_task_args ? "" : "; task-fed ones run alone without gpu_mesh_task_args");
     }
+    o2n_nvn_set_mesh_hidden(gi->mesh_hidden, gi->mesh_hidden_keys, gi->mesh_hidden_n);
+    if (gi->mesh_hidden != O2N_MESH_HIDDEN_OFF) {
+        O2N_INFO("%s: %u mesh shaders leave out the light of vertices that no pixel shows, in draws "
+                 "that test for equal depth%s (gpu_mesh_hidden %s)",
+                 O2N_GAME_INFO_NAME, gi->mesh_hidden_n,
+                 gi->mesh_hidden == O2N_MESH_HIDDEN_ON ? "" : ", in turns",
+                 gi->mesh_hidden == O2N_MESH_HIDDEN_ON ? "on" : "alternate");
+    }
     o2n_nvn_set_light_cap(gi->light_cap, gi->light_cap_alternate != 0);
     if (gi->light_cap == O2N_LIGHT_CAP_COUNT) {
         O2N_INFO("%s: each frame pacing summary logs how many lights the clusters of the light "
@@ -2853,6 +2866,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
         o2n_reclaim_set_burst(gi->memory_pack_burst != 0);
+        o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
@@ -2868,6 +2882,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      g_o2n_commit.oom_aside
                          ? "a thread that finds no memory waits outside the exception"
                          : "a thread that finds no memory waits 2 s, in the exception");
+            O2N_INFO("%s: memory_pack_card_below %u MiB%s", O2N_GAME_INFO_NAME,
+                     gi->memory_pack_card_below_mib,
+                     gi->memory_pack_card_below_mib
+                         ? " (in play the card is written only with less free)"
+                         : " (the card is written ahead of need)");
             o2n_reclaim_own();
             o2n_pack_selftest(build);
         }

@@ -6,8 +6,8 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT173** (`0.1.123-evt173`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt173-12-14). Rows marked
+Latest tested build: **EVT177** (`0.1.127-evt177`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt177-12-14). Rows marked
 with another build were last measured in that one.
 
 | What | State |
@@ -15,15 +15,17 @@ with another build were last measured in that one.
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
-| Picture in play | Whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then |
+| Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 has a fix, its picture is not confirmed yet |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
 | Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
-| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws |
-| Most of the play, on the charger (GPU at 922 MHz) | 35 ms a frame at best, 28 fps |
-| Long play through several scenes | Works: some 8400 frames with at least 148 MiB free (EVT173, one run) |
+| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws. The Sacred Forest Meadow: 93 to 126 ms (EVT176), 98 in one stretch of EVT177 |
+| Spirit Temple, on the charger (GPU at 922 MHz) | 35 to 45 ms a frame, 22 to 28 fps |
+| Temple of Time, on the charger | 57 ms a frame on average, with stops of 0.4 to 2.6 s (EVT174). EVT175 has a fix, but has not been there yet |
+| Long play through several scenes | Works: 14,280 frames with at least 102 MiB free (EVT174), 8400 before that (EVT173) |
 | Doors between rooms | Work |
-| Warp with the ocarina | Works (EVT173, one warp). Not tried right after starting the game |
+| Leaving the Sacred Forest Meadow | Works (EVT177, one run). EVT176 closed there |
+| Warp with the ocarina | Works (EVT173 to EVT175). Not tried right after starting the game |
 | Single slow frames | The two with a save picture took 115 and 123 ms in EVT169 (0.2 to 0.8 s before). More saves have to confirm it |
 
 Times are from one Switch 1 in handheld mode, on battery, with a clock tool:
@@ -39,10 +41,16 @@ play is smooth.
 
 - The warp right after the game starts, and more long runs.
 - Speed: the GPU is the limit in play. 30 fps needs some 8 ms less a frame in
-  the Spirit Temple on battery. EVT174 leaves out two pieces of its work. The
-  pixel shaders of the colour pass and the compute effects come next.
-- Loading in play, as in the Temple of Time: new textures and memory blocks
-  hold the graphics service.
+  the Spirit Temple on battery. The pixel shaders of the colour pass, the
+  compute effects and the GPU's idle time between two frames come next. EVT176
+  shortens that time, not measured there yet.
+- Speed in the Sacred Forest Meadow: the light of the plants. EVT177 leaves out
+  that of hidden leaves, which helped one of six shaders. The light itself has
+  to get cheaper.
+- Stops in the Temple of Time: the runtime wrote packed memory to the SD card
+  the game reads from. EVT175 no longer does that in play.
+- Loading in play: new shaders, textures and memory blocks hold the graphics
+  service.
 - The texture that flickers.
 
 ## How it runs on a Switch 1
@@ -53,7 +61,7 @@ Memory:
   heap, backed in 64 KiB chunks as it touches them. Chunks that read all
   zero are given back when memory runs short, and cold ones are packed.
 - The game drops old scenes only when little memory is left. It is told of a
-  budget of 2 GiB, so it does so in time (`memory_game_budget_mib`).
+  budget of 1856 MiB, so it does so in time (`memory_game_budget_mib`).
 - Its GPU memory pools are mapped in parts (`gpu_pool_parts`): only where
   textures, buffers and descriptors lie.
 - A texture cut rewrites its 11,589 texture files with smaller textures, from

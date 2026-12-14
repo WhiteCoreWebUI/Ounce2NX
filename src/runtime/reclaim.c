@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/cardwhen.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
@@ -1664,12 +1665,11 @@ static void burst_tick(u64 now, uint64_t left, uint32_t frame)
    rests CARD_REST times as long as the write took: the game reads its own
    files from it. Below RECLAIM_BELOW two runs, and a rest as long as they
    took: this runs every 100 ms or so, and EVT167's warp came 185 s after its
-   save had loaded, with 376 MiB of store. Below CARD_DROP_BELOW (or after a
-   failed map) pages that are on the card are unmapped, up to CARD_DROP_TO; if
+   save had loaded, with 376 MiB of store. Below O2N_CARD_DROP_BELOW (or after a
+   failed map) pages that are on the card are unmapped, up to O2N_CARD_DROP_TO; if
    there are too few of them, more are written at once, for CARD_SHORT_NS a
-   tick. */
-#define CARD_DROP_BELOW (256ull << 20)
-#define CARD_DROP_TO (384ull << 20)
+   tick. With memory_pack_card_below the card is left alone in play while that
+   much is free (o2n/cardwhen.h has the limits, and why). */
 #define CARD_DROP_OOM (64ull << 20)
 #define CARD_SHORT_WRITES 16u
 #define CARD_SHORT_NS (200ull * 1000000ull) /* and none starts after this */
@@ -1678,6 +1678,13 @@ static void burst_tick(u64 now, uint64_t left, uint32_t frame)
 #define CARD_IDLE_NS (1000ull * 1000000ull) /* nothing to write: looked again after this */
 static u64 g_card_next;
 static uint64_t g_card_drops;
+static uint64_t g_card_below; /* memory_pack_card_below, bytes; 0: none */
+static uint64_t g_card_rests, g_card_shorts; /* ticks, with that limit */
+
+void o2n_reclaim_set_card_below(uint32_t mib)
+{
+    g_card_below = (uint64_t)mib << 20;
+}
 
 static uint64_t card_tick(bool oom, uint64_t left)
 {
@@ -1685,8 +1692,17 @@ static uint64_t card_tick(bool oom, uint64_t left)
         return 0;
     }
     const u64 t0 = armGetSystemTick();
-    o2n_pack_card_hurry(oom || g_burst || left < PACK_HURRY);
-    if (!oom && left >= CARD_DROP_BELOW) {
+    const bool fast = g_burst || left < PACK_HURRY;
+    uint64_t to;
+    const O2nCardDo what = o2n_card_when(left, g_card_below, oom, fast, &to);
+    o2n_pack_card_hurry(oom || fast);
+    o2n_pack_card_rest(what == O2N_CARD_REST);
+    if (what == O2N_CARD_REST) {
+        g_card_rests++;
+        return 0;
+    }
+    g_card_shorts += g_card_below && what == O2N_CARD_SHORT;
+    if (what == O2N_CARD_AHEAD) {
         if (g_card_next && (int64_t)(t0 - g_card_next) < 0) {
             return 0;
         }
@@ -1699,7 +1715,7 @@ static uint64_t card_tick(bool oom, uint64_t left)
                                   : armNsToTicks(CARD_IDLE_NS));
         return 0;
     }
-    uint64_t want = left < CARD_DROP_TO ? CARD_DROP_TO - left : 0;
+    uint64_t want = left < to ? to - left : 0;
     want = oom && want < CARD_DROP_OOM ? CARD_DROP_OOM : want;
     uint64_t got = o2n_pack_card_drop(want), wrote = 0;
     for (uint32_t i = 0; i < CARD_SHORT_WRITES && got < want &&
@@ -2174,6 +2190,12 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)g_steady_stages, (unsigned long)(g_steady_below >> 20),
                  (unsigned long)(g_steady_bytes >> 20), (unsigned long)(g_steady_ns / 1000000ull),
                  g_bursts, (unsigned long)(BURST_DROP >> 20));
+    }
+    if (g_card_below && (g_card_rests || g_card_shorts)) {
+        O2N_INFO("memory pack card: left alone in %lu ticks (memory_pack_card_below, %lu MiB "
+                 "or more free), memory short in %lu",
+                 (unsigned long)g_card_rests, (unsigned long)(g_card_below >> 20),
+                 (unsigned long)g_card_shorts);
     }
     if (g_burst_stages) {
         O2N_INFO("memory packing: %lu burst stages (memory_pack_burst, below %lu MiB free) packed "

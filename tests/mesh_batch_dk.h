@@ -24,8 +24,34 @@ typedef struct {
 } DkShader;
 typedef struct {
     uint64_t none;
-} DkImage, DkImageLayout, DkImageDescriptor, DkSamplerDescriptor, DkImageView, DkRasterizerState,
-    DkDepthStencilState;
+} DkImage, DkImageLayout, DkImageDescriptor, DkSamplerDescriptor;
+typedef struct {
+    uint32_t mipLevelOffset, layerOffset;
+} DkImageView;
+typedef struct {
+    uint32_t fillRectangleEnable : 1;
+    uint32_t depthBiasEnableMask : 3;
+} DkRasterizerState;
+enum { DkCompareOp_Less = 2, DkCompareOp_Equal = 3, DkStencilOp_Keep = 1 };
+typedef struct {
+    uint32_t depthTestEnable : 1;
+    uint32_t depthWriteEnable : 1;
+    uint32_t stencilTestEnable : 1;
+    uint32_t : 1;
+    uint32_t depthCompareOp : 4;
+    uint32_t : 24;
+    uint32_t stencilFrontFailOp : 4;
+    uint32_t stencilFrontPassOp : 4;
+    uint32_t stencilFrontDepthFailOp : 4;
+    uint32_t stencilFrontCompareOp : 4;
+    uint32_t stencilBackFailOp : 4;
+    uint32_t stencilBackPassOp : 4;
+    uint32_t stencilBackDepthFailOp : 4;
+    uint32_t stencilBackCompareOp : 4;
+} DkDepthStencilState;
+typedef struct {
+    uint32_t x, y, z, width, height, depth;
+} DkImageRect;
 typedef struct {
     float x, y, width, height, near, far;
 } DkViewport;
@@ -36,13 +62,18 @@ typedef struct {
     DkGpuAddr addr;
     uint32_t size;
 } DkBufExtents;
+typedef struct {
+    DkGpuAddr addr;
+    uint32_t rowLength, imageHeight;
+} DkCopyBuf;
 typedef enum { DkResult_Success, DkResult_Fail, DkResult_Timeout } DkResult;
 typedef enum {
     DkImageFormat_None,
     DkImageFormat_RGBX8_Unorm,
     DkImageFormat_RGBA8_Unorm,
     DkImageFormat_BGRX8_Unorm,
-    DkImageFormat_BGRA8_Unorm
+    DkImageFormat_BGRA8_Unorm,
+    DkImageFormat_ZF32
 } DkImageFormat;
 typedef enum {
     DkStage_Vertex,
@@ -107,6 +138,8 @@ void dkCmdBufBindStorageBuffers(DkCmdBuf cb, DkStage st, uint32_t first, const D
                                 uint32_t n);
 void dkCmdBufBindTextures(DkCmdBuf cb, DkStage st, uint32_t first, const DkResHandle *h, uint32_t n);
 void dkCmdBufBindImages(DkCmdBuf cb, DkStage st, uint32_t first, const DkResHandle *h, uint32_t n);
+void dkCmdBufCopyImageToBuffer(DkCmdBuf cb, const DkImageView *v, const DkImageRect *r,
+                               const DkCopyBuf *b, uint32_t flags);
 void dkCmdBufBindIdxBuffer(DkCmdBuf cb, DkIdxFormat f, DkGpuAddr a);
 void dkCmdBufBindImageDescriptorSet(DkCmdBuf cb, DkGpuAddr a, uint32_t n);
 void dkCmdBufBindSamplerDescriptorSet(DkCmdBuf cb, DkGpuAddr a, uint32_t n);

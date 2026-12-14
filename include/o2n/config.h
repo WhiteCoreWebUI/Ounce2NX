@@ -688,6 +688,24 @@ typedef struct {
     uint32_t mesh_batch_ntasks;
     uint64_t mesh_batch_tasks[O2N_MESH_BATCH_TASKS_MAX];
     uint32_t mesh_batch_bad_line;
+    /* gpu_mesh_hidden = off | on | alternate (off, EVT177): the mesh shaders
+       of gpu_mesh_hidden_shaders = <key> ... (more lines add to it,
+       O2N_MESH_HIDDEN_MAX at most) work out their attributes only for
+       vertices of triangles that may pass the depth test, in draws that test
+       for equal depth and write none (O2N_MESH_HIDDEN_*). They read a copy of
+       the depth buffer made at their pass's first such draw. Needs a pack
+       whose shaders were built with tools/shaders/o2n_meshbuild.py
+       --skip-hidden: others ignore it. alternate switches with every frame
+       pacing summary. An invalid line sets mesh_hidden_bad_line; the boot
+       refuses. */
+#define O2N_MESH_HIDDEN_OFF 0u
+#define O2N_MESH_HIDDEN_ON 1u
+#define O2N_MESH_HIDDEN_ALTERNATE 2u
+#define O2N_MESH_HIDDEN_MAX 32u
+    uint32_t mesh_hidden;
+    uint32_t mesh_hidden_n;
+    uint64_t mesh_hidden_keys[O2N_MESH_HIDDEN_MAX];
+    uint32_t mesh_hidden_bad_line;
     /* game_mode = console | handheld (console, EVT166): what am's
        GetOperationMode and GetPerformanceMode answer the game. handheld:
        always handheld, also when docked, so the game keeps its lighter
@@ -820,6 +838,11 @@ typedef struct {
        exception (o2n/commit.h oom_aside); 0: 2 s, in it, as before. An invalid
        line of the three sets memory_warp_bad_line; the boot refuses. */
     uint32_t memory_pack_card_mib;
+    /* memory_pack_card_below = <MiB>, 0 or 96..1024 (0, EVT175): in play that file
+       is written only while less than that is free; a scene that loads goes by
+       the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
+       invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_below_mib;
     uint32_t memory_pack_burst;
     uint32_t memory_oom_wait_s;
     uint32_t memory_warp_bad_line;

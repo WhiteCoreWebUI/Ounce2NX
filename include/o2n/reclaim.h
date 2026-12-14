@@ -45,6 +45,9 @@ void o2n_reclaim_set_steady(uint32_t mib);
 /* memory_pack_burst (o2n/config.h). Boot, before the game. */
 void o2n_reclaim_set_burst(bool on);
 
+/* memory_pack_card_below (o2n/cardwhen.h), boot. */
+void o2n_reclaim_set_card_below(uint32_t mib);
+
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */

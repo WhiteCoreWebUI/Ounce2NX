@@ -142,6 +142,9 @@ bool o2n_pack_seen(uint64_t chunk);
    a packed chunk may wait behind one, so not while the game plays. */
 #define O2N_PACK_CARD_RUN_HURRY (2048u << 10)
 void o2n_pack_card_hurry(bool on);
+/* While it is on nothing is written ahead of need (memory_pack_card_below): a
+   chunk that does not compress stays where it is, as it wins nothing in memory. */
+void o2n_pack_card_rest(bool on);
 bool o2n_pack_card_on(void);
 uint64_t o2n_pack_card_write(bool urgent);
 uint64_t o2n_pack_card_drop(uint64_t want);

@@ -609,6 +609,9 @@ typedef struct {
     /* gpu_mesh_batch (nvn_dk.c mb_tight): a task shader in the profile's
        gpu_mesh_batch_tasks: 0 not looked up yet, 1 not listed, 2 listed. */
     uint8_t mb_tight;
+    /* gpu_mesh_hidden (nvn_dk.c mh_draw): a mesh shader in the profile's
+       gpu_mesh_hidden_shaders: 0 not looked up yet, 1 not listed, 2 listed. */
+    uint8_t mh_listed;
     void *vsi;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
@@ -782,6 +785,7 @@ typedef struct {
        at its first mesh draw, and the next free byte in it. */
     DkMemBlock mesh_mem;
     uint32_t mesh_off;
+    uint32_t desc_gen; /* g_nvn_desc_gen when its cached headers were last dropped */
     /* gpu_copy_sync (nvn_dk.c ce_sync): the queue's 32 bytes of semaphores
        for the copy engine fences, made at its first run of copies, and the
        last payload. Service thread. */
@@ -853,6 +857,9 @@ static inline uint32_t nvn_pools_top(void)
 extern DkImageDescriptor g_nvn_dummy_tex;
 extern DkSamplerDescriptor g_nvn_dummy_samp;
 extern bool g_nvn_dummy_ok;
+/* Bumped when game threads put placeholders over registered descriptors
+   (nvn.c stale_descs); each queue's next submit drops its cached headers. */
+extern uint32_t g_nvn_desc_gen;
 #define NVN_RESERVED_DESCRIPTORS 256 /* device info 0x11 / 0x12 */
 
 static inline NvnTexHost *nvn_tex_host(uint32_t slot)

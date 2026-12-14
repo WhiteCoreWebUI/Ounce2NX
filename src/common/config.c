@@ -1343,6 +1343,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 !gi->mesh_batch_bad_line) {
                 gi->mesh_batch_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_mesh_hidden") == 0) {
+            static const char *const k_mh[] = {"off", "on", "alternate"}; /* O2N_MESH_HIDDEN_* */
+            int i2 = lookup(val, k_mh, 3);
+            if (i2 >= 0) {
+                gi->mesh_hidden = (uint32_t)i2;
+            } else if (!gi->mesh_hidden_bad_line) {
+                gi->mesh_hidden_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_hidden_shaders") == 0) {
+            if (!o2n_bisect_add_keys(val, gi->mesh_hidden_keys, &gi->mesh_hidden_n,
+                                     O2N_MESH_HIDDEN_MAX) &&
+                !gi->mesh_hidden_bad_line) {
+                gi->mesh_hidden_bad_line = lineno;
+            }
         } else if (strcmp(key, "game_mode") == 0) {
             static const char *const k_gm[] = {"console", "handheld"};
             int i2 = lookup(val, k_gm, 2);
@@ -1473,6 +1487,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "memory_pack_card") == 0) {
             if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 64)) {
                 gi->memory_pack_card_mib = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_below") == 0) {
+            if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 96)) {
+                gi->memory_pack_card_below_mib = (uint32_t)u;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }

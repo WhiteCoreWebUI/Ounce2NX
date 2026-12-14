@@ -34,7 +34,7 @@ How to read it:
 | [EVT135-154](#evt135-154-flicker-black-blocks-and-white-streaks) | Flicker, black blocks, white streaks | White streaks gone (EVT153), copies in order (EVT141) |
 | [EVT155-162](#evt155-162-mesh-speed-and-memory) | Mesh speed, GPU memory | Faster mesh draws; memory that holds up |
 | [EVT163-167](#evt163-167-whole-picture-on-battery) | Whole picture, on battery | **Playable rooms at 20 to 24 fps on battery**, no black blink |
-| [EVT168-174](#evt168-long-frames-and-the-warp) | Long frames, speed, the warp and memory | 24 to 28 fps in most of the play on battery (EVT171); memory holds through several scenes and the warp works (EVT173) |
+| [EVT168-175](#evt168-long-frames-and-the-warp) | Long frames, speed, the warp and memory | 24 to 28 fps in most of the play on battery (EVT171); memory holds through several scenes and the warp works (EVT173) |
 
 ## EVT1-51: boot and memory
 
@@ -1955,4 +1955,143 @@ Speed, in ms a frame, with the time the GPU worked:
   other one (`gpu_flow_half = quarter`). It takes some 4.5 ms in the frame that
   makes it, so about 1 ms a frame on average. The mist may move more slowly.
 
-**Result.** Not tested yet.
+**Result.** One run of some 14,280 frames, all of it on the charger (GPU at 922
+MHz), in handheld mode: the Temple of Time, a warp with the ocarina, the Desert
+Colossus and the Spirit Temple. Nothing closed or broke, and at least 102 MiB
+stayed free. The places are read off the order of the loads in the log.
+
+| Place | ms a frame | GPU, ms |
+|---|---|---|
+| Temple of Time, while it loads | 54 to 64 | 24 to 40 |
+| Temple of Time, loaded | 57 on average, 38 to 40 without its 12 longest frames | 34 |
+| Warp, then Desert Colossus | 50 to 51 | 20 to 35 |
+| Spirit Temple | 40 to 45 | 28 to 30 |
+| The last 7800 frames, in one place | 35 to 37 | 25 to 27 |
+
+- The Temple of Time felt much slower than the rest. Its textures are not the
+  cause: in the list of the largest kinds, every texture of the game itself is
+  at 256 pixels or less, but for the menus' pictures.
+- The long frames come from the runtime's own writes to the SD card
+  (`memory_pack_card`, since EVT168). By then it had written 234 MiB in 37 s,
+  and a single write took up to 3.6 s. The game reads its files, its shaders
+  and the memory packed there from the same card, so frames of 0.4 to 2.6 s
+  waited while the GPU had nothing to do.
+- With less than 256 MiB free the runtime wrote as fast as the card took it, to
+  get back to 384. In the Temple of Time 164 to 278 MiB were free.
+- In the last place the GPU stands idle for some 9 ms between two frames.
+  Without that gap it would run at 30 fps on the charger.
+
+### EVT175 (12-14)
+
+**Change.** The SD card is left alone in play. The shader packs stay EVT172's.
+- In play, packed memory is written to the card only while less than 160 MiB is
+  free (`memory_pack_card_below = 160`), and only up to 224. While a scene
+  loads, or when a request finds no memory, it goes as before, for the warp.
+- The packed memory that stays in RAM takes up to some 200 MiB more. So the
+  game is told of a budget of 1856 MiB, not 2048, and should stay at some 1728.
+  A scene it left may have to load again sooner.
+
+**Result.** One run of some 5,790 frames, handheld, with the Spirit Temple and
+then a warp with the ocarina to the Sacred Forest Meadow, a new place. Nothing
+closed. The charger was out from about frame 3605 to 5729.
+
+| Place | GPU clock, MHz | ms a frame | GPU, ms |
+|---|---|---|---|
+| Spirit Temple | 922 | 35 to 39 | 28 to 30 |
+| Spirit Temple | 614 | 40 to 45 | 33 to 39 |
+| Sacred Forest Meadow, arriving | 614 | 107 | 99 |
+| Sacred Forest Meadow | 614 | 79 | 78 |
+
+- It felt slower than EVT174, which ran on the charger only. On the charger the
+  two are the same (35 to 37 ms).
+- The memory holds: the game stayed at 1727 MiB, at least 227 MiB were free, and
+  the card was left alone in play.
+- On the charger the GPU stands idle for 6.8 ms from a frame's end to the next
+  one's first work. Two causes are the runtime's own or can be shortened:
+  - The game makes some 60 textures a frame. For each, the runtime read its
+    table of some 8000 textures from the start to find a free place: 3.5 ms a
+    frame.
+  - After a present the game asks every 1 ms whether the GPU has got to a mark,
+    so it learns of it up to 1.5 ms late.
+- In the meadow every leaf glows as if it were a lamp. They are too bright in the
+  colour pass already, before the bloom. The pixel shaders, and the vertex shader
+  of some bushes, gave the right values on a PC. The foliage drawn with mesh
+  shaders is not checked yet.
+- There, some plants launch up to 993 mesh workgroups where 496 had room, so
+  parts of them were not drawn.
+
+<p><img src="../../docs/zelda-evt/evt175.jpg" width="480" alt="EVT175"><br><em>On battery, handheld: the Sacred Forest Meadow after the warp. Every leaf glows. From the game's own small log picture (256x144), so it is blurred.</em></p>
+
+### EVT176 (12-14)
+
+**Change.** Less waiting between two frames, and a look at the leaves. The shader
+packs stay EVT172's.
+- A bit for each place in the texture table tells the free ones, so a new texture
+  finds its place at once.
+- When the game sleeps after it has asked for the GPU's mark, the sleep ends once
+  the mark changes. It looked once a millisecond, now ten times.
+- The room for the outputs of mesh shaders goes from 8 to 24 MiB, so plants of up
+  to some 1480 workgroups are whole. That takes 16 MiB more memory.
+- With the D-pad's right and down held, the log folder also gets `light-<k>.bin`:
+  the constants, light probes and addresses the leaves' shaders read in that
+  frame. The log gets the first vertices of the foliage, with their light.
+
+**Result.** One run of 3,153 frames, handheld, in the Sacred Forest Meadow. The
+game closed on the way out. It did not get to the Spirit Temple, so the shorter
+wait between frames is not measured there yet.
+
+| Sacred Forest Meadow | ms a frame | GPU, ms |
+|---|---|---|
+| On battery (GPU at 614 MHz) | 93 to 126 | 93 to 126 |
+| Mostly on the charger (922 MHz) | 83 | 82.5 |
+
+- The close was a GPU page fault. The game gave back the memory of the scene's
+  static shadow map, but its texture pool still named that texture, and a draw
+  read it. EVT172 closed at a warp for the same reason.
+- The glowing leaves are holes. The meadow's densest plants launch up to 1947
+  mesh workgroups in one draw, and the room was for 927. The depth pass draws the
+  same plants with smaller vertices and had room for all. The colour pass draws
+  only where the depth is equal, so where its leaves were missing the bright sky
+  stayed, and the bloom made it glow.
+- Six mesh shaders that light the plants took 44 of the 82 ms on the charger. They
+  work out the light of every leaf, with some 70 memory reads a thread. Most
+  leaves stand behind others.
+
+<p><img src="../../docs/zelda-evt/evt176.jpg" width="640" alt="EVT176"><br><em>On battery, handheld: the Sacred Forest Meadow. Left, the colour pass with the sky in place of leaves; right, the finished picture. From the game's own small log pictures.</em></p>
+
+### EVT177 (12-14)
+
+**Change.** For the meadow: the missing leaves, the crash and the light of hidden
+leaves. The card gets a new fix pack, with six mesh shaders rebuilt.
+- The room for the outputs of mesh shaders goes from 24 to 40 MiB. A draw whose
+  size the GPU decides gets nearly all of it, not half: 2300 workgroups or more
+  of the densest plants.
+- When the game gives back the memory of a texture that its texture pool still
+  names, the entry becomes a small placeholder texture.
+- The six shaders look at the depth the pass before wrote (`gpu_mesh_hidden`).
+  Where no pixel can show a leaf, they leave out its light. The picture should
+  stay the same: on a PC the old and new shaders gave the same vertices, and no
+  triangle with a visible pixel was left out.
+
+**Result.** One run of some 5,750 frames, handheld, until the player closed the
+game. It left the Sacred Forest Meadow, where EVT176 had closed, and played on
+for some 3,700 frames. The log has no GPU error and no failed memory request.
+
+| Place | GPU clock, MHz | ms a frame | GPU, ms |
+|---|---|---|---|
+| Sacred Forest Meadow | 614, then 922 for the last 30 frames | 98 | 98 |
+| Sacred Forest Meadow | 922 | 59 to 70 | 52 to 70 |
+| The last place visited | 922 | 33.8 | 28.7 |
+
+- The shadow map's memory was given back with its texture still named, as before.
+  The placeholder took its place and nothing faulted.
+- On the charger the last stretch ran close to the 30 fps limit. On battery only
+  the meadow was measured.
+- Leaving out the light of hidden leaves gained less than hoped. At 922 MHz, one
+  of the six shaders (`3439aaa071d868ae`) costs about half as much a vertex. Four
+  cost the same as before, and the sixth has no figure to compare. The likely
+  reason: the GPU runs 32 threads together, so one visible leaf makes all of them
+  go through the light.
+- The meadow is lighter than in EVT176 (83 ms), but part of that may be the view:
+  the timed frames had fewer plants.
+- The log does not show whether the leaves are whole now.

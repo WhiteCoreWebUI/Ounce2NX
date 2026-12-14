@@ -199,6 +199,7 @@ enum {
     C_ENABLE,
     C_CLEAR,
     C_COPY,
+    C_DEPTH_COPY,
     C_SAMPLES0,
     C_TABLE
 };
@@ -530,6 +531,14 @@ struct ModelQueue {
     uint64_t rec;
 };
 static struct ModelQueue g_mq[2];
+/* Each queue's two depth buffers, 256 bytes each: the first word stands for
+   their whole content. State 0 (the targets) names the one that is bound. */
+static DkMemBlock g_depth;
+static uint64_t g_hidden, g_depth_copies;
+static uint64_t depth_at(const struct ModelQueue *g)
+{
+    return g_depth->gpu + (uint64_t)(g - g_mq) * 512u + (g->state[0] & 1) * 256u;
+}
 static uint64_t g_clock, g_fence_no;
 static bool g_hold; /* the GPU does not move (a wait with a time limit runs out) */
 static uint64_t g_soft; /* compute steps that read a uniform update not waited for */
@@ -787,6 +796,26 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
     touch(g, A_COMPUTE, par.addr, 64, d->kind == SH_TASK);
     fetch(&g->cs, par.addr, tp, 64);
     const uint32_t live = tp[3] < tp[2] ? tp[3] : tp[2];
+    uint64_t seen = 0;
+    if (d->kind == SH_MESH) { /* tools/shaders/o2n_hidden.py */
+        uint32_t hw[12];
+        fetch(&g->cs, par.addr + 64, hw, sizeof(hw));
+        if (hw[0]) {
+            uint64_t now;
+            const uint64_t at = hw[1] | (uint64_t)hw[2] << 32;
+            const uint32_t size = hw[3] * hw[5] * 4u;
+            touch(g, A_COMPUTE, at, size, false);
+            fetch(&g->cs, at, &seen, 8);
+            memcpy(&now, mem_at(depth_at(g), 8), 8);
+            if (hw[0] != 0x4C454146u || (hw[3] & 3) || hw[3] < hw[4] || !size) {
+                bad("the words of a draw that leaves out hidden vertices are wrong");
+            }
+            if (seen != now) {
+                bad("a mesh draw reads a copy of the depth that is not its own");
+            }
+            g_hidden++;
+        }
+    }
     TRACE(g, "%s %s: %u workgroups, inputs %lx, %u live of first %u, most %u\n", k_mode[g_mode],
           d->kind == SH_TASK ? "tasks" : "mesh", groups, (unsigned long)h, live, tp[0], tp[2]);
     if (d->kind == SH_TASK) { /* o2n_mesh.py wrap_task */
@@ -851,6 +880,7 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
                 tok = mix(h, tp[0] + gi);
             }
         }
+        tok = mix(tok, seen);
         put(vtx.addr, (uint64_t)gi * vper, vtx.size, &tok, 8);
         tok = mix(tok, tp[7]);
         put(idx.addr, (uint64_t)gi * iper, idx.size, &tok, 8);
@@ -908,6 +938,15 @@ static void run_draw(struct ModelQueue *g, uint32_t count, bool indexed)
     for (uint32_t i = 0; i < 16; i++) {
         h = mix(h, g->state[i]);
         TRACE(g, i < 5 ? "  state %u %lx\n" : "", i, (unsigned long)g->state[i]);
+    }
+    if ((g->state[4] & 3) == 3) { /* tests and writes depth */
+        uint64_t z;
+        touch(g, A_DRAW, depth_at(g), 8, true);
+        memcpy(&z, mem_at(depth_at(g), 8), 8);
+        z = mix(z, h);
+        memcpy(mem_at(depth_at(g), 8), &z, 8);
+    } else if (g->state[4] & 1) {
+        touch(g, A_DRAW, depth_at(g), 8, false);
     }
     g->samples += h & 1;
     note(g, h);
@@ -1044,7 +1083,17 @@ static void run_cmd(struct ModelQueue *g, Cmd *c)
         }
         break;
     case C_CLEAR:
+        if (c->n) { /* the depth buffer */
+            touch(g, A_DRAW, depth_at(g), 8, true);
+            memcpy(mem_at(depth_at(g), 8), &c->a, 8);
+        }
         note(g, g->enable ? mix(c->a, 3) : 2);
+        break;
+    case C_DEPTH_COPY:
+        touch(g, A_COPY, depth_at(g), 8, false);
+        touch(g, A_COPY, c->a, c->size, true);
+        memcpy(mem_at(c->a, 8), mem_at(depth_at(g), 8), 8);
+        g_depth_copies++;
         break;
     case C_COPY: {
         uint8_t d[256];
@@ -1125,6 +1174,15 @@ DkResult dkFenceWait(DkFence *f, int64_t ns)
     }
     g_clock += ns > 0 ? (uint64_t)ns / 50u : 0;
     return f->done >= f->want ? DkResult_Success : DkResult_Timeout;
+}
+
+void dkCmdBufCopyImageToBuffer(DkCmdBuf cb, const DkImageView *v, const DkImageRect *r,
+                               const DkCopyBuf *b, uint32_t flags)
+{
+    (void)v, (void)flags;
+    Cmd *c = emit(cb, C_DEPTH_COPY, 64);
+    c->a = b->addr;
+    c->size = b->rowLength * r->height;
 }
 
 /* --- what the code under test needs besides ------------------------------------------ */
@@ -1236,6 +1294,27 @@ static NvnShader *mesh_vsi(NvnShader *ms)
 static void mrb_copy(DkCmdBuf cb, uint64_t key, const RecMeshDraw *r, const NvnProgHost *p,
                      uint32_t cap, DkGpuAddr par, DkBufExtents vtx, DkBufExtents idx);
 static void mesh_pass_none(void) {}
+static bool g_depth_lequal;
+static void ce_sync(const NvnQueueHost *q, bool copy)
+{
+    (void)q, (void)copy;
+}
+static bool target_view(const RecTarget *rt, DkImageView *v)
+{
+    (void)rt;
+    *v = (DkImageView){0, 0};
+    return true;
+}
+typedef struct {
+    uint32_t image;
+} O2nNvnFormat;
+static const O2nNvnFormat *o2n_nvn_format(uint32_t f)
+{
+    static O2nNvnFormat z;
+    (void)f;
+    z.image = DkImageFormat_ZF32;
+    return &z;
+}
 
 #include "mesh_batch.inc"
 
@@ -1272,6 +1351,13 @@ static void compute_wait(NvnQueueHost *q, uint32_t what)
         q->cs_open = false;
         shader_inval(q->cb, DkBarrier_Primitives, DkInvalidateFlags_Image);
     }
+}
+
+/* The readback of the foliage alone (EVT176) is never asked for here. */
+static bool leaf_fs(const NvnShader *ps)
+{
+    (void)ps;
+    return false;
 }
 
 /* The readback reads a draw's outputs through the copy engine. */
@@ -1437,6 +1523,13 @@ static void game_start(bool wrong_list)
     g_fixed = block_of(FX_SIZE);
     g_snap_mem = block_of(SNAPS * 0x200);
     g_support = block_of(0x1000);
+    g_depth = block_of(0x1000);
+    g_nvn.tex[0] = calloc(NVN_TEX_BLOCK, sizeof(NvnTexHost));
+    for (uint32_t i = 1; i < 3; i++) {
+        NvnTexHost *t = nvn_tex_host(i);
+        *t = (NvnTexHost){.used = 1, .ok = 1, .width = 320 + i * 64, .height = 200, .samples = 1,
+                          .gen = 10 + i};
+    }
     for (uint32_t i = 0; i < FX_SIZE / 8; i++) {
         ((uint64_t *)g_fixed->cpu)[i] = i < FX_STAT / 8 ? mix(i, 5) : 0;
     }
@@ -1542,22 +1635,39 @@ static void replay(NvnQueueHost *q, uint32_t op, const void *pl)
     if (g_mb_cur) {
         mb_record(q, op, pl);
     }
+    if (g_mh[qi].fresh) {
+        mh_record(&g_mh[qi], op, pl);
+    }
     DkCmdBuf cb = q->cb;
     switch (op) {
     case OP_RENDER_TARGETS:
         state(cb, 0, *(const uint64_t *)pl);
+        rs->have_rt = 1;
+        rs->last_rt.depth.tex = 1 + (*(const uint64_t *)pl & 1);
+        rs->last_rt_gen[0] = nvn_tex_host(rs->last_rt.depth.tex)->gen;
         break;
+    case OP_CLEAR_DS: {
+        Cmd *c = emit(cb, C_CLEAR, 64);
+        c->n = 1;
+        c->a = *(const uint64_t *)pl;
+        break;
+    }
     case OP_VIEWPORTS: {
         const uint64_t v = *(const uint64_t *)pl;
         float d[8] = {(float)(v & 0xFFF)};
+        rs->vp[0] = (DkViewport){0, 0, (float)(16 + v % 600), (float)(16 + v % 300), 0, 1};
         state(cb, 1, v);
         dkCmdBufPushConstants(cb, g_support->gpu, SUPPORT_SIZE, 0x90, sizeof(d), d);
         break;
     }
-    case OP_BLEND:
     case OP_DEPTH_STENCIL:
+        memcpy(&rs->ds, ((const RecWords *)pl)->words, 8);
+        rs->have_ds = 1;
+        state(cb, 4, *(const uint64_t *)((const RecWords *)pl)->words);
+        break;
+    case OP_BLEND:
     case OP_SCISSORS:
-        state(cb, op == OP_BLEND ? 2 : op == OP_SCISSORS ? 3 : 4, *(const uint64_t *)pl);
+        state(cb, op == OP_BLEND ? 2 : 3, *(const uint64_t *)pl);
         break;
     case OP_PROGRAM:
         bind_program(q, pl);
@@ -1674,6 +1784,17 @@ static void one(NvnQueueHost *q, uint32_t op, uint64_t v)
     replay(q, op, &v);
 }
 
+/* A depth state: half of them test for equal depth and write none. */
+static void depth_state(NvnQueueHost *q)
+{
+    const DkDepthStencilState eq = {.depthTestEnable = 1, .depthCompareOp = DkCompareOp_Equal},
+                              wr = {.depthTestEnable = 1, .depthWriteEnable = 1,
+                                    .depthCompareOp = DkCompareOp_Less};
+    uint64_t w[2] = {2, 0};
+    memcpy(&w[1], rnd(&g_game, 2) ? &eq : &wr, 8);
+    replay(q, OP_DEPTH_STENCIL, w);
+}
+
 static void bind_buf(NvnQueueHost *q, uint32_t op, uint32_t stage, uint32_t slot, uint64_t a)
 {
     RecBuffer r = {stage, slot, a, 256};
@@ -1740,6 +1861,9 @@ static void pass(NvnQueueHost *q, uint32_t draws, uint32_t mesh_share)
     if (rnd(g, 2)) {
         one(q, OP_CLEAR_COLOR, g->s);
     }
+    if (rnd(g, 2)) {
+        one(q, OP_CLEAR_DS, g->s);
+    }
     for (uint32_t i = 0; i < draws; i++) {
         const uint32_t e = rnd(g, 1000);
         if (e < 12) {
@@ -1769,12 +1893,18 @@ static void pass(NvnQueueHost *q, uint32_t draws, uint32_t mesh_share)
             g_raw_fail = !g_raw_fail && rnd(g, 2);
         } else if (e < 62) {
             g_code_gen++; /* a shader was loaded */
+        } else if (e < 74 && e >= 68) {
+            one(q, OP_CLEAR_DS, g->s);
         } else if (e < 68) {
             RecPool tp = {0x777000 + rnd(g, 2) * 0x1000u, 256, 0};
             replay(q, OP_TEX_POOL, &tp);
         }
         if (!rnd(g, 4)) {
-            one(q, rnd(g, 2) ? OP_BLEND : OP_DEPTH_STENCIL, g->s);
+            if (rnd(g, 2)) {
+                one(q, OP_BLEND, g->s);
+            } else {
+                depth_state(q);
+            }
         }
         if (g_held[g_gq] && !rnd(g, 5)) {
             uint64_t w[2] = {0, 0};
@@ -1860,6 +1990,7 @@ static void pass(NvnQueueHost *q, uint32_t draws, uint32_t mesh_share)
 static void submit(uint32_t qi, uint32_t passes)
 {
     NvnQueueHost *q = &g_nvn.queues[qi];
+    g_mh[qi].fresh = false;
     ring_begin(q);
     bc_clear(qi);
     g_gq = qi;
@@ -1893,13 +2024,16 @@ static void give_up(uint32_t qi)
     g_whole = false;
     g_given_up += g_mb_cur != NULL;
     /* What the replay took for recorded (a table's barrier, the waits for the
-       counters, the pools) is not what is tested. */
+       counters, the pools, the depth state) is not what is tested. */
     dkQueueWaitIdle(&g_mq[qi]);
     g_mq[qi].nacc = g_mq[qi].nfe = 0;
     g_mq[qi].cs.gen++;
     g_mq[qi].gfx.gen++;
     for (uint32_t i = 0; g_snap_cur[qi] && i < SNAPS; i++) {
         g_snap_seen[i] |= g_snap_cur[qi] == &g_snap[i];
+    }
+    if (q->rs.have_ds) {
+        memcpy(&g_mq[qi].state[4], &q->rs.ds, 8);
     }
     memcpy(q->rs.tex_pool, g_mq[qi].pool[0], sizeof(q->rs.tex_pool));
     memcpy(q->rs.samp_pool, g_mq[qi].pool[1], sizeof(q->rs.samp_pool));
@@ -1909,7 +2043,7 @@ static void give_up(uint32_t qi)
 typedef struct {
     uint64_t errors, nlog[2], waits[2], idle[2], mesh, batches, batched, most_pend, splits, spills,
         soft, launched[2], counted[2], over, harvested, go, ran[8], cs_rounds, ended[16], forgot,
-        given_up;
+        given_up, hidden, copies;
 } Result_;
 
 static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list, FILE *out)
@@ -1927,6 +2061,13 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     o2n_nvn_set_data_invalidate(seed & 1 ? O2N_DATA_INVALIDATE_ON : O2N_DATA_INVALIDATE_OFF);
     o2n_nvn_set_bind_cache(O2N_BIND_CACHE_ON);
     o2n_nvn_set_mesh_batch(mode, g_tight, g_ntight);
+    /* Half of the mesh shaders leave out hidden vertices. */
+    uint64_t hidden[O2N_MESH_HIDDEN_MAX];
+    uint32_t nhidden = 0;
+    for (uint32_t i = P_TASK; i < P_CS; i += 2) {
+        hidden[nhidden++] = (uint64_t)i << 32 | 0x1000u | 16;
+    }
+    o2n_nvn_set_mesh_hidden(O2N_MESH_HIDDEN_ON, hidden, nhidden);
     for (uint32_t f = 0; f < frames; f++) {
         g_pass_on = f == 5; /* a timed frame: its first mesh draws run alone */
         for (uint32_t i = 0, n = 1 + rnd(&g_game, 2); i < n; i++) {
@@ -1987,6 +2128,8 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     res.mesh = g_mesh_recs;
     res.splits = g_splits;
     res.given_up = g_given_up;
+    res.hidden = g_hidden;
+    res.copies = g_depth_copies;
     res.spills = g_spill_takes;
     res.soft = g_soft;
     res.cs_rounds = g_c0_ring_rounds;
@@ -2047,6 +2190,12 @@ int main(int argc, char **argv)
                (unsigned long)(x->launched[0] + x->launched[1]),
                (unsigned long)(x->counted[0] + x->counted[1]), (unsigned long)x->over,
                (unsigned long)x->given_up);
+        printf("  %lu mesh dispatches read %lu copies of the depth\n", (unsigned long)x->hidden,
+               (unsigned long)x->copies);
+        if (x->copies < 5 || x->hidden <= x->copies) {
+            printf("too few mesh draws left out hidden vertices\n");
+            fail = 1;
+        }
         if (m) {
             printf("  ended by:");
             for (uint32_t k = 0; k < MB_WHY_N; k++) {

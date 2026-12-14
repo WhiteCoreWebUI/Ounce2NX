@@ -611,6 +611,26 @@ def read_mesh_batch(path):
     return mode, keys
 
 
+def read_mesh_hidden(path):
+    """The profile's 'gpu_mesh_hidden = off|on|alternate' value (None without) and its
+    'gpu_mesh_hidden_shaders = <key> ...' keys."""
+    mode, keys = None, []
+    lines = read_key_lines(path, "gpu_mesh_hidden")
+    if lines:
+        at, mode = lines[-1]
+        mode = mode.strip()
+        if mode not in ("off", "on", "alternate"):
+            die("%s: gpu_mesh_hidden must be off, on or alternate" % at)
+    for at, v in read_key_lines(path, "gpu_mesh_hidden_shaders"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_mesh_hidden_shaders takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 32:
+        die("%s: gpu_mesh_hidden_shaders lists %d keys (32 at most)" % (path, len(keys)))
+    return mode, keys
+
+
 def read_light_cap(path):
     """The profile's 'gpu_light_cap = off|count|<n>|<n> alternate' value, or None."""
     lines = read_key_lines(path, "gpu_light_cap")
@@ -1533,6 +1553,8 @@ def ini_text(profile):
                            "MiB free below which packing goes on between the passes, 0 for never"),
                           ("memory_pack_card", 1024,
                            "MiB of a file on the SD card for packed memory, 0 for none"),
+                          ("memory_pack_card_below", 1024,
+                           "MiB free below which that file is written in play, 0 for always"),
                           ("memory_oom_wait", 120,
                            "Seconds a thread waits for memory, 0 for 2 in the exception"),
                           ("memory_game_budget_mib", 16384,
@@ -1608,6 +1630,14 @@ def ini_text(profile):
         info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
                         for i in range(0, len(mbkeys), 4))
         print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb, len(mbkeys)))
+    mh, mhkeys = read_mesh_hidden(profile)
+    if mh:
+        info += "# Whether the listed mesh shaders leave out the light of vertices no pixel shows\n"
+        info += "# (o2n/config.h).\n"
+        info += "gpu_mesh_hidden = %s\n" % mh
+        info += "".join("gpu_mesh_hidden_shaders = %s\n" % " ".join(mhkeys[i:i + 4])
+                        for i in range(0, len(mhkeys), 4))
+        print("game.ini: gpu_mesh_hidden = %s, %d mesh shader(s)" % (mh, len(mhkeys)))
     lc = read_light_cap(profile)
     if lc:
         info += "# The most clustered lights a pixel of a light loop takes (o2n/config.h).\n"

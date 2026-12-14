@@ -24,7 +24,7 @@ PARTS=(
     ('static bool shader_raw(','/* --- the big-scratch queue'),
     ('/* The shader bound at deko3d graphics stage st','/* A pass-through geometry shader forwards'),
     ('static bool draw_ready(NvnQueueHost *q)\n{','/* --- NVN2 mesh draws'),
-    ('#define MESH_RING (8u << 20)','/* Commands the render (0), compute (1)'),
+    ('#define MESH_RING (40u << 20)','/* Commands the render (0), compute (1)'),
     ('static bool g_pass_mesh;','static bool meshfix_ready(void)\n{'),
     ('static void meshfix_run(','/* gpu_mesh_cull (EVT153): shaders/meshcull_csh.glsl'),
     ('#define MCULL_KEYS 64u','static bool mcull_ready(void)\n{'),
@@ -99,6 +99,14 @@ FAULTS={
         ('} else if (raw && raw->map.addr != o->map) {','} else if (false) {'),
     'a batch outlives the list that was given up':
         ('    if (g_mb_cur == b) {\n        g_mb_cur = NULL;\n        b->open = false;\n    }\n',''),
+    'a draw may write the depth and its copy stays':
+        ('        if (s.depthTestEnable && s.depthWriteEnable) {\n            d->fresh = false;','        if (false) {\n            d->fresh = false;'),
+    'the depth is copied with the batch open':
+        ('        mb_close(q, MB_WHY_COPY); /* the copy goes','        /* the copy goes'),
+    'no wait after the depth is copied':
+        ('        shader_inval(q->cb, DkBarrier_Full, 0);\n        rcw_clear((uint32_t)(q - g_nvn.queues));\n        d->w','        d->w'),
+    'the copy outlives its render target':
+        ('    case OP_RENDER_TARGETS:\n    case OP_CLEAR_DS:\n    case OP_CLEAR_TEX:','    case OP_CLEAR_DS:\n    case OP_CLEAR_TEX:'),
     'the mesh ring comes round inside a batch':
         ('            } else if (q->mesh_off + size > MESH_RING) {\n                mb_close(q, MB_WHY_ROOM);',
          '            } else if (q->mesh_off + size > MESH_RING) {\n                q->mesh_off = 0;'),

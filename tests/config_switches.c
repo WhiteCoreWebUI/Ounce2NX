@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "o2n/config.h"
+#include "o2n/cardwhen.h"
 #include "o2n/membudget.h"
 
 static int g_fail;
@@ -50,6 +51,7 @@ int main(int argc, char **argv)
     CHECK(!gi->black_watch && !gi->clear_known && !gi->watch_bad_line);
     CHECK(!gi->data_invalidate && !gi->data_invalidate_bad_line);
     CHECK(!gi->mesh_batch && !gi->mesh_batch_ntasks && !gi->mesh_batch_bad_line);
+    CHECK(!gi->mesh_hidden && !gi->mesh_hidden_n && !gi->mesh_hidden_bad_line);
     CHECK(!gi->game_handheld && !gi->game_mode_bad_line);
     CHECK(!gi->fog_grid && !gi->fog_grid_alternate && !gi->queue_times && !gi->flow_half && !gi->queue_bad_line);
     CHECK(!gi->draw_timing && !gi->draw_timing_bad_line);
@@ -66,7 +68,7 @@ int main(int argc, char **argv)
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
-    CHECK(!gi->memory_warp_bad_line);
+    CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
     free(gi);
 
@@ -116,6 +118,38 @@ int main(int argc, char **argv)
                    "memory_oom_wait = 121\n"); /* line 2 */
     CHECK(!gi->memory_oom_wait_s && gi->memory_warp_bad_line == 2);
     free(gi);
+    gi = load(dir, "memory_pack_card_below = 96\n"
+                   "memory_pack_card_below = 160\n");
+    CHECK(gi->memory_pack_card_below_mib == 160 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_below = 0\n"
+                   "memory_pack_card_below = 95\n"); /* line 2 */
+    CHECK(!gi->memory_pack_card_below_mib && gi->memory_warp_bad_line == 2);
+    free(gi);
+    {
+        /* o2n/cardwhen.h */
+        const uint64_t M = 1ull << 20;
+        uint64_t to = 0;
+        /* no limit: as before EVT175, loading or not */
+        for (int fast = 0; fast < 2; fast++) {
+            CHECK(o2n_card_when(2000 * M, 0, false, fast, &to) == O2N_CARD_AHEAD);
+            CHECK(o2n_card_when(256 * M, 0, false, fast, &to) == O2N_CARD_AHEAD);
+            CHECK(o2n_card_when(256 * M - 1, 0, false, fast, &to) == O2N_CARD_SHORT);
+            CHECK(to == 384 * M);
+        }
+        /* in play: alone from the limit on */
+        CHECK(o2n_card_when(160 * M, 160 * M, false, false, &to) == O2N_CARD_REST);
+        CHECK(o2n_card_when(160 * M - 1, 160 * M, false, false, &to) == O2N_CARD_SHORT);
+        CHECK(to == 224 * M);
+        /* a scene that loads */
+        CHECK(o2n_card_when(512 * M, 160 * M, false, true, &to) == O2N_CARD_REST);
+        CHECK(o2n_card_when(511 * M, 160 * M, false, true, &to) == O2N_CARD_AHEAD);
+        CHECK(o2n_card_when(255 * M, 160 * M, false, true, &to) == O2N_CARD_SHORT);
+        CHECK(to == 384 * M);
+        /* a map found no memory */
+        CHECK(o2n_card_when(900 * M, 160 * M, true, false, &to) == O2N_CARD_SHORT);
+        CHECK(to == 384 * M);
+    }
     gi = load(dir, "memory_pack_burst = yes\n"); /* line 1 */
     CHECK(!gi->memory_pack_burst && gi->memory_warp_bad_line == 1);
     free(gi);
@@ -211,6 +245,9 @@ int main(int argc, char **argv)
                    "gpu_mesh_batch = alternate\n"
                    "gpu_mesh_batch_tasks = 1425c3bb047acd0b a5288d0a6c4971fd\n"
                    "gpu_mesh_batch_tasks = EFAA4FA6A80BA719\n"
+                   "gpu_mesh_hidden = on\n"
+                   "gpu_mesh_hidden_shaders = fed302d791a4ba43\n"
+                   "gpu_mesh_hidden_shaders = EB021183BF9B0092\n"
                    "gpu_mesh_indexed = on\n"
                    "gpu_mesh_cull = on\n");
     CHECK(gi->mesh_cull == 1);
@@ -226,6 +263,9 @@ int main(int argc, char **argv)
     CHECK(!gi->watch_bad_line);
     CHECK(gi->data_invalidate == O2N_DATA_INVALIDATE_ALTERNATE && !gi->data_invalidate_bad_line);
     CHECK(gi->mesh_batch == O2N_MESH_BATCH_ALTERNATE && !gi->mesh_batch_bad_line);
+    CHECK(gi->mesh_hidden == O2N_MESH_HIDDEN_ON && !gi->mesh_hidden_bad_line);
+    CHECK(gi->mesh_hidden_n == 2 && gi->mesh_hidden_keys[0] == 0xfed302d791a4ba43ull &&
+          gi->mesh_hidden_keys[1] == 0xeb021183bf9b0092ull);
     CHECK(gi->mesh_batch_ntasks == 3 && gi->mesh_batch_tasks[0] == 0x1425c3bb047acd0bull &&
           gi->mesh_batch_tasks[1] == 0xa5288d0a6c4971fdull &&
           gi->mesh_batch_tasks[2] == 0xefaa4fa6a80ba719ull);

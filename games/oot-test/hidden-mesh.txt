@@ -1,0 +1,10 @@
+# The mesh shaders whose hidden vertices are left out (tools/shaders/o2n_hidden.py, o2n_meshbuild.py
+# --skip-hidden): the Lost Woods' and Sacred Forest Meadow's plants in the colour pass. own: each
+# thread outputs whole triangles of its own vertices. The same keys are in profile.ini's
+# gpu_mesh_hidden_shaders.
+fed302d791a4ba43 own
+eb021183bf9b0092 own
+604134a5262ff670 own
+3439aaa071d868ae tri
+73dc0b90c4082e43 tri
+edeefae4c37b0257 tri
