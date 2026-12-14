@@ -143,8 +143,11 @@ static void idle_queues(void)
     }
 }
 
+static void xpark_reset(void);
+
 void o2n_nvn_vpool_device_reset(void)
 {
+    xpark_reset(); /* the device's address space goes with it */
     if (g_carrier) {
         dkMemBlockDestroy(g_carrier);
         g_carrier = NULL;
@@ -944,7 +947,114 @@ struct NvnXImg {
     uint64_t depth[XIMG_DEPTH_N];    /* the depth mappings, in the order made (0: none) */
     uint8_t depth_kind[XIMG_DEPTH_N]; /* the page kind each one gives */
     bool gpu_cached;
+    const uint8_t *cpu;               /* the memory mapped (the parked ranges' key) */
+    bool resv_generic;                /* the mapping lies in a reserved range (parked before) */
+    bool resv_depth[XIMG_DEPTH_N];
 };
+
+/* GPU ranges of image mappings whose block went (o2n-local). A game may
+   finalize a pool, make it again over the same memory and keep using the
+   texture descriptors it registered before: OoT does so with its 2048x2048
+   shadow map when a scene changes. The old depth mapping's address was
+   given to other blocks meanwhile, and the texture unit read the old
+   shadow map's pages through a pitch block of another pool: a pitch mask
+   fault, the GPU channel gone. So a mapping that goes keeps its GPU range
+   reserved (sparse: what reads it gets zeros, not a fault), and a mapping
+   of the same kind over the same memory takes it again. The oldest of
+   XPARK_N ranges is given back when one more is parked. Service thread. */
+#define XPARK_N 48
+#define XPARK_GENERIC 0x100u /* the tag of a block-linear mapping (depth ones: their kind) */
+static struct {
+    const uint8_t *cpu;
+    uint64_t size, va, seq;
+    uint32_t tag;
+    bool cached;
+} g_xpark[XPARK_N];
+static uint32_t g_xpark_n;
+static uint64_t g_xpark_seq;
+static uint32_t g_xpark_parked, g_xpark_reused, g_xpark_freed, g_xpark_failed;
+
+static void xpark_put(const struct NvnXImg *x, uint64_t va, uint32_t tag, bool resv)
+{
+    if (!g_as || !x->cpu || !va) {
+        return;
+    }
+    if (!resv) {
+        Result rc = nvAddressSpaceAllocFixed(g_as, true, x->size, va);
+        if (R_FAILED(rc)) {
+            rc = nvAddressSpaceAllocFixed(g_as, false, x->size, va);
+        }
+        if (R_FAILED(rc)) {
+            if (!g_xpark_failed++) {
+                O2N_INFO("NVN: the GPU range 0x%lx (0x%lx bytes) of an image mapping that went "
+                         "could not be kept reserved: 0x%x (o2n-local)",
+                         (unsigned long)va, (unsigned long)x->size, rc);
+            }
+            return;
+        }
+    }
+    uint32_t i = g_xpark_n;
+    if (i == XPARK_N) {
+        i = 0;
+        for (uint32_t k = 1; k < XPARK_N; k++) {
+            if (g_xpark[k].seq < g_xpark[i].seq) {
+                i = k;
+            }
+        }
+        (void)nvAddressSpaceFree(g_as, g_xpark[i].va, g_xpark[i].size);
+        g_xpark_freed++;
+    } else {
+        g_xpark_n++;
+    }
+    g_xpark[i].cpu = x->cpu;
+    g_xpark[i].size = x->size;
+    g_xpark[i].va = va;
+    g_xpark[i].tag = tag;
+    g_xpark[i].cached = x->gpu_cached;
+    g_xpark[i].seq = ++g_xpark_seq;
+    if (!g_xpark_parked++) {
+        O2N_INFO("NVN: image mappings that go keep their GPU ranges reserved, for a pool made "
+                 "again over the same memory (o2n-local; first 0x%lx, 0x%lx bytes)",
+                 (unsigned long)va, (unsigned long)x->size);
+    }
+}
+
+static void xpark_reset(void)
+{
+    g_xpark_n = 0;
+}
+
+/* Maps x's memory for images (tag: XPARK_GENERIC or a depth kind), in a
+   range parked for the same memory when there is one. */
+static Result ximg_map(uint32_t slot, struct NvnXImg *x, uint32_t tag, iova_t *iova, bool *resv)
+{
+    *resv = false;
+    for (uint32_t i = 0; x->cpu && i < g_xpark_n; i++) {
+        if (g_xpark[i].cpu != x->cpu || g_xpark[i].size != x->size || g_xpark[i].tag != tag ||
+            g_xpark[i].cached != x->gpu_cached) {
+            continue;
+        }
+        uint64_t va = g_xpark[i].va;
+        g_xpark[i] = g_xpark[--g_xpark_n];
+        Result rc = nvAddressSpaceMapFixed(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2, va);
+        if (R_SUCCEEDED(rc)) {
+            *iova = va;
+            *resv = true;
+            if (!g_xpark_reused++) {
+                O2N_INFO("NVN: memory pool %u was made again over the same memory: its %s image "
+                         "mapping keeps the GPU address 0x%lx it had (o2n-local)",
+                         slot, tag == XPARK_GENERIC ? "block-linear" : "depth", (unsigned long)va);
+            }
+            return rc;
+        }
+        O2N_ERR("NVN: memory pool %u: mapping again at the kept GPU range 0x%lx failed: 0x%x; "
+                "it gets a new one",
+                slot, (unsigned long)va, rc);
+        (void)nvAddressSpaceFree(g_as, va, x->size);
+        break;
+    }
+    return nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2, iova);
+}
 
 /* deko3d 0.5.0 keeps a block's nvmap object right after its device pointer
    (dk::detail::MemBlock: ObjBase { DkDevice m_device }, then NvMap
@@ -981,6 +1091,7 @@ struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, 
         return NULL;
     }
     x->size = size;
+    x->cpu = cpu;
     x->gpu_cached = !(flags & NVN_POOL_GPU_UNCACHED);
     x->handle = block_nvmap_handle(mb, cpu, size);
     if (!x->handle) {
@@ -1054,6 +1165,8 @@ void o2n_nvn_ximg_destroy(struct NvnXImg *x)
         if (g && g_as) {
             o2n_nvn_gone_note(0, g, x->size);
             unmap_at(g);
+            xpark_put(x, g, i == 0 ? XPARK_GENERIC : x->depth_kind[i - 1],
+                      i == 0 ? x->resv_generic : x->resv_depth[i - 1]);
         }
     }
     if (x->own) {
@@ -1123,8 +1236,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
     } else if (kind == KIND_GENERIC) {
         if (!x->generic) {
             iova_t iova = 0;
-            Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
-                                          &iova);
+            Result rc = ximg_map(slot, x, XPARK_GENERIC, &iova, &x->resv_generic);
             if (R_FAILED(rc)) {
                 ONCE("NVN: memory pool %u: mapping 0x%lx bytes for block-linear images failed: "
                      "0x%x",
@@ -1157,8 +1269,7 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
         }
         if (!x->depth[d]) {
             iova_t iova = 0;
-            Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
-                                          &iova);
+            Result rc = ximg_map(slot, x, kind, &iova, &x->resv_depth[d]);
             if (R_FAILED(rc)) {
                 ONCE("NVN: memory pool %u: mapping 0x%lx bytes for depth images failed: 0x%x", slot,
                      (unsigned long)x->size, rc);
