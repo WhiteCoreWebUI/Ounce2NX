@@ -1177,6 +1177,11 @@ void o2n_nvn_block_size(uint32_t format, uint32_t *bw, uint32_t *bh);
    arrived in CPU-inaccessible texture storage after nvnTextureInitialize
    (nvn.c). */
 void o2n_nvn_nocpu_sweep(void);
+/* o2n-local. Service thread, in the replay, when a command binds a texture:
+   Switch 2 tiled data the game wrote into its CPU-visible storage after
+   nvnTextureInitialize without a flush is converted, at most once a present
+   (nvn.c raw_use). */
+void o2n_nvn_raw_use(uint32_t slot, uint64_t present);
 /* Service thread, pool_block of a finalized pool after its GPU blocks are
    gone: its converted ranges go back to the Switch 2's order (nvn.c). */
 void o2n_nvn_nocpu_pool_gone(uint32_t slot);

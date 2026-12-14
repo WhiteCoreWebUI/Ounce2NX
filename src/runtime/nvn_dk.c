@@ -8367,6 +8367,17 @@ static void bind_sbuf(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkB
     g_bc_calls++;
 }
 
+/* o2n-local: the texture behind a handle a command binds gets its Switch 2
+   tiled data converted if the game wrote it without a flush (nvn.c raw_use;
+   the terrain of Hyrule Field). */
+static void raw_use_handle(uint64_t handle)
+{
+    const NvnRegEntry *e = nvn_reg_find(false, (uint32_t)(handle & 0xFFFFFu));
+    if (e) {
+        o2n_nvn_raw_use(e->slot, g_presents_seen);
+    }
+}
+
 static void bind_tex(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkResHandle h,
                      bool image)
 {
@@ -14436,13 +14447,16 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             }
         }
     }
-    /* What it reads in its fragment stage and draws into: read back at the end. */
-    const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[DkStage_Fragment]);
+    /* What it reads in its fragment stage and draws into: read back at the end.
+       o2n-local: the vertex stage's textures too (terrain height maps). */
+    for (uint32_t vf = 0; vf < 2; vf++) {
+    const DkStage dst = vf ? DkStage_Fragment : DkStage_Vertex;
+    const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[dst]);
     for (uint32_t i = 0; fp && fp->state == 1 && i < fp->n; i++) {
         const NvnShader *sh = fp->sh[i];
-        for (uint32_t k = 0; sh && sh->dk_stage == DkStage_Fragment && k < sh->ntex; k++) {
+        for (uint32_t k = 0; sh && sh->dk_stage == dst && k < sh->ntex; k++) {
             uint32_t sl = sh->tex[k].slot;
-            uint64_t hd = q->rs.tex[NVN_STAGE_FRAGMENT][sl & 31];
+            uint64_t hd = q->rs.tex[vf ? NVN_STAGE_FRAGMENT : NVN_STAGE_VERTEX][sl & 31];
             const NvnRegEntry *e = (sl & O2N_PACK_TEX_FROM_IMAGE) || !hd
                                        ? NULL
                                        : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
@@ -14450,6 +14464,7 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
                 dd_tex_add(e->slot);
             }
         }
+    }
     }
     if (q->rs.have_rt) {
         for (uint32_t i = 0; i < q->rs.last_rt.ncolor; i++) {
@@ -21953,6 +21968,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (op == OP_TEXTURE && r->slot < 32) {
                 rs->tex[r->stage][r->slot] = r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_TEX + 8 * r->slot);
+                raw_use_handle(r->handle); /* o2n-local */
             } else if (op == OP_IMAGE && r->slot < 8) {
                 rs->img[r->stage][r->slot] = r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_IMG + 8 * r->slot);
@@ -21967,6 +21983,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (r->stage < NVN_STAGES && r->slot < O2N_PACK_C2_SEP_SLOTS) {
             if (op == OP_SEP_TEXTURE) {
                 rs->septex[r->stage][r->slot] = (uint32_t)r->handle;
+                raw_use_handle(r->handle); /* o2n-local */
                 c2_touch(rs, r->stage, O2N_PACK_C2_SEPTEX + 8 * r->slot);
             } else {
                 rs->sepsamp[r->stage][r->slot] = (uint32_t)r->handle;
@@ -28735,8 +28752,10 @@ static void fr_dump_stuck(uint32_t qi, uint64_t lo, uint64_t hi)
    the list the GPU stopped in. A queue waiting on another queue's signal,
    or on a sync no one fences, shows as a wait whose memory or fence is not
    met. */
+void o2n_nvn_event_calls_log(void);
 static void ev_stall_log(void)
 {
+    o2n_nvn_event_calls_log();
     for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
         const QueueRing *r = &g_rings[qi];
         if (!g_nvn.queues[qi].q || !r->seq) {

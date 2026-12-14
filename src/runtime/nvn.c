@@ -1483,6 +1483,9 @@ typedef struct {
     uint64_t sig; /* converted at init (raw_init): raw_sig after the exchange */
     bool at_init;
     uint64_t base; /* where the storage starts (off without the levels left out) */
+    uint32_t pool_serial; /* o2n-local: the pool record's serial when it was added */
+    uint64_t seen;        /* o2n-local: the present it was last looked at (raw_use), + 1 */
+    uint64_t born;        /* o2n-local: the latest present known when it was added, + 1 */
 } RawTex;
 
 /* Storage converted at init, by CPU address (raw_init), oldest replaced
@@ -1503,6 +1506,15 @@ static O2nSpin g_raw_lock = O2N_SPIN_INIT;
 /* Under g_raw_lock: */
 static uint64_t g_raw_made, g_raw_done, g_raw_partial, g_raw_bytes, g_raw_gone, g_raw_full,
     g_raw_split, g_raw_alias, g_raw_copies;
+/* o2n-local (raw_use): textures whose data arrived after init without a flush,
+   converted when a command bound them; of those, ones written again after an
+   earlier conversion; their bytes; looks that found nothing new; candidates
+   put out of a full list that had been used in the last RAW_EVICT_RECENT
+   presents. */
+static uint64_t g_raw_used_conv, g_raw_used_again, g_raw_used_bytes, g_raw_used_same,
+    g_raw_evict_hot;
+/* o2n-local: index + 1 into g_raw of each texture slot's candidate, 0 none. */
+static uint16_t g_raw_at[NVN_TEX_BLOCKS * NVN_TEX_BLOCK + 1];
 static uint64_t g_raw_logged; /* g_raw_done when the last summary was written */
 static uint64_t g_raw_init_logged; /* inits counted then (raw_init) */
 
@@ -1577,7 +1589,42 @@ static void raw_remove(uint32_t i)
     if (h) {
         __atomic_store_n(&h->raw, 0, __ATOMIC_RELAXED);
     }
+    if (g_raw[i].slot < sizeof(g_raw_at) / sizeof(g_raw_at[0])) {
+        g_raw_at[g_raw[i].slot] = 0;
+    }
     g_raw[i] = g_raw[--g_raw_n];
+    if (i < g_raw_n && g_raw[i].slot < sizeof(g_raw_at) / sizeof(g_raw_at[0])) {
+        g_raw_at[g_raw[i].slot] = (uint16_t)(i + 1);
+    }
+}
+
+/* o2n-local: the candidate to put out of a full list. The old rule took entry
+   0, which the swaps of raw_remove make any one: in Hyrule Field 6742
+   candidates went that way, among them terrain textures drawn every frame,
+   whose data then stayed in the Switch 2's order. Of up to RAW_EVICT_LOOK
+   entries from a rotating cursor, the first neither added nor used in the last
+   RAW_EVICT_RECENT presents (raw_use), else the cursor's. A texture just made
+   counts as used: the first rule took those first, and at the Desert
+   Colossus 844 new terrain textures went out of the list before any command
+   had bound them (runtime 76b74f02). Lock held. */
+#define RAW_EVICT_LOOK 64u
+#define RAW_EVICT_RECENT 120u
+static uint64_t g_raw_now; /* the latest present raw_use was told of */
+static uint32_t raw_victim(void)
+{
+    static uint32_t cursor;
+    for (uint32_t k = 0; k < RAW_EVICT_LOOK; k++) {
+        uint32_t i = (cursor + k) % g_raw_n;
+        const uint64_t last = g_raw[i].seen > g_raw[i].born ? g_raw[i].seen : g_raw[i].born;
+        if (last + RAW_EVICT_RECENT < g_raw_now + 1) {
+            cursor = i + 1;
+            return i;
+        }
+    }
+    uint32_t i = cursor % g_raw_n;
+    cursor = i + 1;
+    g_raw_evict_hot++;
+    return i;
 }
 
 /* Whether candidate o, converted at its init, still holds what it was left
@@ -1628,14 +1675,20 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
     }
     if (g_raw_n == RAW_MAX) {
         g_raw_full++;
-        raw_remove(0);
+        raw_remove(raw_victim());
     }
+    const NvnPoolHost *ph = pool_host(p);
     g_raw[g_raw_n++] = (RawTex){.slot = t->slot,
                                 .pool_slot = p->slot,
                                 .off = off + skip,
                                 .end = off + t->storage_size,
                                 .gpu = t->gpu,
-                                .base = off};
+                                .base = off,
+                                .pool_serial = ph ? ph->serial : 0,
+                                .born = g_raw_now + 1};
+    if (t->slot < sizeof(g_raw_at) / sizeof(g_raw_at[0])) {
+        g_raw_at[t->slot] = (uint16_t)g_raw_n;
+    }
     g_raw_made++;
     __atomic_store_n(&h->raw, 1, __ATOMIC_RELAXED);
     o2n_spin_unlock(&g_raw_lock);
@@ -1872,6 +1925,97 @@ static void raw_copy(uint64_t dst, size_t n)
     o2n_spin_unlock(&g_raw_lock);
 }
 
+/* o2n-local: nvnMemoryPoolFinalize, before the game may free the memory: its
+   candidates go, so raw_use reads no pages of it any more. */
+static void raw_pool_gone(uint32_t pool_slot)
+{
+    if (!__atomic_load_n(&g_raw_n, __ATOMIC_RELAXED)) {
+        return;
+    }
+    o2n_spin_lock(&g_raw_lock);
+    for (uint32_t i = 0; i < g_raw_n;) {
+        if (g_raw[i].pool_slot == pool_slot) {
+            raw_remove(i);
+        } else {
+            i++;
+        }
+    }
+    o2n_spin_unlock(&g_raw_lock);
+}
+
+/* o2n-local. A command binds texture slot (service thread, in the replay
+   before the submit): if it is a candidate whose storage holds data it was not
+   converted with, that data is converted now, once per present.
+   Why: the game streams the Switch 2 tiled data of many textures after
+   nvnTextureInitialize and never flushes it (the Switch 2 is coherent), so
+   raw_flush never saw them. In Hyrule Field (2026-12-14, runtime 4212e861)
+   10 textures were converted at a flush in the whole run and 4096 waited;
+   the 260x260 terrain textures (R32F heights, RGBA8 weights) were read with
+   the 32-byte chunks at +32 and +64 of each 128 bytes exchanged: ground of
+   bumps in a lattice, ridges and gaps at the tiles' edges, spikes. Their
+   read-back data comes out smooth after that exchange.
+   The data the game wrote is taken to be whole by the time a command binds
+   the texture (the Switch 2 would show it as it is). A candidate converted
+   before (at its init or here) is converted again when its signature changed:
+   the game wrote it again. One with a part converted at a flush is left to
+   the flushes. */
+void o2n_nvn_raw_use(uint32_t slot, uint64_t present)
+{
+    if (!slot || slot >= sizeof(g_raw_at) / sizeof(g_raw_at[0]) ||
+        !__atomic_load_n(&g_raw_at[slot], __ATOMIC_RELAXED)) {
+        return;
+    }
+    o2n_spin_lock(&g_raw_lock);
+    if (present > g_raw_now) {
+        g_raw_now = present;
+    }
+    uint32_t i = g_raw_at[slot];
+    RawTex *e = i && i <= g_raw_n ? &g_raw[i - 1] : NULL;
+    if (!e || e->slot != slot || e->seen == present + 1) {
+        o2n_spin_unlock(&g_raw_lock);
+        return;
+    }
+    e->seen = present + 1; /* never 0 once looked at */
+    const NvnPoolHost *ph = e->pool_slot && e->pool_slot <= NVN_MAX_POOLS
+                                ? &g_nvn.pools[e->pool_slot - 1]
+                                : NULL;
+    if (!ph || !__atomic_load_n(&ph->used, __ATOMIC_ACQUIRE) || ph->serial != e->pool_serial ||
+        !ph->cpu || e->end > ph->size || (!e->at_init && e->lo != e->hi)) {
+        o2n_spin_unlock(&g_raw_lock);
+        return;
+    }
+    uint8_t *s = ph->cpu + e->off;
+    const uint64_t n = e->end - e->off;
+    uint64_t sig = 0;
+    if (!raw_sig_mapped(s, n, &sig) || !sig || sig == e->sig) {
+        g_raw_used_same += sig != 0;
+        o2n_spin_unlock(&g_raw_lock);
+        return;
+    }
+    const bool again = e->at_init;
+    raw_swap(s, n);
+    dcache_flush(s, n);
+    e->sig = raw_sig(s, n);
+    e->at_init = true; /* raw_flush: the same data flushed converts nothing */
+    e->lo = e->off;
+    e->hi = e->end;
+    g_raw_used_conv++;
+    g_raw_used_again += again;
+    g_raw_used_bytes += n;
+    const uint64_t k = g_raw_used_conv, off = e->off;
+    const uint32_t pool_slot = e->pool_slot;
+    o2n_spin_unlock(&g_raw_lock);
+    if (k <= RAW_LOG_FIRST) {
+        const NvnTexHost *h = nvn_tex_host(slot);
+        O2N_INFO("NVN: texture %u (format 0x%x, %ux%u): Switch 2 tiled data written after its "
+                 "init without a flush, converted when a command bound it (pool %u + 0x%lx, "
+                 "0x%lx bytes%s; o2n-local)",
+                 slot, h ? h->format : 0, h ? h->width : 0, h ? h->height : 0, pool_slot,
+                 (unsigned long)off, (unsigned long)n,
+                 again ? ", written again since its last conversion" : "");
+    }
+}
+
 /* Supervisor thread, without g_raw_lock, as pend_summary and back_summary
    without theirs: a thread that holds it may be waiting for memory (raw_swap
    on a chunk that is packed or was never mapped; memory_oom_wait, 30 s at
@@ -1896,6 +2040,13 @@ static void raw_summary(bool final)
                  (unsigned long)made, (unsigned long)done, (unsigned long)(bytes >> 20), left,
                  (unsigned long)gone, (unsigned long)full, (unsigned long)split,
                  (unsigned long)alias, (unsigned long)copies);
+        O2N_INFO("NVN: Switch 2 tiled CPU data without a flush (o2n-local): %lu textures "
+                 "converted when a command bound them (%lu MiB), %lu of them written again "
+                 "after a conversion; %lu looks found nothing new; %lu put out of the full list "
+                 "while in use",
+                 (unsigned long)g_raw_used_conv, (unsigned long)(g_raw_used_bytes >> 20),
+                 (unsigned long)g_raw_used_again, (unsigned long)g_raw_used_same,
+                 (unsigned long)g_raw_evict_hot);
         O2N_INFO("NVN: Switch 2 tiled CPU data at init: %lu converted (%lu MiB), %lu of them "
                  "past an earlier init's part, %lu found converted before, %lu took over a "
                  "candidate at the same address, %lu overlap one that starts elsewhere; then %lu "
@@ -3101,6 +3252,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     /* Pending pages the service thread did not end (no call): no sweep reads
        the pool's pages once the game may free its memory. */
     nocpu_pend_pool_gone(p->slot);
+    raw_pool_gone(p->slot); /* o2n-local: raw_use reads no pages of it any more */
     __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
     p->magic = 0;
 }
@@ -6893,24 +7045,75 @@ static volatile uint32_t *event_cpu(const NvnEvent *e)
     return (volatile uint32_t *)(e->pool->mem + e->off);
 }
 
-static uint32_t nvnEventGetValue(const NvnEvent *e)
+/* o2n-local: the last CPU event calls (signals and polls), for the stall
+   report: which thread waits on or sets which event (GPU address). A poll
+   of the same event by the same thread with the same value only counts. */
+#define EVC_N 64u
+typedef struct {
+    uint64_t gpu, lr, n;
+    uint32_t value, tid;
+    uint8_t kind; /* 1 signal write, 2 signal add, 3 poll */
+} EvCall;
+static EvCall g_evc[EVC_N];
+static uint32_t g_evc_head;
+static void evc_note(const NvnEvent *e, uint8_t kind, uint32_t value, uint64_t lr)
+{
+    uint64_t tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    /* No pool_gpu here: it may make the pool's block (a service call). */
+    const NvnPoolHost *ph = pool_host(e->pool);
+    uint64_t gpu = ph && __atomic_load_n(&ph->state, __ATOMIC_ACQUIRE) == 1 && ph->gpu
+                       ? ph->gpu + (uint64_t)e->off
+                       : (uint64_t)e->pool->slot << 40 | (uint64_t)e->off;
+    uint32_t h = __atomic_load_n(&g_evc_head, __ATOMIC_RELAXED);
+    EvCall *l = &g_evc[(h - 1u) % EVC_N];
+    if (h && kind == 3 && l->kind == 3 && l->gpu == gpu && l->tid == (uint32_t)tid &&
+        l->value == value) {
+        l->n++;
+        return;
+    }
+    h = __atomic_fetch_add(&g_evc_head, 1, __ATOMIC_RELAXED);
+    EvCall *c = &g_evc[h % EVC_N];
+    *c = (EvCall){.gpu = gpu, .lr = lr, .n = 1, .value = value, .tid = (uint32_t)tid,
+                  .kind = kind};
+}
+
+void o2n_nvn_event_calls_log(void)
+{
+    uint32_t h = __atomic_load_n(&g_evc_head, __ATOMIC_RELAXED);
+    uint32_t n = h < EVC_N ? h : EVC_N;
+    O2N_INFO("NVN: CPU event calls (o2n-local): the last %u of %u, oldest first", n, h);
+    for (uint32_t i = h - n; i != h; i++) {
+        const EvCall *c = &g_evc[i % EVC_N];
+        char where[48];
+        o2n_gate_describe(c->lr, where, sizeof(where));
+        O2N_INFO("NVN:   %s event 0x%lx value 0x%x thread %u from %s (%lu times)",
+                 c->kind == 3 ? "poll" : c->kind == 2 ? "add to" : "set", (unsigned long)c->gpu,
+                 c->value, c->tid, where, (unsigned long)c->n);
+    }
+}
+
+static __attribute__((noinline)) uint32_t nvnEventGetValue(const NvnEvent *e)
 {
     volatile uint32_t *p = event_cpu(e);
     if (!p) {
         return 0;
     }
     cache_flush(e->pool, e->off, 4); /* lines cached before the GPU wrote */
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    uint32_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    evc_note(e, 3, v, (uint64_t)(uintptr_t)__builtin_return_address(0));
+    return v;
 }
 
 /* NVNeventSignalMode: 0 write, 1 add. Earlier CPU writes are published
    first (release). */
-static void nvnEventSignal(NvnEvent *e, int mode, uint32_t value)
+static __attribute__((noinline)) void nvnEventSignal(NvnEvent *e, int mode, uint32_t value)
 {
     volatile uint32_t *p = event_cpu(e);
     if (!p) {
         return;
     }
+    evc_note(e, mode == 1 ? 2 : 1, value, (uint64_t)(uintptr_t)__builtin_return_address(0));
     if (mode == 1) {
         __atomic_fetch_add(p, value, __ATOMIC_RELEASE);
     } else {

@@ -50,6 +50,9 @@ static uint64_t g_raw_made, g_raw_done, g_raw_bytes, g_raw_gone, g_raw_full, g_r
     g_raw_alias, g_raw_copies, g_raw_logged, g_raw_init_logged;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
     g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken;
+/* o2n-local: raw_use's counts (nvn.c), read by raw_summary without the lock. */
+static uint64_t g_raw_used_conv, g_raw_used_again, g_raw_used_bytes, g_raw_used_same,
+    g_raw_evict_hot;
 static uint32_t g_pend_n;
 static uint64_t g_pend_made, g_pend_late, g_pend_late_bytes, g_pend_gaveup, g_pend_gaveup_pages,
     g_pend_stopped, g_pend_full;
