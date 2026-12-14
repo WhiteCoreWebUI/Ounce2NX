@@ -92,6 +92,8 @@ void o2n_pack_cancel(uint64_t chunk);
 void o2n_pack_store_fill(void);
 /* True if the chunk may be packed now (not packed, not backed off). */
 bool o2n_pack_candidate(uint64_t chunk);
+/* o2n-local: below a little free memory with the swap on, young chunks are packed too. */
+void o2n_pack_set_urgent(bool on);
 /* The service thread gives back shader code (o2n_gb_drop, o2n_commit_drop)
    while the game runs; a pack pause reads chunks that must not go away
    meanwhile (a fault then would wait for the exception slot a paused game

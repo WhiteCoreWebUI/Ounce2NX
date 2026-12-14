@@ -109,6 +109,10 @@ void o2n_gfx_kick(void);
    does not hold it up). */
 bool o2n_nvn_post_step(void);
 bool o2n_nvn_serve_early(void);
+/* o2n-local: which fences game threads wait for (nvn.c nvnSyncWait). */
+uint64_t o2n_nvn_sync_fence_frame(uint32_t slot);
+uint64_t o2n_nvn_presents_seen(void);
+void o2n_nvn_syncwait_log(void);
 /* Queued NVN work has not all run. Any thread (nvn.c). */
 bool o2n_nvn_post_busy(void);
 bool o2n_nvn_request_ready(void);
@@ -306,6 +310,8 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
+/* o2n-local gpu_skip: draws and dispatches with these shaders are left out. */
+void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
 
 /* texture_size (o2n/config.h O2nConfig): the longest texture side drawn, 0
    for full detail. Boot, before the game runs. */

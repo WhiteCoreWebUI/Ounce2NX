@@ -2550,6 +2550,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "microsecond (gpu_timestamps raw)",
                  O2N_GAME_INFO_NAME);
     }
+    if (gi->skip_n) {
+        o2n_nvn_set_skip(gi->skip, gi->skip_n);
+    }
     if (gi->bisect_n) {
         o2n_nvn_set_bisect(gi->bisect, gi->bisect_n, gi->bisect_ms ? gi->bisect_ms : 2000);
     }

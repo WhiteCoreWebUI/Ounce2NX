@@ -761,6 +761,11 @@ typedef struct {
        the boot refuses. */
     uint64_t bisect[256];
     uint32_t bisect_n;
+    /* gpu_skip = <key> ... (o2n-local, lines add up, at most 64): every draw or
+       dispatch with one of these shaders is left out, for good (a test switch).
+       A bad line sets bisect_bad_line. */
+    uint64_t skip[64];
+    uint32_t skip_n;
     uint32_t bisect_ms;
     uint32_t bisect_bad_line;
     /* game_log = <module>+0x<offset> 0x<first word> [note]: the game's own

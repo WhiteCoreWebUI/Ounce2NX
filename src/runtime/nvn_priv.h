@@ -577,6 +577,8 @@ typedef struct {
     /* gpu_bisect (nvn_dk.c bisect_shader): 0 not looked up yet, 1 not
        listed, else 2 + its position in the list. */
     uint16_t bisect;
+    /* o2n-local gpu_skip: 0 not looked up, 1 not listed, 2 listed. */
+    uint8_t skip;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;

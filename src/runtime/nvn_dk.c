@@ -2285,6 +2285,58 @@ static bool bisect_shader(NvnShader *s)
     return s->bisect >= 2 && o2n_bisect_skips(g_bisect_phase, s->bisect - 2u);
 }
 
+/* o2n-local gpu_skip (o2n/config.h): shaders whose draws and dispatches are
+   left out for good, a test switch. */
+static uint64_t g_skip_keys[64];
+static uint32_t g_skip_n;
+static uint64_t g_skip_draws, g_skip_disp;
+
+void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n)
+{
+    if (n > 64) {
+        n = 64;
+    }
+    memcpy(g_skip_keys, keys, n * sizeof(keys[0]));
+    g_skip_n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        O2N_INFO("NVN: gpu_skip: draws and dispatches with shader %016lx are left out",
+                 (unsigned long)keys[i]);
+    }
+}
+
+static bool skip_shader(NvnShader *s)
+{
+    if (!s->skip) {
+        s->skip = 1;
+        for (uint32_t i = 0; i < g_skip_n; i++) {
+            if (g_skip_keys[i] == s->key) {
+                s->skip = 2;
+                break;
+            }
+        }
+    }
+    return s->skip == 2;
+}
+
+static bool skip_leaves_out(const NvnReplayState *rs)
+{
+    for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
+        NvnProgHost *p = rs->gprog[st] ? nvn_prog_host(rs->gprog[st]) : NULL;
+        if (!p) {
+            continue;
+        }
+        for (uint32_t i = 0; i < p->n; i++) {
+            if (p->sh[i] && skip_shader(p->sh[i])) {
+                return true;
+            }
+        }
+        if ((p->mesh_ps && skip_shader(p->mesh_ps)) || (p->mesh_vs && skip_shader(p->mesh_vs))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Polygon states bound since the start, and those whose word had deko3d's
    fill rectangle bit set (rast_bind). Service thread. */
 static uint64_t g_poly_binds, g_poly_fill;
@@ -9213,6 +9265,10 @@ static bool draw_ready(NvnQueueHost *q)
         q->rs.gs_check = 0;
         gs_check(&q->rs);
     }
+    if (g_skip_n && skip_leaves_out(&q->rs)) {
+        g_skip_draws++;
+        return false;
+    }
     if (g_bisect_phase && bisect_leaves_out(&q->rs)) {
         g_bisect_left_out++;
         return false;
@@ -10407,7 +10463,11 @@ void o2n_nvn_set_cond_wait(uint32_t mode)
    on a sync or an event (another queue's writes), or a report found no
    room in the table. A condition waits when one of its two counters is
    in the table or any of the others is set. Service thread. */
-#define RP_SLOTS 512u
+/* o2n-local: 4096 slots (512 before). Facing Kokiri village OoT writes ~1600
+   occlusion reports a frame; 512 slots overflowed and each overflow made the
+   next condition a full wait ("too many reports" ~6 a frame). */
+#define RP_BITS 12u
+#define RP_SLOTS (1u << RP_BITS)
 #define RP_PROBE 8u
 enum { RCW_COMPUTE = 1, RCW_SYNC = 2, RCW_MANY = 4, RCW_STORE = 8 };
 typedef struct {
@@ -10420,7 +10480,7 @@ static uint32_t g_rcw_dirty[NVN_MAX_QUEUES];
 
 static uint32_t rp_hash(uint64_t a)
 {
-    return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> 55) & (RP_SLOTS - 1u);
+    return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> (64u - RP_BITS)) & (RP_SLOTS - 1u);
 }
 
 /* A full barrier on queue qi: everything before it has landed. */
@@ -11118,6 +11178,10 @@ static NvnShader *mesh_vsi(NvnShader *ms)
     return ms->vsi_state == 1 ? (NvnShader *)ms->vsi : NULL;
 }
 
+static void ds_mesh(NvnQueueHost *q, uint64_t mesh, uint64_t other, bool draw);
+static void ds_wait(NvnQueueHost *q, uint8_t kind, uint8_t src, bool end);
+#define DS_WAIT_BARRIER 3u /* o2n-local: a game barrier that waits (draw_timing) */
+
 static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -11222,6 +11286,9 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     uint32_t done = 0, total = r->ind ? 1u : r->count;
     bool ok = true;
     while (ok && done < total) {
+        /* o2n-local: draw_timing charges the steps before the draw (task and
+           mesh compute, barriers) to an entry of their own. */
+        ds_mesh(q, ms->key, ts ? ts->key : 0, false);
         uint32_t n = gpu_n ? cap : (total - done < cap ? total - done : cap);
         uint32_t tn = !ts ? 0u : r->ind ? nt : (total - done < nt ? total - done : nt);
         /* Its GPU command list entries (list_ents): the mesh shader's
@@ -11465,6 +11532,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         }
         /* Only the draw follows the game's condition: the steps before it
            are the runtime's (their compute runs whatever it says). */
+        ds_mesh(q, ms->key, ps ? ps->key : 0, true);
         bool rc = rc_begin(q);
         if (vsi) {
             /* gpu_mesh_indexed: the index words as the index buffer (each
@@ -11595,7 +11663,13 @@ static void barrier(NvnQueueHost *q, uint32_t bits)
     if (bits & NVN_BARRIER_INVALIDATE_ZCULL) {
         inv |= DkInvalidateFlags_Zcull;
     }
+    if (b != DkBarrier_None) {
+        ds_wait(q, DS_WAIT_BARRIER, 0, false); /* o2n-local */
+    }
     dkCmdBufBarrier(q->cb, b, inv);
+    if (b != DkBarrier_None) {
+        ds_wait(q, DS_WAIT_BARRIER, 0, true);
+    }
 }
 
 static uint32_t copy_flags(uint32_t f)
@@ -17894,11 +17968,28 @@ static void ev_keep(NvnQueueHost *q, const RecEvent *r, bool in_block)
 
 /* A sync fence or wait of queue qi (from 0); fenced: for a wait, whether
    the sync had a fence to wait on. */
+/* o2n-local: the presents seen when a sync was last fenced, so nvnSyncWait
+   (nvn.c) can tell how many frames old the fence a game thread waits for is. */
+static uint64_t g_sync_fence_frame[NVN_MAX_SYNCS];
+
+uint64_t o2n_nvn_sync_fence_frame(uint32_t slot)
+{
+    return slot && slot <= NVN_MAX_SYNCS
+               ? __atomic_load_n(&g_sync_fence_frame[slot - 1], __ATOMIC_RELAXED)
+               : 0;
+}
+
+uint64_t o2n_nvn_presents_seen(void)
+{
+    return __atomic_load_n(&g_presents_seen, __ATOMIC_RELAXED);
+}
+
 static void ev_keep_sync(uint32_t qi, uint8_t kind, uint32_t s, bool fenced)
 {
     const bool ok = s && s <= NVN_MAX_SYNCS;
     if (ok && (kind == EV_CB_FENCE || kind == EV_Q_FENCE) && qi < NVN_MAX_QUEUES) {
         g_sync_from[s - 1] = (uint8_t)(qi + 1);
+        __atomic_store_n(&g_sync_fence_frame[s - 1], g_presents_seen, __ATOMIC_RELAXED);
     }
     EvEntry *e = ev_take(qi, kind);
     if (!e) {
@@ -17941,8 +18032,11 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
             ONCE("NVN: an event wait for an equal value runs as greater or equal (value 0x%x)",
                  r->value);
         }
-        const uint32_t wt = wt_begin(q, q->cb, WT_EVENT, r->gpu, r->value, wt_event_src(r->gpu));
+        const uint8_t src = wt_event_src(r->gpu);
+        const uint32_t wt = wt_begin(q, q->cb, WT_EVENT, r->gpu, r->value, src);
+        ds_wait(q, WT_EVENT, src, false);
         dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
+        ds_wait(q, WT_EVENT, src, true);
         wt_end(q, q->cb, wt);
         rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
     } else {
@@ -19686,6 +19780,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 cs = p->sh[i];
             }
         }
+        if (g_skip_n && cs && skip_shader(cs)) {
+            g_skip_disp++;
+            break;
+        }
         if (g_bisect_phase && cs && bisect_shader(cs)) {
             g_bisect_left_out++;
             break;
@@ -19754,9 +19852,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         uint32_t s = r->words[0];
         bool fenced = s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1;
         if (fenced) {
-            const uint32_t wt =
-                wt_begin(q, cb, WT_SYNC, 0, s, g_sync_from[s - 1] ? g_sync_from[s - 1] : WT_SRC_CPU);
+            const uint8_t src = g_sync_from[s - 1] ? g_sync_from[s - 1] : WT_SRC_CPU;
+            const uint32_t wt = wt_begin(q, cb, WT_SYNC, 0, s, src);
+            ds_wait(q, WT_SYNC, src, false);
             dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+            ds_wait(q, WT_SYNC, src, true);
             wt_end(q, cb, wt);
             rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
             list_ents(q, LIST_ENTS_DISPATCH);
@@ -20048,6 +20148,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             if (p->sh[i]->dk_stage == DkStage_Compute) {
                 cs = p->sh[i];
             }
+        }
+        if (g_skip_n && cs && skip_shader(cs)) {
+            g_skip_disp++;
+            break;
         }
         if (g_bisect_phase && cs && bisect_shader(cs)) {
             g_bisect_left_out++;
@@ -22974,11 +23078,11 @@ static void fp_texel_sites_log(uint64_t frames)
    marks. deko3d ends every counter report with a tiled cache flush, so
    these frames run slower than the others; the summary gives their GPU
    busy time. */
-#define DS_MARKS 4096u
+#define DS_MARKS 8192u /* o2n-local: 4096 before; facing Kokiri village a frame needed more */
 #define DS_EVERY 150u
 static void fp_pass_name(uint32_t i, char *name, size_t size);
 #define DS_REPORTS (1u + O2N_DT_CTRS)
-#define DS_LINES 24u
+#define DS_LINES 160u /* o2n-local: 24 before; the whole translucent pass for gpu_skip hunting */
 #define DS_PASS_LINES 16u
 
 static struct {
@@ -23062,6 +23166,81 @@ static void ds_dispatch(NvnQueueHost *q, uint64_t key)
         i = o2n_dt_find(&g_ds.dt, (uint8_t)g_fp.cur, 0, key, g_fp.frame);
     }
     ds_mark(q, i, DS_MID);
+}
+
+/* o2n-local: a wait (WT_EVENT or WT_SYNC, signalled by queue src from 1 or
+   WT_SRC_CPU) in a sampled frame on the queue that presents. It gets an
+   entry of its own (pass DS_WAIT_PASS, ps DS_WAIT_KEY | kind << 8 | src), so
+   the time the queue is held there is not charged to the draw before it;
+   end: the wait is over, a mark with no entry (what follows until the next
+   draw is charged to nothing). On the Switch 1 the queues take turns on the
+   GPU: the held time includes the work the signalling queue runs then. */
+#define DS_WAIT_PASS 0xFEu
+#define DS_WAIT_KEY 0x5741495400000000ull /* "WAIT" */
+static void ds_wait(NvnQueueHost *q, uint8_t kind, uint8_t src, bool end)
+{
+    if (!g_ds.active || !g_ds.open || !fp_queue(q)) {
+        return;
+    }
+    uint16_t i = O2N_DT_NONE;
+    if (!end && !g_ds.full) {
+        i = o2n_dt_find(&g_ds.dt, DS_WAIT_PASS, 0, DS_WAIT_KEY | (uint64_t)kind << 8 | src,
+                        g_fp.frame);
+    }
+    ds_mark(q, i, DS_MID);
+}
+
+/* o2n-local: a mesh draw (one batch) in a sampled frame on the queue that
+   presents. !draw: before the runtime's steps (task shader `other`, the mesh
+   shader's compute form, meshfix, barriers), charged to pass DS_MESH_PASS
+   as vs mesh, ps other; draw: before its draw, charged to the bound
+   targets' entry as vs mesh, ps the pixel shader `other`. mesh_draw called
+   no fp_draw before: all of it went to the draw before. */
+#define DS_MESH_PASS 0xFDu
+#define DS_MESH_KEYS 128u
+static uint64_t g_ds_mesh_keys[DS_MESH_KEYS];
+static uint32_t g_ds_mesh_nkeys;
+
+static bool ds_is_mesh(uint64_t key)
+{
+    for (uint32_t i = 0; i < g_ds_mesh_nkeys; i++) {
+        if (g_ds_mesh_keys[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ds_mesh(NvnQueueHost *q, uint64_t mesh, uint64_t other, bool draw)
+{
+    if (!g_ds.active || !g_ds.open || !fp_queue(q)) {
+        return;
+    }
+    if (!ds_is_mesh(mesh) && g_ds_mesh_nkeys < DS_MESH_KEYS) {
+        g_ds_mesh_keys[g_ds_mesh_nkeys++] = mesh;
+    }
+    uint16_t i = O2N_DT_NONE;
+    if (!g_ds.full) {
+        i = o2n_dt_find(&g_ds.dt, draw ? (uint8_t)g_fp.rt_cur : DS_MESH_PASS, mesh, other,
+                        g_fp.frame);
+    }
+    if (i == O2N_DT_NONE) {
+        g_ds.dt.lost++;
+    }
+    ds_mark(q, i, DS_MID);
+}
+
+/* The summary's name of draw table pass `pass` (a pass table entry, the
+   waits or the mesh draws' steps). */
+static void ds_pass_name(uint32_t pass, char *name, size_t size)
+{
+    if (pass == DS_WAIT_PASS) {
+        snprintf(name, size, "waits of the queue that presents");
+    } else if (pass == DS_MESH_PASS) {
+        snprintf(name, size, "mesh draws' compute steps (task, mesh, meshfix, barriers)");
+    } else {
+        fp_pass_name(pass, name, size);
+    }
 }
 
 /* At the start of frame g_fp.frame: time it draw by draw? */
@@ -23155,8 +23334,40 @@ static void ds_log(void)
     for (uint32_t i = 0; i < k; i++) {
         const O2nDrawEnt *e = &t->e[order[i]];
         char name[72];
-        fp_pass_name(e->pass, name, sizeof(name));
         uint64_t ms100 = e->ticks * 100 / nf / tpm, d10 = e->draws * 10 / nf;
+        if (e->pass == DS_WAIT_PASS) {
+            const uint32_t src = (uint32_t)(e->ps & 0xFF), kind = (uint32_t)(e->ps >> 8) & 0xFF;
+            if (src == WT_SRC_CPU) {
+                snprintf(name, sizeof(name), "the CPU");
+            } else {
+                snprintf(name, sizeof(name), "queue %u", src);
+            }
+            if (kind == DS_WAIT_BARRIER) {
+                snprintf(name, sizeof(name), "nothing (it waits for the queue's earlier work)");
+            }
+            O2N_INFO("frame pacing:   wait (o2n-local) at %s signalled by %s: %lu.%02lu ms a frame "
+                     "(%lu%%), %lu.%lu waits a frame",
+                     kind == WT_EVENT ? "an event" : kind == WT_SYNC ? "a sync" : "a game barrier",
+                     name,
+                     (unsigned long)(ms100 / 100), (unsigned long)(ms100 % 100),
+                     (unsigned long)(t->busy ? e->ticks * 100 / t->busy : 0),
+                     (unsigned long)(d10 / 10), (unsigned long)(d10 % 10));
+            continue;
+        }
+        if (e->pass == DS_MESH_PASS) {
+            O2N_INFO("frame pacing:   mesh compute steps (o2n-local) of mesh %016lx, task %016lx: "
+                     "%lu.%02lu ms a frame (%lu%%), %lu.%lu batches a frame",
+                     (unsigned long)e->vs, (unsigned long)e->ps, (unsigned long)(ms100 / 100),
+                     (unsigned long)(ms100 % 100),
+                     (unsigned long)(t->busy ? e->ticks * 100 / t->busy : 0),
+                     (unsigned long)(d10 / 10), (unsigned long)(d10 % 10));
+            continue;
+        }
+        fp_pass_name(e->pass, name, sizeof(name));
+        if (ds_is_mesh(e->vs)) {
+            const size_t l = strlen(name);
+            snprintf(name + l, sizeof(name) - l, " MESH");
+        }
         O2N_INFO("frame pacing:   %s: vs %016lx ps %016lx: %lu.%02lu ms a frame (%lu%%), "
                  "%lu.%lu draws, vertex %luk, pixel %luk invocations a frame",
                  name, (unsigned long)e->vs, (unsigned long)e->ps, (unsigned long)(ms100 / 100),
@@ -23178,7 +23389,7 @@ static void ds_log(void)
              (unsigned long)(out100 / 100), (unsigned long)(out100 % 100));
     for (uint32_t i = 0; i < np && i < DS_PASS_LINES; i++) {
         char name[72];
-        fp_pass_name(ps[i].pass, name, sizeof(name));
+        ds_pass_name(ps[i].pass, name, sizeof(name));
         uint64_t ms100 = ps[i].ticks * 100 / nf / tpm, d10 = ps[i].draws * 10 / nf;
         O2N_INFO("frame pacing:   %s: %lu.%02lu ms a frame (%lu%%), %lu.%lu draws with %u shader "
                  "pairs, vertex %luk, pixel %luk invocations a frame",
@@ -23205,8 +23416,8 @@ static void ds_log(void)
    spans. Dispatches on the big-scratch queue are only counted: the
    timestamp is a 3D engine report and that queue is made for compute
    only. */
-#define OQ_DISPATCHES 64u /* timed per frame */
-#define OQ_KEYS 12u       /* compute shaders told apart in a summary */
+#define OQ_DISPATCHES 192u /* timed per frame (o2n-local: 64 before; OoT runs ~120) */
+#define OQ_KEYS 24u        /* compute shaders told apart in a summary (o2n-local: 12) */
 #define OQ_BLOCK ((uint32_t)(FP_RING * OQ_DISPATCHES * 2u * sizeof(FpMark)))
 _Static_assert(OQ_BLOCK % DK_MEMBLOCK_ALIGNMENT == 0, "oq block size");
 
@@ -23230,11 +23441,24 @@ static struct {
     uint64_t frames, ticks, other, dispatches, untimed, big;
 } g_oq;
 
+/* o2n-local: is the compute on the other queues timed in frame `frame`?
+   With the diagnostics setting in the frames with pass timestamps (as
+   before); without it in the frames draw_timing times draw by draw, so one
+   run gives both lists. */
+static bool oq_frame(uint64_t frame)
+{
+    if (g_o2n_gfx.diagnostics) {
+        return !fp_control(frame);
+    }
+    return g_o2n_gfx.draw_timing && !g_ds.failed && frame % DS_EVERY == DS_EVERY / 2 &&
+           !fp_control_slot(frame);
+}
+
 /* Before a dispatch on queue q of shader `key`: true when it is timed (then
    oq_end follows it). */
 static bool oq_start(NvnQueueHost *q, uint64_t key)
 {
-    if (!g_fp.cpu || g_oq.failed || fp_queue(q) || fp_control(g_fp.frame)) {
+    if (!g_fp.cpu || g_oq.failed || fp_queue(q) || !oq_frame(g_fp.frame)) {
         return false;
     }
     if (!g_oq.cpu) {
@@ -23252,7 +23476,8 @@ static bool oq_start(NvnQueueHost *q, uint64_t key)
         g_oq.gpu = dkMemBlockGetGpuAddr(g_oq.mb);
         memset((void *)g_oq.cpu, 0, OQ_BLOCK);
         O2N_INFO("NVN: compute timing: dispatches on the queues that do not present are timed "
-                 "one by one in the frames with pass timestamps (up to %u a frame); the frame "
+                 "one by one in the frames with pass timestamps or timed draw by draw (up to "
+                 "%u a frame); the frame "
                  "pacing summary lists them",
                  OQ_DISPATCHES);
     }
@@ -23288,7 +23513,7 @@ static void oq_end(NvnQueueHost *q)
 /* A dispatch that goes to the big-scratch queue. */
 static void oq_big(void)
 {
-    if (g_fp.cpu && !fp_control(g_fp.frame)) {
+    if (g_fp.cpu && oq_frame(g_fp.frame)) {
         g_oq.big++;
     }
 }
@@ -23296,7 +23521,7 @@ static void oq_big(void)
 /* Frame r, FP_LAG frames later. */
 static void oq_read(uint64_t r)
 {
-    if (!g_fp.cpu || fp_control(r)) {
+    if (!g_fp.cpu || !oq_frame(r)) {
         return;
     }
     g_oq.frames++;
@@ -23663,6 +23888,11 @@ static void fp_pass_log(uint64_t n)
              g_clear_skip_mode == O2N_CLEAR_SKIP_OFF         ? "off"
              : g_clear_skip_mode == O2N_CLEAR_SKIP_ALTERNATE ? "alternate"
                                                              : "on");
+    if (g_skip_n) {
+        O2N_INFO("frame pacing: gpu_skip (o2n-local) has left out %lu draws and %lu dispatches "
+                 "so far (%u shaders listed)",
+                 (unsigned long)g_skip_draws, (unsigned long)g_skip_disp, g_skip_n);
+    }
     bw_window_log(n);
     O2N_INFO("frame pacing: the runtime's shader cache invalidations %lu.%lu a frame, %lu.%lu of "
              "them without the instruction cache (gpu_data_invalidate %s, now %s)",
@@ -24343,6 +24573,7 @@ static void fp_window_log(void)
                       (unsigned long)(gb / 10), (unsigned long)(gb % 10),
                       (unsigned long)(ge / 10), (unsigned long)(ge % 10),
                       (unsigned long)g_fp.w.gap_n, (unsigned long)g_fp.w.edge_n);
+        o2n_nvn_syncwait_log(); /* o2n-local */
     }
     uint32_t top[3];
     top[0] = fp_top_op(g_fp.w.nc, NULL, 0);

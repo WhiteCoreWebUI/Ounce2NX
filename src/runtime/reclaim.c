@@ -1402,6 +1402,8 @@ static uint64_t pass(uint64_t want, bool background, bool failed, bool service)
    preemption-free section of the SDK, whose fault came back for good. Since
    EVT167 such a touch is served (o2n_pack_section_fault, pack.c). */
 #define PACK_EARLY (1024ull << 20)
+/* o2n-local: below this with the swap on, young chunks are packed too (pack.c). */
+#define PACK_URGENT_BELOW (160ull << 20)
 #define PACK_EARLY_EVERY_NS (2000ull * 1000000ull)
 /* With swap (o2n/swap.h): from 1.5 GiB free, every 500 ms, with memory_pack = own (with the
    lazy heap included these passes froze the menu; from 512 MiB the store found no room left
@@ -1684,6 +1686,7 @@ void o2n_reclaim_tick(void)
         }
     }
     uint64_t left = free_bytes();
+    o2n_pack_set_urgent(o2n_swap_on() && left < PACK_URGENT_BELOW);
     uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
     if (left < g_low_win) {
         g_low_win = left;

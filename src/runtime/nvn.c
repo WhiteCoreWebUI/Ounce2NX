@@ -2585,7 +2585,96 @@ static void nvnSyncFinalize(NvnSync *s)
     s->magic = 0;
 }
 
-static int nvnSyncWait(const NvnSync *s, uint64_t timeout)
+/* o2n-local: which waits of the game hold its threads, by the code that
+   waits (its return address) and by how many frames old the fence is: 0 =
+   fenced in the frame being made, 1 = the frame before. Logged with the
+   frame pacing summary and then cleared. */
+#define SW_SITES 16u
+typedef struct {
+    uint64_t at;
+    uint64_t n, ns, ns_max;
+    uint64_t lag[3]; /* waits for a fence 0, 1, 2 or more frames old */
+    uint64_t lag_ns[3];
+} SwSite;
+static SwSite g_sw[SW_SITES];
+static uint64_t g_sw_other;
+
+static void sw_note(uint64_t at, uint32_t slot, uint64_t ns)
+{
+    uint64_t f = o2n_nvn_sync_fence_frame(slot), now = o2n_nvn_presents_seen();
+    uint32_t lag = now > f ? (now - f > 2 ? 2u : (uint32_t)(now - f)) : 0u;
+    for (uint32_t i = 0; i < SW_SITES; i++) {
+        uint64_t cur = __atomic_load_n(&g_sw[i].at, __ATOMIC_ACQUIRE);
+        if (!cur) {
+            uint64_t z = 0;
+            if (!__atomic_compare_exchange_n(&g_sw[i].at, &z, at, false, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_ACQUIRE)) {
+                cur = z;
+            } else {
+                cur = at;
+            }
+        }
+        if (cur != at) {
+            continue;
+        }
+        SwSite *w = &g_sw[i];
+        __atomic_add_fetch(&w->n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&w->ns, ns, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&w->lag[lag], 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&w->lag_ns[lag], ns, __ATOMIC_RELAXED);
+        uint64_t m = __atomic_load_n(&w->ns_max, __ATOMIC_RELAXED);
+        while (ns > m && !__atomic_compare_exchange_n(&w->ns_max, &m, ns, false,
+                                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        }
+        return;
+    }
+    __atomic_add_fetch(&g_sw_other, ns, __ATOMIC_RELAXED);
+}
+
+void o2n_nvn_syncwait_log(void)
+{
+    static uint64_t last_frame;
+    uint64_t now = o2n_nvn_presents_seen();
+    uint64_t nf = now > last_frame ? now - last_frame : 1;
+    last_frame = now;
+    for (uint32_t i = 0; i < SW_SITES; i++) {
+        SwSite *w = &g_sw[i];
+        uint64_t at = __atomic_load_n(&w->at, __ATOMIC_ACQUIRE);
+        if (!at) {
+            continue;
+        }
+        uint64_t n = __atomic_exchange_n(&w->n, 0, __ATOMIC_RELAXED);
+        uint64_t ns = __atomic_exchange_n(&w->ns, 0, __ATOMIC_RELAXED);
+        uint64_t mx = __atomic_exchange_n(&w->ns_max, 0, __ATOMIC_RELAXED);
+        uint64_t l[3], lns[3];
+        for (int k = 0; k < 3; k++) {
+            l[k] = __atomic_exchange_n(&w->lag[k], 0, __ATOMIC_RELAXED);
+            lns[k] = __atomic_exchange_n(&w->lag_ns[k], 0, __ATOMIC_RELAXED);
+        }
+        if (!n) {
+            continue;
+        }
+        char where[48];
+        o2n_gate_describe(at, where, sizeof(where));
+        uint64_t us = ns / 1000 / nf;
+        O2N_INFO("frame pacing: sync waits (o2n-local) from %s: %lu.%lu a frame, %lu.%02lu ms a "
+                 "frame waited (longest %lu us); fence of this frame %lu (%lu us), of the frame "
+                 "before %lu (%lu us), older %lu (%lu us)",
+                 where, (unsigned long)(n * 10 / nf / 10), (unsigned long)(n * 10 / nf % 10),
+                 (unsigned long)(us / 1000), (unsigned long)(us % 1000 / 10),
+                 (unsigned long)(mx / 1000), (unsigned long)l[0],
+                 (unsigned long)(lns[0] / 1000), (unsigned long)l[1],
+                 (unsigned long)(lns[1] / 1000), (unsigned long)l[2],
+                 (unsigned long)(lns[2] / 1000));
+    }
+    uint64_t o = __atomic_exchange_n(&g_sw_other, 0, __ATOMIC_RELAXED);
+    if (o) {
+        O2N_INFO("frame pacing: sync waits (o2n-local) from other places: %lu us a frame",
+                 (unsigned long)(o / 1000 / nf));
+    }
+}
+
+static int sync_wait_inner(const NvnSync *s, uint64_t timeout)
 {
     uint32_t slot = sync_slot(s);
     if (!slot) {
@@ -2616,6 +2705,18 @@ static int nvnSyncWait(const NvnSync *s, uint64_t timeout)
         }
         first = false;
     }
+}
+
+static __attribute__((noinline)) int nvnSyncWait(const NvnSync *s, uint64_t timeout)
+{
+    uint64_t at = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    uint64_t t0 = armGetSystemTick();
+    int r = sync_wait_inner(s, timeout);
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    if (timeout) {
+        sw_note(at, sync_slot(s), ns);
+    }
+    return r;
 }
 
 /* --- memory pools and buffers ----------------------------------------------------- */

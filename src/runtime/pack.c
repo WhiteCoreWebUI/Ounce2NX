@@ -78,7 +78,7 @@ static struct {
     uint64_t packed_now, own_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
-        held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full,
+        held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full, urgent,
         quiet, ran_on, held_set, kept, kept_full;
 } g_st;
 
@@ -544,6 +544,13 @@ bool o2n_pack_own_init(void)
 
 /* ---- packing (supervisor) */
 
+static bool g_urgent; /* o2n-local: see o2n_pack_prepare */
+
+void o2n_pack_set_urgent(bool on)
+{
+    __atomic_store_n(&g_urgent, on, __ATOMIC_RELAXED);
+}
+
 bool o2n_pack_candidate(uint64_t chunk)
 {
     Where w;
@@ -590,13 +597,23 @@ int o2n_pack_prepare(uint64_t chunk, uint64_t *hash)
     /* Cold: the same bytes as a read at least O2N_PACK_COLD_SECONDS ago
        (a chunk the game writes is left alone; one it restores starts over). */
     uint32_t t = now_s();
-    if (!s->seen_s || s->seen != h) {
+    /* o2n-local: memory nearly gone with the swap on (o2n_pack_set_urgent): a
+       scene load writes everything fresh, so nothing is cold and the game runs
+       out (Kokiri Forest, 4 GB). Young chunks are packed too; the commit still
+       hashes the chunk with the game paused, and one that comes right back is
+       backed off as usual. */
+    if (__atomic_load_n(&g_urgent, __ATOMIC_RELAXED) &&
+        (!s->seen_s || s->seen != h || t - s->seen_s < O2N_PACK_COLD_SECONDS_SWAP)) {
+        s->seen = h;
+        s->seen_s = t ? t : 1;
+        g_st.urgent++;
+    } else if (!s->seen_s || s->seen != h) {
         s->seen = h;
         s->seen_s = t ? t : 1;
         g_st.noted++;
         return 0;
-    }
-    if (t - s->seen_s < (o2n_swap_on() ? O2N_PACK_COLD_SECONDS_SWAP : O2N_PACK_COLD_SECONDS)) {
+    } else if (t - s->seen_s <
+               (o2n_swap_on() ? O2N_PACK_COLD_SECONDS_SWAP : O2N_PACK_COLD_SECONDS)) {
         g_st.young++;
         return 0;
     }
@@ -1618,6 +1635,11 @@ void o2n_pack_log(bool final)
                  (unsigned long)g_st.swap_backs, (unsigned long)rd, (unsigned long)rms,
                  (unsigned long)rmax, (unsigned long)wr, (unsigned long)(wf + g_st.spill_failed),
                  (unsigned long)g_st.swap_failed, (unsigned long)g_st.ring_full);
+    }
+    if (g_st.urgent) {
+        O2N_INFO("memory packing:   %lu young chunks taken while memory was nearly gone "
+                 "(o2n-local urgent packing)",
+                 (unsigned long)g_st.urgent);
     }
     const uint64_t raw = g_st.packed_now * CHUNK, store = g_room.pages * CHUNK;
     const uint64_t lazy = (g_st.packed_now - g_st.own_now) * CHUNK;

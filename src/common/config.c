@@ -1339,6 +1339,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 !gi->bisect_bad_line) {
                 gi->bisect_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_skip") == 0) {
+            if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->bisect_bad_line) {
+                gi->bisect_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_bisect_ms") == 0) {
             char *end = NULL;
             unsigned long v = strtoul(val, &end, 10);
