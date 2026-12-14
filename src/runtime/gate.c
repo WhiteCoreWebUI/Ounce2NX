@@ -127,6 +127,11 @@ const char *o2n_gate_svc_name(uint32_t n)
 static uint32_t g_threads[O2N_GATE_MAX_THREADS];
 static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS]; /* CreateThread's argument */
 static uint32_t g_threads_full; /* a game thread the list could not hold */
+/* Its thread id (0: not known) and its own priority (gate.h
+   o2n_gate_own_priority): written before the thread starts, the id last, and
+   the id cleared before the slot is free again. */
+static uint64_t g_thread_id[O2N_GATE_MAX_THREADS];
+static int32_t g_thread_prio[O2N_GATE_MAX_THREADS];
 /* Its TLS address, once it is known (o2n_gate_threads_at), and the threads that
    made an SVC, each by the thread itself: a handle leads to the thread id, and
    that to the TLS. The tid is written before the TLS and cleared after it. */
@@ -381,6 +386,13 @@ void o2n_gate_note_thread(uint32_t handle)
         if (__atomic_compare_exchange_n(&g_threads[i], &z, handle, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_RELEASE);
+            u64 tid = 0;
+            s32 prio = -1;
+            if (R_SUCCEEDED(svcGetThreadId(&tid, handle)) &&
+                R_SUCCEEDED(svcGetThreadPriority(&prio, handle))) {
+                __atomic_store_n(&g_thread_prio[i], prio, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_thread_id[i], tid, __ATOMIC_RELEASE);
+            }
             return;
         }
     }
@@ -394,12 +406,50 @@ static void forget_thread(uint32_t handle)
 {
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t h = handle;
+        if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
+            __atomic_store_n(&g_thread_id[i], 0, __ATOMIC_RELEASE);
+        }
         if (__atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_thread_arg[i], 0, __ATOMIC_RELEASE);
             __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_RELEASE);
         }
     }
+}
+
+/* The place of the thread with that id, or O2N_GATE_MAX_THREADS. */
+static uint32_t thread_place(uint64_t tid)
+{
+    uint32_t i = 0;
+    while (i < O2N_GATE_MAX_THREADS &&
+           (!tid || __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE) != tid)) {
+        i++;
+    }
+    return i;
+}
+
+int32_t o2n_gate_own_priority(uint64_t *tid)
+{
+    u64 id = 0;
+    if (R_FAILED(svcGetThreadId(&id, CUR_THREAD_HANDLE))) {
+        id = 0;
+    }
+    if (tid) {
+        *tid = id;
+    }
+    uint32_t i = thread_place(id);
+    return i < O2N_GATE_MAX_THREADS ? __atomic_load_n(&g_thread_prio[i], __ATOMIC_ACQUIRE) : -1;
+}
+
+bool o2n_gate_thread_at(uint32_t at, uint32_t *handle, uint64_t *tid, int32_t *own_prio)
+{
+    if (at >= O2N_GATE_MAX_THREADS) {
+        return false;
+    }
+    *tid = __atomic_load_n(&g_thread_id[at], __ATOMIC_ACQUIRE);
+    *handle = __atomic_load_n(&g_threads[at], __ATOMIC_ACQUIRE);
+    *own_prio = __atomic_load_n(&g_thread_prio[at], __ATOMIC_ACQUIRE);
+    return *tid && *handle;
 }
 
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
@@ -436,6 +486,8 @@ void o2n_gate_reset(void)
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
+    o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
+    o2n_memset(g_thread_prio, 0, sizeof(g_thread_prio));
     o2n_memset(g_thread_arg, 0, sizeof(g_thread_arg));
     o2n_memset(g_thread_tls, 0, sizeof(g_thread_tls));
     o2n_memset(g_tls_of, 0, sizeof(g_tls_of));
@@ -1038,7 +1090,7 @@ static uint32_t gb_ahead(uint64_t addr, uint64_t size, uint32_t svc)
         return 0;
     }
     uint32_t rc = o2n_gb_back(&g_o2n_gb, addr, size, &k_gate_gb_ops);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < o2n_oom_tries(); t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
@@ -1060,7 +1112,7 @@ static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     /* Out of memory: ask the supervisor for a reclaim pass and try again, as
        the exception entry does (o2n/commit.h). This thread holds its
        in-flight slot, so the pass leaves its arguments alone. */
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < o2n_oom_tries(); t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
@@ -1306,7 +1358,7 @@ uint32_t o2n_gate_commit(uint64_t addr, uint64_t size)
     }
     uint64_t chunk = 0;
     uint32_t rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < o2n_oom_tries(); t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
@@ -1436,6 +1488,7 @@ static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
 #define PHYS_BIG_LOGGED 24u
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
 #define PHYS_QUERY_MAX 256u
+#define PHYS_EMPTY_LONG 10u
 
 /* Bytes of [addr, addr + size) the kernel has mapped (any state but free);
    UINT64_MAX if QueryMemory failed or the range has too many blocks. */
@@ -1487,11 +1540,16 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
        runtime's own maps do (o2n/commit.h): on the Switch 2 the game had
        far more memory, and its own heap holds pages it never wrote. Once
        two passes found nothing to give back, the failure goes to the game
-       (an SDK may map until a map fails and then trim its caches). */
+       (an SDK may map until a map fails and then trim its caches). With
+       memory_oom_wait, after PHYS_EMPTY_LONG: what is busy in one pass may be
+       cold in the next. */
+    const uint32_t empty_max = __atomic_load_n(&g_o2n_commit.oom_tries, __ATOMIC_RELAXED)
+                                   ? PHYS_EMPTY_LONG
+                                   : 2;
     uint32_t tries = 0;
     uint32_t empty0 = __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE);
-    for (; n == 0x2C && o2n_commit_rc_waits(rc) && tries < O2N_COMMIT_OOM_TRIES &&
-           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < 2;
+    for (; n == 0x2C && o2n_commit_rc_waits(rc) && tries < o2n_oom_tries() &&
+           __atomic_load_n(&g_o2n_commit.oom_empty, __ATOMIC_ACQUIRE) - empty0 < empty_max;
          tries++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
@@ -1932,6 +1990,25 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         }
         o2n_svc_invoke(r, 0x0B);
         break;
+    case 0x0D: { /* SetThreadPriority */
+        /* Noted before the call: a thread that puts its own priority back at
+           this moment (gfx.c unboost_caller) reads the new one, or reads it
+           after it wrote the old one and writes again. */
+        u64 tid = 0;
+        uint32_t at = O2N_GATE_MAX_THREADS;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, (Handle)in[0]))) {
+            at = thread_place(tid);
+        }
+        int32_t was = at < O2N_GATE_MAX_THREADS
+                          ? __atomic_exchange_n(&g_thread_prio[at], (int32_t)in[1],
+                                                __ATOMIC_ACQ_REL)
+                          : -1;
+        o2n_svc_invoke(r, 0x0D);
+        if ((uint32_t)r[0] != 0 && at < O2N_GATE_MAX_THREADS) {
+            __atomic_store_n(&g_thread_prio[at], was, __ATOMIC_RELEASE);
+        }
+        break;
+    }
     case 0x0F: { /* SetThreadCoreMask */
         int32_t core = (int32_t)r[1];
         uint64_t mask = r[2];
@@ -2120,6 +2197,17 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
         phys_call(n, in, r, site_of(f));
+        break;
+    case 0x36: /* SynchronizePreemptionState, at the end of one of the SDK's sections */
+        /* Only a pinned thread may call it: from any other it ends the process
+           (EVT168). The SDK looked at the flag, but a fault served since then
+           (o2n_unpin_tramp) has let the thread go already. */
+        if (*(volatile uint16_t *)((uintptr_t)armGetTls() + 0x102)) {
+            o2n_svc_invoke(r, n);
+        } else {
+            r[0] = 0;
+        }
+        o2n_pack_section_over();
         break;
     default:
         if (n >= 0x80) {

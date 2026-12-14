@@ -131,6 +131,14 @@ uint32_t o2n_gate_threads_at(uint32_t *out, uint8_t *at, uint32_t max);
 /* The TLS address of the thread at that place, 0 while it is not known (it
    has made no SVC yet, or it has exited). */
 uint64_t o2n_gate_thread_tls(uint8_t at);
+/* A game thread's own priority: what CreateThread or the game's last
+   SetThreadPriority gave it. svcGetThreadPriority answers the priority it
+   runs at, which is a waiting thread's while it holds a mutex one waits for
+   (the kernel's priority inheritance). -1: not known. The calling thread's: */
+int32_t o2n_gate_own_priority(uint64_t *tid);
+/* The thread at place at (0 to O2N_GATE_MAX_THREADS - 1) of the list; false:
+   none there. Any thread. */
+bool o2n_gate_thread_at(uint32_t at, uint32_t *handle, uint64_t *tid, int32_t *own_prio);
 /* Nonzero while it stands in one of the SDK's preemption-free sections: the
    disable count at TLS + 0x100 (low half), and the flag at TLS + 0x102 the
    kernel sets when it pins the thread (high half). */

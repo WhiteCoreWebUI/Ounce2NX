@@ -21,8 +21,8 @@ Other games are untested.
 
 ## Zelda: Ocarina of Time (this fork)
 
-This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest test
-build is EVT167 (2026-12-13).
+This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest
+tested build is EVT170 (2026-12-14).
 
 <img src="docs/zelda-evt/evt167.jpg" width="480" alt="EVT167: the Spirit Temple on a Switch 1, on battery">
 
@@ -32,8 +32,7 @@ build is EVT167 (2026-12-13).
   Temple run at 20 to 24 fps and its entrance hall at about 16. The target
   is a steady 20 fps on battery, then 30.
 - **Does not work yet:** the warp with the ocarina runs out of memory in its
-  loading screen. A few single frames take 0.2 to 0.8 s, and a texture
-  flickers now and then.
+  loading screen and the game closes. A texture flickers now and then.
 - **By hand:** the desktop app does not make all of its files yet.
 
 More about it:
@@ -154,7 +153,8 @@ Nintendo. Game names belong to their owners.
   priority when memory is short
   ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)); and
   memory brought in for a thread that faults inside a preemption-free
-  section, outside the exception
+  section, outside the exception, and packed memory moved to a file on the
+  SD card
   ([2e96055](https://github.com/WhiteCoreWebUI/Ounce2NX/commit/2e96055))
 - [robbcocco](https://github.com/robbcocco): the IPC buffers a request in
   flight keeps from memory passes

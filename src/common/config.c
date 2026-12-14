@@ -1,4 +1,5 @@
 #include "o2n/config.h"
+#include "o2n/cubefaces.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/bisect.h"
@@ -705,6 +706,62 @@ static bool hook_reg_parse(const char *n, const char *kinds, uint32_t *reg, uint
     return true;
 }
 
+/* cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]:
+   the entry form of a patch line, the register the runtime may set (w0..w15)
+   and three it reads (0..28), four different ones (o2n/config.h). */
+static bool cube_faces_parse(const char *val, O2nGameInfo *gi)
+{
+    O2nPatch p;
+    uint32_t reg[4], used;
+    if (!o2n_patch_parse_entry(val, &p) || !hook_reg_parse(p.note, "w", &reg[0], &used)) {
+        return false;
+    }
+    const char *q = p.note + used;
+    for (uint32_t i = 1; i < 4; i++) {
+        char *end;
+        if (q[0] != (i < 3 ? 'w' : 'x') || q[1] < '0' || q[1] > '9') {
+            return false;
+        }
+        unsigned long r = strtoul(q + 1, &end, 10);
+        if (r > 28 || (*end && *end != ' ' && *end != '\t')) {
+            return false;
+        }
+        reg[i] = (uint32_t)r;
+        for (uint32_t k = 0; k < i; k++) {
+            if (reg[k] == reg[i]) {
+                return false;
+            }
+        }
+        q = end + strspn(end, " \t");
+    }
+    char rest[O2N_PATCH_NOTE_MAX];
+    o2n_strlcpy(rest, q, sizeof(rest));
+    o2n_strlcpy(p.note, rest, sizeof(p.note));
+    gi->cube_faces = p;
+    for (uint32_t i = 0; i < 4; i++) {
+        gi->cube_faces_reg[i] = (uint8_t)reg[i];
+    }
+    return true;
+}
+
+/* gpu_probe_every = <n> [alternate] (o2n/config.h). */
+static bool probe_every_parse(const char *val, O2nGameInfo *gi)
+{
+    char *end;
+    if (val[0] < '0' || val[0] > '9') {
+        return false;
+    }
+    unsigned long n = strtoul(val, &end, 10);
+    const char *q = end + strspn(end, " \t");
+    bool alt = strcmp(q, "alternate") == 0;
+    if (n < 1 || n > O2N_CUBE_EVERY_MAX || (*q && (!alt || q == end || n == 1))) {
+        return false;
+    }
+    gi->cube_every = (uint32_t)n;
+    gi->cube_alternate = alt;
+    return true;
+}
+
 static bool present_gate_parse(const char *val, O2nGameInfo *gi)
 {
     O2nPatch p;
@@ -885,7 +942,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         return false;
     }
     char line[640];
-    uint32_t lineno = 0, keep_line = 0;
+    uint32_t lineno = 0, keep_line = 0, every_line = 0;
     while (fgets(line, sizeof(line), f)) {
         lineno++;
         char *s = trim(line);
@@ -1068,6 +1125,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                  !*val) &&
                 !gi->present_gate_keep_bad_line) {
                 gi->present_gate_keep_bad_line = lineno;
+            }
+        } else if (strcmp(key, "cube_faces") == 0) {
+            if (!gi->has_cube_faces && cube_faces_parse(val, gi)) {
+                gi->has_cube_faces = true;
+            } else if (!gi->cube_faces_bad_line) {
+                gi->cube_faces_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_probe_every") == 0) {
+            every_line = lineno;
+            if (!probe_every_parse(val, gi) && !gi->cube_faces_bad_line) {
+                gi->cube_faces_bad_line = lineno;
             }
         } else if (strcmp(key, "scene_gpu_time") == 0) {
             if (!gi->has_scene_gpu_time && scene_gpu_time_parse(val, gi)) {
@@ -1261,6 +1329,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->data_invalidate_bad_line) {
                 gi->data_invalidate_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_mesh_batch") == 0) {
+            static const char *const k_mb[] = {"off", "on", "alternate"}; /* O2N_MESH_BATCH_* */
+            int i2 = lookup(val, k_mb, 3);
+            if (i2 >= 0) {
+                gi->mesh_batch = (uint32_t)i2;
+            } else if (!gi->mesh_batch_bad_line) {
+                gi->mesh_batch_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_batch_tasks") == 0) {
+            if (!o2n_bisect_add_keys(val, gi->mesh_batch_tasks, &gi->mesh_batch_ntasks,
+                                     O2N_MESH_BATCH_TASKS_MAX) &&
+                !gi->mesh_batch_bad_line) {
+                gi->mesh_batch_bad_line = lineno;
+            }
         } else if (strcmp(key, "game_mode") == 0) {
             static const char *const k_gm[] = {"console", "handheld"};
             int i2 = lookup(val, k_gm, 2);
@@ -1268,6 +1350,59 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->game_handheld = (uint32_t)i2;
             } else if (!gi->game_mode_bad_line) {
                 gi->game_mode_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_fog_grid") == 0) {
+            static const char *const k_fg[] = {"off", "alternate"};
+            int i2 = lookup(val, k_fg, 2);
+            if (i2 >= 0) {
+                gi->fog_grid = i2 ? O2N_FOG_GRID_ALTERNATE : 0;
+                gi->fog_grid_alternate = (uint32_t)i2;
+            } else if (parse_u64(val, &u) && u >= O2N_FOG_GRID_MIN && u <= O2N_FOG_GRID_MAX) {
+                gi->fog_grid = (uint32_t)u;
+                gi->fog_grid_alternate = 0;
+            } else if (!gi->queue_bad_line) {
+                gi->queue_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_times") == 0) {
+            static const char *const k_qt[] = {"off", "on"};
+            int i2 = lookup(val, k_qt, 2);
+            if (i2 >= 0) {
+                gi->queue_times = (uint32_t)i2;
+            } else if (!gi->queue_bad_line) {
+                gi->queue_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_flow_half") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->flow_half = (uint32_t)i2;
+            } else if (!gi->queue_bad_line) {
+                gi->queue_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_draw_timing") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->draw_timing = (uint32_t)i2;
+            } else if (!gi->draw_timing_bad_line) {
+                gi->draw_timing_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_light_cap") == 0) {
+            static const char *const k_lc[] = {"off", "count"};
+            int i2 = lookup(val, k_lc, 2);
+            char *end;
+            unsigned long n = strtoul(val, &end, 10);
+            while (*end == ' ' || *end == '\t') {
+                end++;
+            }
+            bool alt = strcmp(end, "alternate") == 0;
+            if (i2 >= 0) {
+                gi->light_cap = i2 ? O2N_LIGHT_CAP_COUNT : 0;
+                gi->light_cap_alternate = 0;
+            } else if (val[0] >= '0' && val[0] <= '9' && n >= 1 && n <= O2N_LIGHT_CAP_MAX &&
+                       (!*end || alt)) {
+                gi->light_cap = (uint32_t)n;
+                gi->light_cap_alternate = alt;
+            } else if (!gi->light_cap_bad_line) {
+                gi->light_cap_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_clear_known") == 0) {
             static const char *const k_ck[] = {"off", "probe", "on"}; /* O2N_CLEAR_KNOWN_* */
@@ -1290,6 +1425,22 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->cached_pools = (uint32_t)i2;
             } else if (!gi->cached_pools_bad_line) {
                 gi->cached_pools_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_readback_cached") == 0) {
+            static const char *const k_rb[] = {"off", "on"};
+            int i2 = lookup(val, k_rb, 2);
+            if (i2 >= 0) {
+                gi->readback_cached = (uint32_t)i2;
+            } else if (!gi->readback_cached_bad_line) {
+                gi->readback_cached_bad_line = lineno;
+            }
+        } else if (strcmp(key, "caller_priority") == 0) {
+            static const char *const k_pr[] = {"current", "own"};
+            int i2 = lookup(val, k_pr, 2);
+            if (i2 >= 0) {
+                gi->caller_prio_own = (uint32_t)i2;
+            } else if (!gi->caller_prio_bad_line) {
+                gi->caller_prio_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_pool_parts") == 0) {
             if (parse_u64(val, &u) && u >= 16 && u <= 4096) {
@@ -1317,6 +1468,26 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->memory_pack_steady_mib = (uint32_t)u;
             } else if (!gi->memory_pack_steady_bad_line) {
                 gi->memory_pack_steady_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card") == 0) {
+            if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 64)) {
+                gi->memory_pack_card_mib = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_burst") == 0) {
+            static const char *const k_pb[] = {"off", "on"};
+            int i2 = lookup(val, k_pb, 2);
+            if (i2 >= 0) {
+                gi->memory_pack_burst = (uint32_t)i2;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_oom_wait") == 0) {
+            if (parse_u64(val, &u) && u <= 120) {
+                gi->memory_oom_wait_s = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_ordered_dither") == 0) {
             static const char *const k_di[] = {"keep", "flat"};
@@ -1489,6 +1660,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     fclose(f);
     if (gi->present_gate_keep_n && !gi->has_present_gate && !gi->present_gate_keep_bad_line) {
         gi->present_gate_keep_bad_line = keep_line; /* keys for a gate that is not there */
+    }
+    if (gi->cube_every > 1 && !gi->has_cube_faces && !gi->cube_faces_bad_line) {
+        gi->cube_faces_bad_line = every_line; /* no hook to do it with */
     }
     return gi->title_id != 0;
 }

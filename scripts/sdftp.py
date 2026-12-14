@@ -579,6 +579,41 @@ def read_data_invalidate(path):
     return v
 
 
+def read_mesh_batch(path):
+    """The profile's 'gpu_mesh_batch = off|on|alternate' value (None without) and its
+    'gpu_mesh_batch_tasks = <key> ...' keys."""
+    mode, keys = None, []
+    lines = read_key_lines(path, "gpu_mesh_batch")
+    if lines:
+        at, mode = lines[-1]
+        mode = mode.strip()
+        if mode not in ("off", "on", "alternate"):
+            die("%s: gpu_mesh_batch must be off, on or alternate" % at)
+    for at, v in read_key_lines(path, "gpu_mesh_batch_tasks"):
+        for w in v.replace(",", " ").split():
+            if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
+                die("%s: gpu_mesh_batch_tasks takes 16-digit shader keys" % at)
+            keys.append(w.lower())
+    if len(keys) > 32:
+        die("%s: gpu_mesh_batch_tasks lists %d keys (32 at most)" % (path, len(keys)))
+    return mode, keys
+
+
+def read_light_cap(path):
+    """The profile's 'gpu_light_cap = off|count|<n>|<n> alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_light_cap")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = " ".join(v.split())
+    w = v.split()
+    if v not in ("off", "count") and not (
+            w and w[0].isdigit() and 1 <= int(w[0]) <= 64 and w[1:] in ([], ["alternate"])):
+        die("%s: gpu_light_cap must be off, count, a number from 1 to 64, or such a number and "
+            "alternate" % at)
+    return v
+
+
 def read_game_mode(path):
     """The profile's 'game_mode = console|handheld' value, or None."""
     lines = read_key_lines(path, "game_mode")
@@ -591,6 +626,18 @@ def read_game_mode(path):
     return v
 
 
+def read_caller_priority(path):
+    """The profile's 'caller_priority = current|own' value, or None."""
+    lines = read_key_lines(path, "caller_priority")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("current", "own"):
+        die("%s: caller_priority must be current or own" % at)
+    return v
+
+
 def read_memory_pack(path):
     """The profile's 'memory_pack = on|off|own' value, or None."""
     lines = read_key_lines(path, "memory_pack")
@@ -600,6 +647,18 @@ def read_memory_pack(path):
     v = v.strip()
     if v not in ("on", "off", "own"):
         die("%s: memory_pack must be on, off or own" % at)
+    return v
+
+
+def read_fog_grid(path):
+    """The profile's 'gpu_fog_grid = off|50..90|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_fog_grid")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "alternate") and not (v.isdigit() and 50 <= int(v) <= 90):
+        die("%s: gpu_fog_grid must be off, 50 to 90 or alternate" % at)
     return v
 
 
@@ -907,6 +966,40 @@ def read_present_gate_keep(path, gate):
     if keys and not gate:
         die("%s: present_gate_keep needs a present_gate line" % lines[0][0])
     return keys
+
+
+CUBE_REG = r"([0-9]|1[0-9]|2[0-8])"
+CUBE_FACES_RE = re.compile(
+    r"[A-Za-z0-9]{1,15}\+0x([0-9a-fA-F]{1,8}) 0x[0-9a-fA-F]{1,8} w([0-9]|1[0-5]) w" + CUBE_REG +
+    " w" + CUBE_REG + " x" + CUBE_REG + r"( .*)?")
+CUBE_EVERY_MAX = 60  # O2N_CUBE_EVERY_MAX
+
+
+def read_cube_faces(path):
+    """The profile's 'cube_faces = ...' line and 'gpu_probe_every = <n> [alternate]'
+    value (include/o2n/cubefaces.h and include/o2n/config.h), each or None."""
+    lines = read_key_lines(path, "cube_faces")
+    if len(lines) > 1:
+        die("%s: a second cube_faces line; the runtime takes one" % lines[1][0])
+    hook = None
+    for at, v in lines:
+        m = CUBE_FACES_RE.fullmatch(v)
+        if not m or int(m.group(1), 16) % 4 or len(set(m.groups()[1:5])) != 4:
+            die("%s: cube_faces must be '<module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> "
+                "[note]' with a 4-aligned offset and four different registers, 0 to 15 for "
+                "the first and 0 to 28 for the others" % at)
+        hook = v
+    every = None
+    for at, v in read_key_lines(path, "gpu_probe_every"):
+        w = v.split()
+        if not w or not w[0].isdigit() or not 1 <= int(w[0]) <= CUBE_EVERY_MAX or \
+                w[1:] not in ([], ["alternate"]) or (len(w) == 2 and int(w[0]) == 1):
+            die("%s: gpu_probe_every must be 1 to %d, above 1 also with 'alternate'" %
+                (at, CUBE_EVERY_MAX))
+        if int(w[0]) > 1 and not hook:
+            die("%s: gpu_probe_every above 1 needs a cube_faces line" % at)
+        every = v
+    return hook, every
 
 
 HOLD_PCT = r"([0-9]{1,4})(?:\.([0-9]))?"
@@ -1350,6 +1443,15 @@ def ini_text(profile):
                  "(include/o2n/gfx.h).\n")
         info += "scene_gpu_time = %s\n" % sgt
         print("game.ini: scene GPU time at %s" % sgt.split()[0])
+    hook, every = read_cube_faces(profile)
+    if hook:
+        info += "# Where the game picks the environment map's faces (include/o2n/cubefaces.h).\n"
+        info += "cube_faces = %s\n" % hook
+        print("game.ini: environment map at %s" % hook.split()[0])
+    if every:
+        info += "# One frame in how many draws an environment map face (include/o2n/config.h).\n"
+        info += "gpu_probe_every = %s\n" % every
+        print("game.ini: gpu_probe_every = %s" % every)
     samples = read_stall_samples(profile)
     if samples:
         info += "# When the stall report samples a presenting game (docs/profile.md).\n"
@@ -1417,6 +1519,10 @@ def ini_text(profile):
         print("game.ini: memory_pack = %s" % mpk)
     for key, hi, note in (("memory_pack_steady", 1024,
                            "MiB free below which packing goes on between the passes, 0 for never"),
+                          ("memory_pack_card", 1024,
+                           "MiB of a file on the SD card for packed memory, 0 for none"),
+                          ("memory_oom_wait", 120,
+                           "Seconds a thread waits for memory, 0 for 2 in the exception"),
                           ("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,
@@ -1435,17 +1541,35 @@ def ini_text(profile):
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
-    for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
+    for key, note in (("memory_pack_burst", "Whether packing goes on without rests while the "
+                                            "free memory falls fast"),
+                      ("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
                       ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
                       ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "
                                         "not finite position are dropped"),
                       ("gpu_mesh_cond", "Whether a mesh draw the game's condition rejects "
-                                        "launches no mesh workgroups")):
+                                        "launches no mesh workgroups"),
+                      ("gpu_draw_timing", "Whether one frame in 150 is timed draw by draw")):
         v = read_on_off(profile, key)
         if v:
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
+    fg = read_fog_grid(profile)
+    if fg:
+        info += "# The fog volumes' cells, in per cent of the game's each way (o2n/config.h).\n"
+        info += "gpu_fog_grid = %s\n" % fg
+        print("game.ini: gpu_fog_grid = %s" % fg)
+    qt = read_on_off(profile, "gpu_queue_times")
+    if qt:
+        info += "# Whether the timed frames have GPU timestamps on every queue (o2n/config.h).\n"
+        info += "gpu_queue_times = %s\n" % qt
+        print("game.ini: gpu_queue_times = %s" % qt)
+    fh = read_on_off(profile, "gpu_flow_half")
+    if fh:
+        info += "# Whether the low mist's velocity is made in every other frame (o2n/config.h).\n"
+        info += "gpu_flow_half = %s\n" % fh
+        print("game.ini: gpu_flow_half = %s" % fh)
     bw = read_on_off(profile, "gpu_black_watch")
     if bw:
         info += "# Whether every frame is checked for black in nine places (o2n/config.h).\n"
@@ -1461,11 +1585,34 @@ def ini_text(profile):
         info += "# Whether data invalidations leave the instruction cache alone (o2n/config.h).\n"
         info += "gpu_data_invalidate = %s\n" % di
         print("game.ini: gpu_data_invalidate = %s" % di)
+    mb, mbkeys = read_mesh_batch(profile)
+    if mb:
+        info += "# Whether mesh draws' compute steps run in batches, and the task shaders that\n"
+        info += "# launch at most one mesh workgroup a thread (o2n/config.h).\n"
+        info += "gpu_mesh_batch = %s\n" % mb
+        info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
+                        for i in range(0, len(mbkeys), 4))
+        print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb, len(mbkeys)))
+    lc = read_light_cap(profile)
+    if lc:
+        info += "# The most clustered lights a pixel of a light loop takes (o2n/config.h).\n"
+        info += "gpu_light_cap = %s\n" % lc
+        print("game.ini: gpu_light_cap = %s" % lc)
     gm = read_game_mode(profile)
     if gm:
         info += "# The console mode the game is told (o2n/config.h).\n"
         info += "game_mode = %s\n" % gm
         print("game.ini: game_mode = %s" % gm)
+    pr = read_caller_priority(profile)
+    if pr:
+        info += "# The priority a game thread gets back after a wait for the graphics service.\n"
+        info += "caller_priority = %s\n" % pr
+        print("game.ini: caller_priority = %s" % pr)
+    rb = read_on_off(profile, "gpu_readback_cached")
+    if rb:
+        info += "# Whether a picture the game reads back is cached for the CPU (o2n/config.h).\n"
+        info += "gpu_readback_cached = %s\n" % rb
+        print("game.ini: gpu_readback_cached = %s" % rb)
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

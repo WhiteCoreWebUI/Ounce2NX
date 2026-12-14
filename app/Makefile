@@ -150,7 +150,7 @@ $(OFILES_SRC): $(HFILES_BIN)
 # its span lookup runs on game threads.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o pack.o giveback.o \
-                    misalign.o
+                    misalign.o packcard_io.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib

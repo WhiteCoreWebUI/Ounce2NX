@@ -34,6 +34,10 @@
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
 #define O2N_COMMIT_OOM_TRIES 400u
+/* o2n_pack_fault and o2n_pack_own_fault, in the exception entry: this chunk
+   needs a wait (no memory, or its packed bytes are on the SD card); the entry
+   sends the thread to do it outside the exception (oom_aside). */
+#define O2N_COMMIT_ASIDE 0xfffeu
 
 /* A faulting pc and the lr at the fault: a fault in a shared routine (a
    memcpy) says little by its pc alone. The exception entry counts each pair;
@@ -75,7 +79,16 @@ typedef struct {
        Each wait sets oom_want, which the supervisor answers with a reclaim
        pass at once (o2n_reclaim_tick), and counts in oom_waits. */
     uint32_t oom_want;  /* 0x860 */
-    uint32_t oom_pad;   /* 0x864 */
+    /* Not 0 (memory_oom_wait or memory_pack_card): a fault that finds no
+       memory waits outside the exception (commit_asm.s, at 80), not in it.
+       The kernel lets one thread at a time into a user exception: up to
+       EVT167 the waiting thread kept every other fault out for up to 2 s,
+       the supervisor's too, and every run that ended out of memory since
+       EVT158 ended with the supervisor held up there (its status lines read
+       the game's memory), while the thread waited for its reclaim pass.
+       0 again once a wait was in vain: the next fault takes the old path, to
+       the crash report. Set again when maps find memory (o2n_oom_over). */
+    uint32_t oom_aside; /* 0x864 */
     uint64_t oom_waits; /* 0x868 */
     /* C only. */
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
@@ -95,6 +108,10 @@ typedef struct {
        (no pass possible, or a pass that gave back nothing); the game's own
        failed maps stop waiting after two (gate.c phys_call). */
     uint32_t oom_empty;
+    /* memory_oom_wait in tries of O2N_COMMIT_OOM_WAIT_NS, for the waits outside
+       the exception entry (o2n_oom_tries, pack.c); 0: O2N_COMMIT_OOM_TRIES. */
+    uint32_t oom_tries;
+    uint64_t sup_tls; /* the supervisor, which must not wait for itself that long */
     /* Packed chunks (o2n/pack.h): one bit per chunk, or NULL; restore maps
        a packed chunk with its data again, discard drops its data (a zero
        fill covers it whole). */
@@ -121,9 +138,15 @@ _Static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
 _Static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, oom_aside) == 0x864, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
+
+/* How often this thread tries a map again that found no memory (pack.c). */
+uint32_t o2n_oom_tries(void);
+/* The supervisor: no map has failed for a while (pack.c). */
+void o2n_oom_over(void);
 
 /* Words of bitmap needed for cap bytes at 1 << shift per chunk. */
 size_t o2n_commit_bitmap_words(uint64_t cap, uint32_t shift);

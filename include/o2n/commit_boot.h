@@ -19,12 +19,12 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift);
    reserved for packed memory, so nothing is ever packed. */
 void o2n_commit_pack_off(void);
 
-/* Self-tests (launcher thread): loads known values into the registers, stores
-   to addr (an unmapped chunk of the lazy heap), and checks every register
-   after the exception entry resumed the store: NULL if all are right, else buf
-   with the wrong ones. section: with the thread's preemption disable count
-   set, as inside the SDK's preemption-free sections; *pinned: whether the
-   kernel pinned it. */
+/* Self-tests (launcher thread; src/runtime/packtest.c): loads known values into
+   the registers, reads addr (an unmapped chunk of the lazy heap), and checks
+   every register after the exception entry resumed the load: NULL if all are
+   right, else buf with the wrong ones; they are left at addr. section: with the
+   thread's preemption disable count set, as inside the SDK's preemption-free
+   sections; *pinned: whether the kernel pinned it. */
 const char *o2n_commit_check_fault(uint64_t addr, bool section, bool *pinned, char *buf,
                                    size_t bufsz);
 

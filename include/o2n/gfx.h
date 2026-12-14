@@ -223,17 +223,37 @@ void o2n_nvn_set_discard_pool(uint32_t slot);
 /* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*). Boot, before the game. */
 void o2n_nvn_set_barrier_l2(uint32_t mode);
 
+/* gpu_probe_every's alternate (o2n/config.h): whether the environment map's
+   wait turns off and on with the frame pacing summaries. Boot, before the
+   game. */
+void o2n_nvn_set_cube_alternate(bool on);
 /* gpu_data_invalidate (o2n/config.h, O2N_DATA_INVALIDATE_*). Boot, before the
    game. */
 void o2n_nvn_set_data_invalidate(uint32_t mode);
 
+/* gpu_mesh_batch (o2n/config.h, O2N_MESH_BATCH_*), and the n task shaders of
+   gpu_mesh_batch_tasks. Boot, before the game. */
+void o2n_nvn_set_mesh_batch(uint32_t mode, const uint64_t *tasks, uint32_t n);
+
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);
+
+/* gpu_light_cap (o2n/config.h): 0, O2N_LIGHT_CAP_COUNT or the most clustered
+   lights a pixel takes, in turns with none (alternate). Boot, before the
+   game. */
+void o2n_nvn_set_light_cap(uint32_t cap, bool alternate);
 
 
 /* gpu_async_submit (o2n/config.h): queued queue work on or off. Boot, before
    the game, with the service thread up. */
 void o2n_nvn_set_async_submit(bool on);
+
+/* caller_priority (o2n/config.h): whether a game thread that waited for the
+   service thread gets its own priority back. Boot, before the game. */
+void o2n_gfx_set_caller_priority(bool own);
+
+/* gpu_readback_cached (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_readback_cached(bool on);
 
 /* gpu_clear_skip (o2n/config.h, O2N_CLEAR_SKIP_*). Boot, before the game. */
 void o2n_nvn_set_clear_skip(uint32_t mode);
@@ -282,6 +302,13 @@ void o2n_nvn_set_mesh_task_args(bool on);
    before the game. */
 void o2n_nvn_set_black_watch(bool on);
 void o2n_nvn_set_clear_known(uint32_t mode);
+/* gpu_fog_grid and gpu_queue_times (o2n/config.h): the percentage (0 off), in
+   turns with the game's own grid or not; timestamps on every queue in the
+   timed frames. Boot, before the game. */
+void o2n_nvn_set_fog_grid(uint32_t percent, bool alternate);
+void o2n_nvn_set_queue_times(bool on);
+/* gpu_flow_half (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_flow_half(bool on);
 /* gpu_mesh_cond (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_mesh_cond(bool on);
 void o2n_nvn_set_mesh_indexed(bool on);

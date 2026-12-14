@@ -27,6 +27,10 @@
  *    that range (a reclaim's read-only moment) and a translation fault in a
  *    chunk whose bit is clear (mapped again by another thread meanwhile)
  *    are retried like the lazy heap's repeats;
+ *  - where such a fault finds no memory, packed bytes that are on the SD card,
+ *    or another thread's restore under way, and g_o2n_commit.oom_aside is set
+ *    (EVT168), the thread waits or reads outside the exception, at
+ *    o2n_unpin_tramp, so other faults are served meanwhile (at 80);
  *  - a data abort at o2n_safe_all_zero's load resumes at its fix-up, which
  *    returns -1 (diagnostics read memory the game owns: a buffer in an IPC
  *    request is NotMapped until the reply, kern_k_page_table_base.cpp);
@@ -49,10 +53,12 @@
 #define F_PSTATE 0x60
 /* A pinned thread's state while it lets itself go (see the entry), and the
    stack it brings the memory in on (o2n_unpin_tramp). */
-#define UNPIN_SLOTS 32
+#define UNPIN_SLOTS 64 /* pack.c SECTION_SLOTS; with more threads waiting than
+                          that, the next one waits in the exception */
 #define UNPIN_SLOT_SHIFT 8
 #define UNPIN_SLOT  (1 << UNPIN_SLOT_SHIFT) /* tls, x0..x8, lr, sp, pc, pstate, x9..x17,
-                                               the fault address (0xb8), x18 (0xc0) */
+                                               the fault address (0xb8), x18 (0xc0), the
+                                               preemption disable count (0xc8) */
 #define UNPIN_STACK_SHIFT 14 /* o2n-local: 16 KiB, a restore may read the swap file through fsp-srv */
 #define UNPIN_STACK (1 << UNPIN_STACK_SHIFT)
 #define F_PC  0x58
@@ -76,7 +82,9 @@
 #define C_GAVE_UP    0x5c
 #define C_PCS        0x60
 #define C_OOM_WANT   0x860
+#define C_OOM_ASIDE  0x864
 #define C_OOM_WAITS  0x868
+#define RC_ASIDE     0xfffe          /* O2N_COMMIT_ASIDE */
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
 #define REPEAT_FAST  8               /* resumed at once */
@@ -95,6 +103,17 @@
     .macro load_state reg
     adrp    \reg, g_o2n_commit
     add     \reg, \reg, :lo12:g_o2n_commit
+    .endm
+
+    /* Branches to \no if a wait must take place in the exception: oom_aside is
+       0, or no slot was free (g_o2n_aside_here). Clobbers x4, x5. */
+    .macro aside_or no
+    load_state x4
+    ldr     w5, [x4, #C_OOM_ASIDE]
+    cbz     w5, \no
+    adrp    x5, g_o2n_aside_here
+    ldr     w5, [x5, :lo12:g_o2n_aside_here]
+    cbnz    w5, \no
     .endm
 
     /* *(u64 *)addr += 1, atomically. Clobbers x6, w7. */
@@ -116,7 +135,8 @@ __wrap___libnx_exception_entry:
        flag at TLS + 0x102 set), and then may call no SVC but GetInfo,
        SynchronizePreemptionState and ReturnFromException; any other is an
        undefined SVC and the process dies (runs 39, 40). Letting it go
-       here would drop its right to ReturnFromException (run 43), so a data
+       here with the count set took its right to ReturnFromException too
+       (run 43), so a data
        abort on a pinned thread first resumes at o2n_unpin_tramp, which
        calls SynchronizePreemptionState outside the exception, brings the
        memory in (o2n_pack_section_fault) and traps back here at
@@ -128,7 +148,14 @@ __wrap___libnx_exception_entry:
        packed), holding a lock of the game's.
        Each thread's state waits in a slot of g_o2n_unpin_slots (its TLS
        address names it). The safe readers' loads need no memory, only
-       ReturnFromException, which a pinned thread may call: at 61. */
+       ReturnFromException, which a pinned thread may call: at 61.
+       The count goes into the slot and is 0 from here until the thread is back
+       at its access. The kernel refuses every SVC of a thread that has it set
+       and is not pinned, ReturnFromException too (kern_svc_handlers_asm.s
+       SvcHandler64), and not every such fault pins: one thread a core is
+       pinned, and the scheduler may move another one there while that one waits
+       for the exception (kern_k_scheduler.cpp UpdateHighestPriorityThreadsImpl,
+       the idle cores). */
     ldr     x5, [x1, #F_PC]
     adr     x6, o2n_unpin_trap
     cmp     x5, x6
@@ -144,7 +171,21 @@ __wrap___libnx_exception_entry:
     subs    w5, w5, #1
     b.ne    65b
     b       99f
-66: ldp     x2, x3, [x4, #0x08]     /* x0..x8, lr, sp, pc back into the frame */
+66: ldr     w2, [x6, #0x100]        /* the count, and at 0x102 the interrupt flag */
+    cbz     w2, 67f
+    lsr     w3, w2, #16
+    cbnz    w3, 67f
+    /* The count is set and this trap did not pin the thread: another one is
+       pinned on this core. ReturnFromException needs a count of 0, and the
+       thread one that is set: it waits outside and traps again. */
+    strh    wzr, [x6, #0x100]
+    strh    w2, [x4, #0xc8]
+    adr     x2, o2n_unpin_again
+    str     x2, [x1, #F_PC]
+    mov     w0, #0
+    svc     #0x28                   /* ReturnFromException(0) */
+    brk     #0
+67: ldp     x2, x3, [x4, #0x08]     /* x0..x8, lr, sp, pc back into the frame */
     stp     x2, x3, [x1, #0x00]
     ldp     x2, x3, [x4, #0x18]
     stp     x2, x3, [x1, #0x10]
@@ -167,8 +208,10 @@ __wrap___libnx_exception_entry:
     mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0) */
     brk     #0
-60: mrs     x6, tpidrro_el0
-    ldrh    w7, [x6, #0x102]
+60: adrp    x6, g_o2n_aside_here
+    str     wzr, [x6, :lo12:g_o2n_aside_here]
+    mrs     x6, tpidrro_el0
+    ldr     w7, [x6, #0x100]        /* the count, and at 0x102 the interrupt flag */
     cbz     w7, 61f
     adr     x3, o2n_safe_all_zero_load
     cmp     x5, x3
@@ -180,7 +223,26 @@ __wrap___libnx_exception_entry:
     lsr     w3, w2, #26
     cmp     w3, #0x24               /* data abort from EL0 */
     b.ne    61f
+    adrp    x3, g_o2n_unpin_count
+    add     x3, x3, :lo12:g_o2n_unpin_count
+    b       85f
+    /* From the entry's own paths, with x1 the frame and x0, x9..x30 and sp as
+       at the entry: the thread waits for memory, or reads the SD card, outside
+       the exception, as a pinned thread does. Not if it has a slot already (a
+       fault in what it does there): then it waits here. */
+80: mrs     x6, tpidrro_el0
     adrp    x4, g_o2n_unpin_slots
+    add     x4, x4, :lo12:g_o2n_unpin_slots
+    mov     w5, #UNPIN_SLOTS
+83: ldr     x7, [x4]
+    cmp     x7, x6
+    b.eq    86f
+    add     x4, x4, #UNPIN_SLOT
+    subs    w5, w5, #1
+    b.ne    83b
+    adrp    x3, g_o2n_aside_count
+    add     x3, x3, :lo12:g_o2n_aside_count
+85: adrp    x4, g_o2n_unpin_slots
     add     x4, x4, :lo12:g_o2n_unpin_slots
     mov     w5, #UNPIN_SLOTS
 62: ldaxr   x7, [x4]
@@ -192,8 +254,17 @@ __wrap___libnx_exception_entry:
     add     x4, x4, #UNPIN_SLOT
     subs    w5, w5, #1
     b.ne    62b
-    b       61f                     /* no slot: as before */
-64: ldp     x2, x3, [x1, #0x00]
+    ldrh    w5, [x6, #0x102]        /* no slot */
+    cbnz    w5, 87f
+86: adrp    x4, g_o2n_aside_here    /* in the exception, as before */
+    mov     w5, #1
+    str     w5, [x4, :lo12:g_o2n_aside_here]
+    b       61f
+87: mov     w0, #0                  /* pinned: no SVC that brings memory in is allowed here. The */
+    svc     #0x28                   /* access faults again, until a slot is free */
+    brk     #0
+64: atomic_inc x3
+    ldp     x2, x3, [x1, #0x00]
     stp     x2, x3, [x4, #0x08]
     ldp     x2, x3, [x1, #0x10]
     stp     x2, x3, [x4, #0x18]
@@ -209,9 +280,10 @@ __wrap___libnx_exception_entry:
     str     w2, [x4, #0x68]
     ldr     x2, [x1, #F_FAR]
     str     x2, [x4, #0xb8]
-    adrp    x5, g_o2n_unpin_count
-    add     x5, x5, :lo12:g_o2n_unpin_count
-    atomic_inc x5
+    mrs     x6, tpidrro_el0
+    ldrh    w2, [x6, #0x100]
+    str     w2, [x4, #0xc8]
+    strh    wzr, [x6, #0x100]
     str     x4, [x1, #0x00]         /* x0: the slot */
     adr     x6, o2n_unpin_tramp
     str     x6, [x1, #F_PC]
@@ -324,7 +396,10 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    19f
-18: ldr     x6, [sp, #0x70]
+18: aside_or 81f
+    mov     w6, #2                  /* restored below, then to 80 */
+    b       36f
+81: ldr     x6, [sp, #0x70]
     cmp     x6, #OOM_TRIES
     b.hs    34f
     add     x6, x6, #1
@@ -357,6 +432,8 @@ __wrap___libnx_exception_entry:
     ldp     x14, x15, [sp, #0x40]
     ldp     x16, x17, [sp, #0x50]
     add     sp, sp, #0x80
+    cmp     w6, #2
+    b.eq    80b
     cbnz    w6, 90f
     load_state x4
 
@@ -427,7 +504,7 @@ __wrap___libnx_exception_entry:
     stp     x29, x30, [sp, #0x60]
     str     x5, [sp, #0x70]
     mov     x0, x2
-    bl      o2n_pack_fault
+    bl      o2n_pack_fault          /* (chunk): 0, RC_ASIDE or a failure */
     mov     w6, w0
     ldp     x0, x1, [sp, #0x00]
     ldp     x9, x10, [sp, #0x10]
@@ -438,8 +515,12 @@ __wrap___libnx_exception_entry:
     ldp     x29, x30, [sp, #0x60]
     ldr     x5, [sp, #0x70]
     mov     sp, x5
-    cbnz    w6, 99f
-    mov     w0, #0
+    cbz     w6, 88f
+    mov     w5, #RC_ASIDE
+    cmp     w6, w5
+    b.eq    80b
+    b       99f
+88: mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0): resume */
     brk     #0
 
@@ -456,8 +537,12 @@ __wrap___libnx_exception_entry:
     stp     x15, xzr, [sp, #0x60]   /* 0x68: failed maps of this fault so far */
     mov     x0, x2
     mov     x1, x3
-16: svc     #0x2C                   /* MapPhysicalMemory(chunk, size) */
-    ldp     x9, x10, [sp, #0x30]    /* the SVC return cleared x8..x17 */
+16: adrp    x5, g_o2n_test_short
+    ldr     x6, [x5, :lo12:g_o2n_test_short]
+    cmp     x6, x0
+    b.eq    45f
+    svc     #0x2C                   /* MapPhysicalMemory(chunk, size) */
+46: ldp     x9, x10, [sp, #0x30]    /* the SVC return cleared x8..x17 */
     ldp     x11, x12, [sp, #0x40]
     ldp     x13, x14, [sp, #0x50]
     ldr     x15, [sp, #0x60]
@@ -534,7 +619,11 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    33f
-32: ldr     x6, [sp, #0x68]
+32: aside_or 82f
+    ldp     x16, x17, [sp, #0x10]
+    ldp     x0, x1, [sp], #0x70
+    b       80b
+82: ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
     b.hs    33f
     add     x6, x6, #1
@@ -562,6 +651,16 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_FAIL_COUNT]
     ldp     x16, x17, [sp, #0x10]
     ldp     x0, x1, [sp], #0x70
+    b       90f
+
+    /* The boot self-test (packtest.c): this chunk's map finds no memory, once.
+       Another SVC in its place, so x8..x17 are lost as after the map. */
+45: str     xzr, [x5, :lo12:g_o2n_test_short]
+    mov     x0, #0
+    svc     #0x0B                   /* SleepThread(0) */
+    mov     w0, #0x0801
+    movk    w0, #0x1, lsl #16       /* RC_LIMIT */
+    b       46b
 
     /* Not lazy memory's. A fault in the range the give-back covers
        (o2n/giveback.h): a translation fault in a chunk given back maps it
@@ -640,8 +739,12 @@ __wrap___libnx_exception_entry:
     ldp     x29, x30, [sp, #0x60]
     ldr     x5, [sp, #0x70]
     mov     sp, x5
-    cbnz    w6, 99f
-    mov     w0, #0
+    cbz     w6, 88f
+    mov     w5, #RC_ASIDE
+    cmp     w6, w5
+    b.eq    80b
+    b       99f
+88: mov     w0, #0
     svc     #0x28                   /* ReturnFromException(0): resume */
     brk     #0
 97: and     x2, x2, #0xffffffffffff0000
@@ -664,7 +767,16 @@ __wrap___libnx_exception_entry:
     mov     w6, #RC_NOMEM
     cmp     w0, w6
     b.ne    95f
-94: ldr     x6, [sp, #0x68]
+94: aside_or 87f
+    ldp     x9, x10, [sp, #0x10]    /* the SVC return cleared x8..x17 */
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldr     x17, [sp, #0x50]
+    ldp     x0, x1, [sp, #0x00]
+    add     sp, sp, #0x70
+    b       80b
+87: ldr     x6, [sp, #0x68]
     cmp     x6, #OOM_TRIES
     b.hs    95f
     add     x6, x6, #1
@@ -794,10 +906,35 @@ __wrap___libnx_exception_entry:
 74: str     w2, [x1, #F_ESR]
     b       71b
 
-99: b       __real___libnx_exception_entry
+    /* The crash report makes SVCs a pinned thread may not, and none is allowed
+       with the count set: a crash inside a section ended the process without a
+       word. The thread is let go first. (It keeps its right to
+       ReturnFromException: KThread::SetUnpinnedSvcPermissions. What killed run
+       43 was the count, still set, on a thread no longer pinned.) */
+99: mrs     x2, tpidrro_el0
+    ldr     w3, [x2, #0x100]
+    cbz     w3, 98f
+    strh    wzr, [x2, #0x100]
+    lsr     w3, w3, #16
+    cbz     w3, 98f
+    stp     x0, x1, [sp, #-0x60]!
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    str     x17, [sp, #0x50]
+    svc     #0x36                   /* SynchronizePreemptionState: clears x8..x17 */
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldr     x17, [sp, #0x50]
+    ldp     x0, x1, [sp], #0x60
+98: b       __real___libnx_exception_entry
     .size   __wrap___libnx_exception_entry, . - __wrap___libnx_exception_entry
 
-    /* A pinned thread, out of its exception: x0 is its slot. x9..x18 go to
+    /* A pinned thread, or one that waits for memory (80 above), out of its
+       exception: x0 is its slot. x9..x18 go to
        the slot (x0..x8, lr and sp are there already; C keeps x19..x29) and
        every SIMD register to the slot's own stack, before the first SVC: the
        thread may stand in the middle of a memcpy, and its stack may be small.
@@ -845,11 +982,23 @@ o2n_unpin_tramp:
     mrs     x11, fpcr
     stp     x10, x11, [sp, #0x00]
     stp     x0, x9, [sp, #0x10]
-    svc     #0x36                   /* SynchronizePreemptionState: unpinned */
-    ldp     x2, x1, [sp, #0x10]
-    ldr     x0, [x2, #0xb8]
-    bl      o2n_pack_section_fault  /* (address, slot number) */
-    ldp     q0, q1, [sp, #0x020]
+    /* SynchronizePreemptionState lets a pinned thread go. Only such a thread
+       may call it: the kernel takes it from every other one (KThread::
+       SetUnpinnedSvcPermissions), where it is an undefined SVC and the process
+       dies (EVT168, at the first packed chunk that had to come from the SD
+       card). One that only waits for memory was never pinned. The count is 0
+       here (the entry keeps it in the slot), so no interrupt pins the thread
+       before it is done. */
+    mrs     x10, tpidrro_el0
+    ldrh    w10, [x10, #0x102]
+    cbz     w10, 1f
+    svc     #0x36
+1:
+    ldp     x3, x1, [sp, #0x10]
+    ldr     x0, [x3, #0xb8]
+    ldr     w2, [x3, #0xc8]
+    bl      o2n_pack_section_fault  /* (address, slot number, the count): puts the count back */
+2:  ldp     q0, q1, [sp, #0x020]
     ldp     q2, q3, [sp, #0x040]
     ldp     q4, q5, [sp, #0x060]
     ldp     q6, q7, [sp, #0x080]
@@ -872,6 +1021,18 @@ o2n_unpin_tramp:
     ldr     x18, [x0, #0xc0]
 o2n_unpin_trap:
     .inst   0x00000000              /* udf: back to the entry */
+    /* From the entry (at 66): the trap found the count set and another thread
+       pinned on this core. With the count at 0 a while, then again. The kernel
+       keeps x18..x30 and sp over an SVC; the rest is loaded again at 2. */
+o2n_unpin_again:
+    movz    x0, #0x4240
+    movk    x0, #0xf, lsl #16       /* 1000000 ns */
+    svc     #0x0B                   /* SleepThread */
+    ldr     x0, [sp, #0x10]
+    ldr     w10, [x0, #0xc8]
+    mrs     x9, tpidrro_el0
+    strh    w10, [x9, #0x100]
+    b       2b
     .size   o2n_unpin_tramp, . - o2n_unpin_tramp
 
     .bss
@@ -885,6 +1046,15 @@ g_o2n_unpin_stacks:
     .global g_o2n_unpin_count
     .balign 8
 g_o2n_unpin_count:
+    .space  8
+    .global g_o2n_aside_count
+g_o2n_aside_count:                  /* faults that waited outside the exception */
+    .space  8
+    .global g_o2n_aside_here
+g_o2n_aside_here:                   /* 1: this exception found no slot for that */
+    .space  8
+    .global g_o2n_test_short
+g_o2n_test_short:                   /* packtest.c: the chunk at 45 above; else 0 */
     .space  8
     .section .text.o2n_commit_entry, "ax", %progbits
 
@@ -951,17 +1121,23 @@ o2n_commit_svc_unmap:
     .size   o2n_commit_svc_unmap, . - o2n_commit_svc_unmap
 
 /*
- * void o2n_commit_test_regs(uint64_t addr): the boot self-test of resuming.
- * Loads known values into x1..x30 (not x18), v0..v31 and NZCV, stores to
- * addr (unmapped: the entry above must map it and resume), then dumps them
- * at addr: x0 at +0, x_n at +8n, NZCV at +0x100, q_n at +0x200 + 16n.
+ * void o2n_commit_test_load(uint64_t addr, void *dump): the boot self-tests of
+ * resuming. Loads known values into x1..x30 (not x18), v0..v31, NZCV, FPSR and
+ * FPCR, reads the word at addr into x18 (unmapped: the entry above must bring
+ * the memory in and resume), then dumps them: x0 at +0, x_n at +8n, NZCV at
+ * +0x100, FPSR at +0x108, FPCR at +0x110, q_n at +0x200 + 16n.
+ * void o2n_commit_test_regs(uint64_t addr): the same with the dump at addr.
  */
     .section .text.o2n_commit_test_regs, "ax", %progbits
     .global o2n_commit_test_regs
     .type   o2n_commit_test_regs, %function
+    .global o2n_commit_test_load
+    .type   o2n_commit_test_load, %function
     .balign 4
 o2n_commit_test_regs:
-    stp     x29, x30, [sp, #-0xa0]!
+    mov     x1, x0
+o2n_commit_test_load:
+    stp     x29, x30, [sp, #-0xc0]!
     stp     x19, x20, [sp, #0x10]
     stp     x21, x22, [sp, #0x20]
     stp     x23, x24, [sp, #0x30]
@@ -971,20 +1147,30 @@ o2n_commit_test_regs:
     stp     d10, d11, [sp, #0x70]
     stp     d12, d13, [sp, #0x80]
     stp     d14, d15, [sp, #0x90]
+    str     x1, [sp, #0xa0]
+    mrs     x2, fpsr
+    mrs     x3, fpcr
+    stp     x2, x3, [sp, #0xb0]
 
     .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     mov     x1, #(0x5100 + \n)
     dup     v\n\().2d, x1
     .endr
+    mov     x1, #0x9f               /* every exception flag, and QC */
+    movk    x1, #0x0800, lsl #16
+    msr     fpsr, x1
+    mov     x1, #0x00c00000         /* round towards zero */
+    msr     fpcr, x1
     mov     x1, #0x60000000         /* Z and C set */
     msr     nzcv, x1
     .irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,19,20,21,22,23,24,25,26,27,28,29,30
     mov     x\n, #(0xa500 + \n)
     .endr
 
-    str     xzr, [x0]               /* first touch */
+    ldr     x18, [x0]               /* first touch */
 
-    str     x0, [x0]
+    str     x0, [sp, #0xa8]
+    ldr     x0, [sp, #0xa0]
     stp     x1, x2, [x0, #0x08]
     stp     x3, x4, [x0, #0x18]
     stp     x5, x6, [x0, #0x28]
@@ -993,7 +1179,7 @@ o2n_commit_test_regs:
     stp     x11, x12, [x0, #0x58]
     stp     x13, x14, [x0, #0x68]
     stp     x15, x16, [x0, #0x78]
-    str     x17, [x0, #0x88]
+    stp     x17, x18, [x0, #0x88]
     str     x19, [x0, #0x98]
     stp     x20, x21, [x0, #0xa0]
     stp     x22, x23, [x0, #0xb0]
@@ -1001,8 +1187,16 @@ o2n_commit_test_regs:
     stp     x26, x27, [x0, #0xd0]
     stp     x28, x29, [x0, #0xe0]
     str     x30, [x0, #0xf0]
+    ldr     x1, [sp, #0xa8]
+    str     x1, [x0]
     mrs     x1, nzcv
     str     x1, [x0, #0x100]
+    mrs     x1, fpsr
+    mrs     x2, fpcr
+    stp     x1, x2, [x0, #0x108]
+    ldp     x1, x2, [sp, #0xb0]
+    msr     fpsr, x1
+    msr     fpcr, x2
     add     x1, x0, #0x200
     stp     q0, q1, [x1, #0x000]
     stp     q2, q3, [x1, #0x020]
@@ -1030,6 +1224,7 @@ o2n_commit_test_regs:
     ldp     x23, x24, [sp, #0x30]
     ldp     x25, x26, [sp, #0x40]
     ldp     x27, x28, [sp, #0x50]
-    ldp     x29, x30, [sp], #0xa0
+    ldp     x29, x30, [sp], #0xc0
     ret
+    .size   o2n_commit_test_load, . - o2n_commit_test_load
     .size   o2n_commit_test_regs, . - o2n_commit_test_regs

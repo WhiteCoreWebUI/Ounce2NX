@@ -26,7 +26,15 @@ uint8_t g_o2n_swap_rbuf[O2N_SWAP_SLOT] __attribute__((aligned(64)));
 
 void o2n_swap_set(uint32_t mib)
 {
-    g_mib = mib > O2N_SWAP_MAX_MIB ? O2N_SWAP_MAX_MIB : mib;
+    /* o2n-local: since EVT168 upstream's memory_pack_card writes packed memory
+       to the card (pack.c), and pack.c no longer spills into this file. The
+       swap stays off; o2n_swap_write_text is still used (stall snapshot). */
+    if (mib) {
+        O2N_INFO("game.ini: memory_swap is no longer used (memory_pack_card replaces it); "
+                 "no swap file");
+    }
+    mib = 0;
+    g_mib = mib;
 }
 
 void o2n_swap_counts(uint64_t *reads, uint64_t *read_ms, uint64_t *read_max_us, uint64_t *writes,

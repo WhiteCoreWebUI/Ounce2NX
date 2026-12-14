@@ -31,6 +31,7 @@
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
 #include "o2n/pack.h"
+#include "o2n/packcard.h"
 #include "o2n/pacga.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
@@ -107,10 +108,11 @@ typedef struct {
 
 static Boot g_b;
 /* The probe veneers' entries: game.ini's probes, then its present gate at
-   g_gate_slot and its scene GPU time hook at g_load_slot (O2N_PROBE_SLOTS:
-   none). */
+   g_gate_slot, its scene GPU time hook at g_load_slot and its environment
+   map hook at g_cube_slot (O2N_PROBE_SLOTS: none). */
 static O2nPatch g_probes[O2N_PROBE_SLOTS];
 static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROBE_SLOTS;
+static uint32_t g_cube_slot = O2N_PROBE_SLOTS;
 /* Runtime address of the SDK's vibration "Nx compatible" flag, 0 if none. */
 static uint64_t g_vib_flag;
 static O2nGameBoot g_game_boot;
@@ -1137,6 +1139,20 @@ static void __attribute__((unused)) sup_wd_start(void)
     }
 }
 
+/* A status step, after the pass a thread waits for (o2n/commit.h oom_want). In
+   EVT158, 160, 162, 166 and 167 the memory status took 4 to 22 s just when the
+   game ran out of memory: it read unmapped pages, so it needed the exception
+   slot that the waiting thread held, and that thread waited for the pass only
+   this loop runs. It reads no such page any more (nvn_dk.c), and the waiting
+   thread holds no slot with memory_oom_wait or memory_pack_card. */
+#define SUP_STATUS(what, call)                                                                 \
+    do {                                                                                       \
+        if (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)) {                       \
+            SUP_STEP("memory reclaim", o2n_reclaim_tick());                                    \
+        }                                                                                      \
+        SUP_STEP(what, call);                                                                  \
+    } while (0)
+
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
@@ -1151,15 +1167,19 @@ static void supervise(Handle game_thread)
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             break;
         }
+        /* A thread still waits for memory: no long rest before the next pass. */
+        const u64 rest = __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)
+                             ? O2N_COMMIT_OOM_WAIT_NS
+                             : o2n_stall_wait_ns();
         if (main_alive) {
             s32 idx = -1;
-            Result rc = svcWaitSynchronization(&idx, &game_thread, 1, o2n_stall_wait_ns());
+            Result rc = svcWaitSynchronization(&idx, &game_thread, 1, rest);
             if (R_SUCCEEDED(rc)) {
                 O2N_INFO("game main thread exited; other game threads keep running");
                 main_alive = false;
             }
         } else {
-            svcSleepThread(o2n_stall_wait_ns());
+            svcSleepThread(rest);
         }
         SUP_STEP("memory reclaim", o2n_reclaim_tick());
         SUP_STEP("vdec", o2n_vdec_tick());
@@ -1221,13 +1241,13 @@ static void supervise(Handle game_thread)
                 last_bytes = bytes;
                 last_ticks = ticks;
             }
-            SUP_STEP("commit status", o2n_commit_log_status(false));
-            SUP_STEP("phys status", o2n_gate_phys_status(false));
-            SUP_STEP("reclaim status", o2n_reclaim_log_status(false));
-            SUP_STEP("memory status", o2n_nvn_mem_status(false));
-            SUP_STEP("package status", o2n_nvn_pkg_status(false));
-            SUP_STEP("stall tick", o2n_stall_tick());
-            SUP_STEP("thread census", sup_census());
+            SUP_STATUS("commit status", o2n_commit_log_status(false));
+            SUP_STATUS("phys status", o2n_gate_phys_status(false));
+            SUP_STATUS("reclaim status", o2n_reclaim_log_status(false));
+            SUP_STATUS("memory status", o2n_nvn_mem_status(false));
+            SUP_STATUS("package status", o2n_nvn_pkg_status(false));
+            SUP_STATUS("stall tick", o2n_stall_tick());
+            SUP_STATUS("thread census", sup_census());
             /* In case the game's start-up cleared module BSS after boot set
                the flag. */
             if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
@@ -1591,12 +1611,20 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "over (one line)",
              O2N_GAME_INFO_NAME, gi->scene_gpu_time_bad_line);
     }
-    /* The probe veneers: the probes, then the present gate and the scene GPU
-       time hook. */
+    if (gi->cube_faces_bad_line) {
+        FAIL("%s line %u: cube_faces must be '<module>+0x<offset> 0x<word there> w<a> w<b> w<c> "
+             "x<d> [note]' (one line, w0 to w15 first), gpu_probe_every a number from 1 to %u, "
+             "above 1 with a cube_faces line and, if wanted, 'alternate'",
+             O2N_GAME_INFO_NAME, gi->cube_faces_bad_line, O2N_CUBE_EVERY_MAX);
+    }
+    /* The probe veneers: the probes, then the present gate, the scene GPU
+       time hook and the environment map's (only when its faces are to wait:
+       gpu_probe_every = 1 leaves the game's code alone). */
     memcpy(g_probes, gi->probe, gi->probe_count * sizeof(g_probes[0]));
     g_probe_n = gi->probe_count;
     g_gate_slot = O2N_PROBE_SLOTS;
     g_load_slot = O2N_PROBE_SLOTS;
+    g_cube_slot = O2N_PROBE_SLOTS;
     if (gi->has_present_gate) {
         g_probes[g_probe_n] = gi->present_gate;
         g_gate_slot = g_probe_n++;
@@ -1604,6 +1632,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->has_scene_gpu_time) {
         g_probes[g_probe_n] = gi->scene_gpu_time;
         g_load_slot = g_probe_n++;
+    }
+    if (gi->has_cube_faces && gi->cube_every > 1) {
+        g_probes[g_probe_n] = gi->cube_faces;
+        g_cube_slot = g_probe_n++;
     }
     if (gi->nvn_discard_bad_line) {
         FAIL("%s line %u: nvn_discard_pool must be a pool slot, 1 to 7",
@@ -1705,13 +1737,40 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: game_mode must be console or handheld", O2N_GAME_INFO_NAME,
              gi->game_mode_bad_line);
     }
+    if (gi->queue_bad_line) {
+        FAIL("%s line %u: gpu_fog_grid must be off, %u to %u or alternate, gpu_queue_times and "
+             "gpu_flow_half on or off",
+             O2N_GAME_INFO_NAME, gi->queue_bad_line, O2N_FOG_GRID_MIN, O2N_FOG_GRID_MAX);
+    }
+    if (gi->draw_timing_bad_line) {
+        FAIL("%s line %u: gpu_draw_timing must be off or on", O2N_GAME_INFO_NAME,
+             gi->draw_timing_bad_line);
+    }
+    if (gi->light_cap_bad_line) {
+        FAIL("%s line %u: gpu_light_cap must be off, count, a number of lights from 1 to %u, or "
+             "such a number and the word alternate",
+             O2N_GAME_INFO_NAME, gi->light_cap_bad_line, O2N_LIGHT_CAP_MAX);
+    }
     if (gi->data_invalidate_bad_line) {
         FAIL("%s line %u: gpu_data_invalidate must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->data_invalidate_bad_line);
     }
+    if (gi->mesh_batch_bad_line) {
+        FAIL("%s line %u: gpu_mesh_batch must be off, on or alternate, gpu_mesh_batch_tasks 16-digit "
+             "shader keys (%u at most)",
+             O2N_GAME_INFO_NAME, gi->mesh_batch_bad_line, O2N_MESH_BATCH_TASKS_MAX);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
+    }
+    if (gi->readback_cached_bad_line) {
+        FAIL("%s line %u: gpu_readback_cached must be on or off", O2N_GAME_INFO_NAME,
+             gi->readback_cached_bad_line);
+    }
+    if (gi->caller_prio_bad_line) {
+        FAIL("%s line %u: caller_priority must be current or own", O2N_GAME_INFO_NAME,
+             gi->caller_prio_bad_line);
     }
     if (gi->pool_parts_bad_line) {
         FAIL("%s line %u: gpu_pool_parts must be a size in MiB, 16 to 4096", O2N_GAME_INFO_NAME,
@@ -1724,6 +1783,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_pack_steady_bad_line) {
         FAIL("%s line %u: memory_pack_steady must be MiB, 0 to 1024", O2N_GAME_INFO_NAME,
              gi->memory_pack_steady_bad_line);
+    }
+    if (gi->memory_warp_bad_line) {
+        FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on or "
+             "off, memory_oom_wait seconds, 0 to 120",
+             O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
@@ -2058,6 +2122,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             }
             const char *what = i == g_gate_slot   ? "present_gate"
                                : i == g_load_slot ? "scene_gpu_time"
+                               : i == g_cube_slot ? "cube_faces"
                                                   : "probe";
             wrc = install_at_entry(what, g, i, (uint64_t)(uintptr_t)o2n_probe_entry, true, gi,
                                    &t, rerr, sizeof(rerr));
@@ -2277,6 +2342,20 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_probe_set(g_probes, g_probe_n, gi->probe_if, gi->probe_if_count);
     o2n_probe_set_gate(g_gate_slot, gi->present_gate_reg);
     o2n_probe_set_load(g_load_slot, gi->scene_gpu_time_reg);
+    if (gi->has_cube_faces) {
+        o2n_probe_set_cube(g_cube_slot, gi->cube_faces_reg, gi->cube_every);
+        o2n_nvn_set_cube_alternate(gi->cube_alternate);
+        if (gi->cube_every > 1) {
+            O2N_INFO("%s: the environment map's faces are drawn in 1 frame of %u%s; whole maps "
+                     "at once and the first two of a place as the game does (gpu_probe_every)",
+                     O2N_GAME_INFO_NAME, gi->cube_every,
+                     gi->cube_alternate ? ", in turns with every frame (alternate)" : "");
+        } else {
+            O2N_INFO("%s: the environment map's faces are drawn as the game does "
+                     "(gpu_probe_every 1)",
+                     O2N_GAME_INFO_NAME);
+        }
+    }
     if (gi->has_scene_gpu_time) {
         O2nSceneChoice dc;
         bool dyn = o2n_scene_choice(gi, cfg, &dc) && dc.dyn;
@@ -2459,9 +2538,43 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
     o2n_nvn_set_mesh_cull(gi->mesh_cull != 0);
     o2n_nvn_set_mesh_cond(gi->mesh_cond != 0);
+    o2n_nvn_set_fog_grid(gi->fog_grid, gi->fog_grid_alternate != 0);
+    o2n_nvn_set_queue_times(gi->queue_times != 0);
+    o2n_nvn_set_flow_half(gi->flow_half != 0);
+    if (gi->flow_half) {
+        O2N_INFO("%s: the low mist's velocity is made in every other frame (gpu_flow_half)",
+                 O2N_GAME_INFO_NAME);
+    }
+    if (gi->fog_grid || gi->queue_times) {
+        O2N_INFO("%s: fog grid at %u%% of the game's each way%s (gpu_fog_grid; 0: the game's own); "
+                 "GPU times of every queue in the timed frames %s (gpu_queue_times)",
+                 O2N_GAME_INFO_NAME, gi->fog_grid,
+                 gi->fog_grid_alternate ? ", in turns with the game's own" : "",
+                 gi->queue_times ? "on" : "off");
+    }
     o2n_nvn_set_black_watch(gi->black_watch != 0);
     o2n_nvn_set_clear_known(gi->clear_known);
     o2n_nvn_set_data_invalidate(gi->data_invalidate);
+    o2n_nvn_set_mesh_batch(gi->mesh_batch, gi->mesh_batch_tasks, gi->mesh_batch_ntasks);
+    if (gi->mesh_batch != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("%s: mesh draws' tasks and mesh workgroups run in batches%s (gpu_mesh_batch %s; %u "
+                 "task shaders in gpu_mesh_batch_tasks)%s",
+                 O2N_GAME_INFO_NAME, gi->mesh_batch == O2N_MESH_BATCH_ON ? "" : ", in turns",
+                 gi->mesh_batch == O2N_MESH_BATCH_ON ? "on" : "alternate", gi->mesh_batch_ntasks,
+                 gi->mesh_task_args ? "" : "; task-fed ones run alone without gpu_mesh_task_args");
+    }
+    o2n_nvn_set_light_cap(gi->light_cap, gi->light_cap_alternate != 0);
+    if (gi->light_cap == O2N_LIGHT_CAP_COUNT) {
+        O2N_INFO("%s: each frame pacing summary logs how many lights the clusters of the light "
+                 "loops hold (gpu_light_cap count); nothing is capped",
+                 O2N_GAME_INFO_NAME);
+    } else if (gi->light_cap) {
+        O2N_INFO("%s: a pixel of a light loop takes at most %u clustered lights%s "
+                 "(gpu_light_cap %u%s)",
+                 O2N_GAME_INFO_NAME, gi->light_cap,
+                 gi->light_cap_alternate ? ", in turns with the game's own limit" : "",
+                 gi->light_cap, gi->light_cap_alternate ? " alternate" : "");
+    }
     o2n_ipc_set_game_handheld(gi->game_handheld != 0);
     if (gi->game_handheld) {
         O2N_INFO("%s: the game is told the console is handheld, also when docked (game_mode "
@@ -2506,6 +2619,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME,
              gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached",
              gi->cached_pools == O2N_CACHED_POOLS_CACHED ? "cached" : "uncached");
+    o2n_nvn_set_readback_cached(gi->readback_cached != 0);
+    o2n_gfx_set_caller_priority(gi->caller_prio_own != 0);
+    O2N_INFO("%s: gpu_readback_cached %s (a picture the game reads back, cached for the CPU once "
+             "the GPU is done), caller_priority %s (what a game thread gets back after a wait for "
+             "the graphics service)",
+             O2N_GAME_INFO_NAME, gi->readback_cached ? "on" : "off",
+             gi->caller_prio_own ? "own" : "current");
     o2n_nvn_set_pool_parts(gi->pool_parts_mib);
     if (gi->pool_parts_mib) {
         O2N_INFO("%s: memory pools over lazy memory of %u MiB or more get partial GPU memory "
@@ -2720,10 +2840,29 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                                        : "on (the lazy heap and the game's own memory)",
                  gi->memory_pack_steady_mib ? "below that many MiB free" : "off",
                  gi->memory_pack_steady_mib);
+        /* Both switches off after a start that died in their self-test. */
+        char build[2 * BUILD_ID_SHOWN + 1];
+        own_build_id(build, sizeof(build));
+        const bool died = (gi->memory_pack_card_mib || gi->memory_oom_wait_s) &&
+                          o2n_pack_selftest_died(build);
+        const uint32_t card_mib = died ? 0 : gi->memory_pack_card_mib;
+        const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
+        o2n_packcard_set(card_mib);
+        o2n_reclaim_set_burst(gi->memory_pack_burst != 0);
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
+            g_o2n_commit.oom_tries =
+                oom_wait_s * (uint32_t)(1000000000ull / O2N_COMMIT_OOM_WAIT_NS);
+            g_o2n_commit.oom_aside = oom_wait_s || card_mib;
+            O2N_INFO("%s: memory_pack_card %u MiB, memory_pack_burst %s, memory_oom_wait %u s (%s)",
+                     O2N_GAME_INFO_NAME, card_mib, gi->memory_pack_burst ? "on" : "off",
+                     oom_wait_s,
+                     g_o2n_commit.oom_aside
+                         ? "a thread that finds no memory waits outside the exception"
+                         : "a thread that finds no memory waits 2 s, in the exception");
             o2n_reclaim_own();
+            o2n_pack_selftest(build);
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
@@ -2783,7 +2922,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
-    g_o2n_gfx.draw_timing = cfg->draw_timing;
+    g_o2n_gfx.draw_timing = cfg->draw_timing || gi->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;
     if (o2n_gfx_service_start()) {

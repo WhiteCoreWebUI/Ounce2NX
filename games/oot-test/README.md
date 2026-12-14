@@ -6,19 +6,22 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest test build: **EVT167** (`0.1.117-evt167`, 2026-12-13).
+Latest tested build: **EVT170** (`0.1.120-evt170`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt170-12-14). Rows marked
+EVT167 were last measured in that build.
 
 | What | State |
 |---|---|
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
-| Picture in play | Whole and clean: no black blink in 4461 frames. A texture flickers now and then |
-| Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame (20 to 24 fps) |
-| Entrance hall of the Spirit Temple, on battery | 61 ms a frame (about 16 fps) |
+| Picture in play | Whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then |
+| Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
+| Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
+| A stretch of 2717 frames in play, on battery | 43 to 46 ms a frame, about 22 fps |
 | Doors between rooms | Work |
-| Warp with the ocarina | **Runs out of memory** in its loading screen |
-| Single frames | A few keep the GPU busy for 0.2 to 0.8 s, cause unknown |
+| Warp with the ocarina | **Crashes** in its loading screen, with no memory free |
+| Single slow frames | The two with a save picture took 115 and 123 ms in EVT169 (0.2 to 0.8 s before). More saves have to confirm it |
 
 Times are from one Switch 1 in handheld mode, on battery, with a clock tool:
 CPU 1785 MHz, GPU 614 MHz, memory 1600 MHz. Play has gone through the Desert
@@ -31,12 +34,14 @@ play is smooth.
 
 ## What is left
 
+- Speed: in EVT170 the GPU was busy for 32 to 38 ms of a 43 to 46 ms frame.
+  An estimated 18 ms a frame of the runtime's own CPU time were wasted on
+  searches. EVT171 takes them out, with some of the GPU's work on the mist.
 - Memory for the warp: the next scene loads while the old one still stands.
-  In EVT167 the game mapped some 570 MiB more in 23 seconds.
-- Speed: frames are limited by the GPU. In a room's frame of 55 ms, the
-  largest passes are the colour pass (12 ms), the depth prepass (10 ms) and
-  a 128x128 pass (7 ms). Mesh draws take 16 ms in all, inside those passes.
-- The single slow frames, and the texture that flickers.
+  Packing memory to a file on the SD card is too slow for it, and the warp has
+  to work right after the game starts. So less has to be in use: some 1.45 GiB
+  lie in the GPU's memory pools, which cannot be packed.
+- The texture that flickers.
 
 ## How it runs on a Switch 1
 
@@ -89,6 +94,9 @@ The profile's keys, each with its reason, are in
   Use this fork's settings app: the released 0.1.2 does not know 256, and
   saved 512 over it in EVT163.
 - `memory = lazy`, `memory_pack = on` and `memory_pack_steady = 768`
+- `memory_pack_card = 1024`: needs 1 GiB free on the SD card, for
+  `/switch/ounce2nx/memory-pack.bin`. With less, the file gets smaller, and
+  below 64 MiB there is none.
 - `game_mode = handheld`: the game's docked settings are too heavy.
 - `diagnostics = off`: with it on, the game stops at boot.
 

@@ -143,8 +143,11 @@ void o2n_pt_reset(O2nPassTable *t);
  * mark to the next one are charged to that draw's entry: its pass (a pass
  * table entry) and its vertex and pixel shaders; a dispatch is charged the
  * same way to its compute shader's pass entry (no vertex shader, the compute
- * shader as ps). Marks between other work start no entry (O2N_DT_NONE), so
- * only draws and dispatches are charged.
+ * shader as ps), and an NVN2 mesh draw with all its steps (task, arguments,
+ * mesh workgroups, draw) to an entry whose vs is its mesh shader. Marks
+ * between other work start no entry (O2N_DT_NONE), so only draws and
+ * dispatches are charged. A draw that began behind a wait for the GPU (it
+ * starts on an empty pipe, the draws before it all done) is counted apart.
  */
 #define O2N_DT_ENTRIES 512u
 #define O2N_DT_NONE 0xFFFFu
@@ -157,11 +160,14 @@ enum {
 
 typedef struct {
     bool used;
+    bool mesh;       /* mesh draws: vs is their mesh shader */
     uint8_t pass;    /* the pass table entry of the draws */
     uint64_t vs, ps; /* their shaders' keys, 0 none */
     uint64_t last;   /* the frame it was last given to a draw in */
-    /* Since the last report: GPU ticks, draws, counter growth. */
+    /* Since the last report: GPU ticks, draws, counter growth; of the
+       draws and ticks, those of draws that began behind a wait. */
     uint64_t ticks, draws, ctr[O2N_DT_CTRS];
+    uint64_t waited, wait_ticks;
 } O2nDrawEnt;
 
 typedef struct {
@@ -172,19 +178,22 @@ typedef struct {
 
 void o2n_dt_init(O2nDrawTable *t);
 
-/* The entry of draws in pass `pass` with these shaders, marked as used in
-   `frame`; O2N_DT_NONE when every entry is taken. */
-uint16_t o2n_dt_find(O2nDrawTable *t, uint8_t pass, uint64_t vs, uint64_t ps, uint64_t frame);
+/* The entry of draws (mesh: of mesh draws) in pass `pass` with these
+   shaders, marked as used in `frame`; O2N_DT_NONE when every entry is
+   taken. */
+uint16_t o2n_dt_find(O2nDrawTable *t, uint8_t pass, bool mesh, uint64_t vs, uint64_t ps,
+                     uint64_t frame);
 
 /* Charges one sampled frame of n marks: ts[k] its timestamp (0: not
    written), ent[k] the entry whose work starts at it, ctr[c][k] its
-   counters (ctr may be NULL). A piece is charged only inside one submit
+   counters (ctr may be NULL), wait[k] whether its work began behind a wait
+   (wait may be NULL). A piece is charged only inside one submit
    (start[k]: mark k starts a submit, whose previous mark ended the one
    before) with both timestamps written and in order. False when the last
    timestamp is missing (the GPU is not past the frame; nothing charged).
    *busy: the sum of the submits' spans. */
 bool o2n_dt_charge(O2nDrawTable *t, const uint64_t *ts, const uint16_t *ent, const bool *start,
-                   uint32_t n, const uint64_t *const *ctr, uint64_t *busy);
+                   const bool *wait, uint32_t n, const uint64_t *const *ctr, uint64_t *busy);
 
 /* Entries with ticks since the last report, most first: up to max of them
    in order[]; returns how many. */
@@ -201,6 +210,9 @@ typedef struct {
     uint8_t pass;
     uint32_t entries; /* shader pairs in it */
     uint64_t ticks, draws, ctr[O2N_DT_CTRS];
+    /* Of these, the mesh draws; and of the others, the draws that began
+       behind a wait. */
+    uint64_t mesh_ticks, mesh_draws, waited, wait_ticks;
 } O2nDrawPassSum;
 
 /* Fills out[] (room for 256, one per pass entry) with the passes whose

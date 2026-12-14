@@ -17,6 +17,7 @@ Everything from the title's start to the game's stop.
 | `stall.c` | Stall report: thread registers and call chains when the game stops presenting |
 | `gamelog.c` | The game's debug print and probes |
 | `commit_boot.c`, `commit_asm.s` | Lazy memory: setup, self-test, the fault entry |
+| `packtest.c` | Boot self-tests of faults: the register check, and packed memory's way to the SD card and back |
 | `reclaim.c` | Gives all-zero lazy memory back when the process runs short |
 | `zerofill.c` | Zero fills of lazy memory |
 | `romfs_boot.c`, `romfs_io.c` | RomFS from the SD card: image build at boot, reads on game threads |

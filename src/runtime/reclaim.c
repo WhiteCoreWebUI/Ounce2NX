@@ -180,6 +180,14 @@ void o2n_reclaim_set_steady(uint32_t mib)
     g_steady_below = (uint64_t)mib << 20;
 }
 
+/* memory_pack_burst (o2n/config.h, EVT168; pack_burst). */
+static bool g_burst_pack;
+
+void o2n_reclaim_set_burst(bool on)
+{
+    g_burst_pack = on;
+}
+
 void o2n_reclaim_set_backoff(uint32_t ms)
 {
     g_backoff_ns = (uint64_t)ms * 1000000ull;
@@ -957,6 +965,8 @@ static uint64_t g_pack_last_got = UINT64_MAX; /* what the last stage packed */
 static bool g_pack_paid;     /* PACK_WORTH or more, or all it was asked for */
 static u64 g_pack_stage_end; /* when it ended */
 static bool g_pack_yields;   /* a stage that ends once a map has failed (pack_steady) */
+static bool g_pack_seen_only; /* a stage over the chunks read before (pack_burst) */
+static bool g_pack_bursting;  /* pack_burst's stages */
 static struct {
     uint64_t addr, hash;
 } g_pack_cand[PACK_BATCH];
@@ -972,7 +982,7 @@ static uint32_t pack_pick(uint64_t *scanned, uint64_t total, uint64_t prep_ns)
         (*scanned)++;
         uint64_t a = c->base + (idx << c->shift);
         if (!o2n_commit_mapped(c, a) || o2n_commit_has_holes(c, a) || skipped(a) ||
-            !o2n_pack_candidate(a)) {
+            !o2n_pack_candidate(a) || (g_pack_seen_only && !o2n_pack_seen(a))) {
             continue;
         }
         uint64_t h;
@@ -1031,7 +1041,7 @@ static uint32_t pack_pick_own(uint64_t *scanned, uint64_t total, uint64_t prep_n
             (*scanned)++;
             if (in_spans(c, OWN_CHUNK) || o2n_gb_is_out(&g_o2n_gb, c) ||
                 o2n_gb_kept_check(&g_o2n_gb_keep, &g_o2n_gb, c, OWN_CHUNK) ||
-                !o2n_pack_candidate(c)) {
+                !o2n_pack_candidate(c) || (g_pack_seen_only && !o2n_pack_seen(c))) {
                 continue;
             }
             uint64_t h;
@@ -1079,6 +1089,7 @@ static bool pack_batch(uint32_t n, uint64_t *got)
     bool ok = true;
     u64 self = 0;
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    const bool batch = o2n_pack_batch_begin(); /* the pack lock before the pause lock */
     o2n_pause_lock();
     u64 t0 = armGetSystemTick();
     bool sect = false;
@@ -1143,7 +1154,9 @@ static bool pack_batch(uint32_t n, uint64_t *got)
                 continue;
             }
             done[i] = o2n_pack_commit(a, g_pack_cand[i].hash);
-            if (done[i]) {
+            /* In a burst what a map can have now counts: a chunk that does not
+               compress is worth its 64 KiB once it is on the card. */
+            if (done[i] && !(g_pack_bursting && o2n_pack_is_raw(a))) {
                 *got += 1ull << g_o2n_commit.shift;
             }
         }
@@ -1157,6 +1170,9 @@ static bool pack_batch(uint32_t n, uint64_t *got)
     o2n_pack_pause_end();
     uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
     o2n_pause_unlock();
+    if (batch) {
+        o2n_pack_batch_end();
+    }
     __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
     if (ns > g_stat.pause_ns_max) {
         g_stat.pause_ns_max = ns;
@@ -1171,6 +1187,82 @@ static bool pack_batch(uint32_t n, uint64_t *got)
 
 #define PACK_OWN_BELOW (1024ull << 20)
 #define PACK_OWN_BELOW_SWAP (1536ull << 20)
+
+/* What stays in memory, and why (EVT170): after EVT169's warp, with 0 MiB free,
+   the log said how much was packed but not what the rest was. While little is
+   free, after a stage (its spans are fresh), every CENSUS_EVERY_NS. Counts only:
+   nothing is read but the runtime's tables and QueryMemory. Under g_busy. */
+#define CENSUS_BELOW (256ull << 20)
+#define CENSUS_EVERY_NS (20000ull * 1000000ull)
+static u64 g_census_last;
+
+static void census_line(const char *what, const uint32_t *why, uint32_t pools, uint32_t other)
+{
+    O2N_INFO_LONG("memory census: %s, MiB in memory: %u in NVN pools; not packed: %u not read yet, "
+                  "%u warm, %u came back (later again), %u came back five times, %u inside a "
+                  "preemption-free section, %u do not compress, %u for another reason; %u no "
+                  "plain chunk",
+                  what, pools / 16, why[O2N_PACK_WHY_NEW] / 16, why[O2N_PACK_WHY_WARM] / 16,
+                  why[O2N_PACK_WHY_BACKOFF] / 16, why[O2N_PACK_WHY_GIVEN_UP] / 16,
+                  why[O2N_PACK_WHY_SECTION] / 16, why[O2N_PACK_WHY_REJECTED] / 16,
+                  why[O2N_PACK_WHY_OTHER] / 16, other / 16);
+}
+
+static void census(uint64_t total, bool own)
+{
+    const u64 t0 = armGetSystemTick();
+    if ((g_census_last && armTicksToNs(t0 - g_census_last) < CENSUS_EVERY_NS) ||
+        free_bytes() >= CENSUS_BELOW) {
+        return;
+    }
+    g_census_last = t0;
+    const O2nCommit *c = &g_o2n_commit;
+    uint32_t why[O2N_PACK_WHY_N] = {0}, pools = 0, other = 0;
+    for (uint64_t i = 0; i < total; i++) {
+        const uint64_t a = c->base + (i << c->shift);
+        if (!o2n_commit_mapped(c, a)) {
+            continue;
+        }
+        if (skipped(a)) {
+            pools++;
+        } else if (o2n_commit_has_holes(c, a)) {
+            other++;
+        } else {
+            why[o2n_pack_why(a)]++;
+        }
+    }
+    census_line("lazy heap", why, pools, other);
+    if (!own) {
+        return;
+    }
+    memset(why, 0, sizeof(why));
+    pools = other = 0;
+    for (uint64_t at = g_own_lo; at < g_own_hi;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+            break;
+        }
+        const uint64_t end = mi.addr + mi.size < g_own_hi ? mi.addr + mi.size : g_own_hi;
+        if (mi.type == 0x05) {
+            const bool plain = mi.perm == Perm_Rw && mi.attr == 0;
+            for (uint64_t a = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1); a + OWN_CHUNK <= end;
+                 a += OWN_CHUNK) {
+                if (in_spans(a, OWN_CHUNK)) {
+                    pools++;
+                } else if (!plain) {
+                    other++;
+                } else {
+                    why[o2n_pack_why(a)]++;
+                }
+            }
+        }
+        at = end;
+    }
+    census_line("the game's own memory", why, pools, other);
+    O2N_INFO("memory census: %lu MiB free; counted in %lu us", (unsigned long)(free_bytes() >> 20),
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000ull));
+}
 
 static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *stopped)
 {
@@ -1245,6 +1337,7 @@ static uint64_t pack_stage(uint64_t want, uint64_t gap_ns, bool low_prio, bool *
     }
     o2n_pack_log_stage(armTicksToNs(armGetSystemTick() - t0), scanned, g_pack_read, ready, got,
                        pauses, g_pack_full);
+    census(total, own_stage);
     g_pack_last_got = got;
     g_pack_paid = got >= PACK_WORTH || got >= want;
     g_pack_stage_end = armGetSystemTick();
@@ -1564,6 +1657,191 @@ static void burst_tick(u64 now, uint64_t left, uint32_t frame)
     g_mem_n = g_mem_n + 1 < 2 * BURST_WINDOW ? g_mem_n + 1 : BURST_WINDOW + (g_mem_n + 1) % BURST_WINDOW;
 }
 
+/* The store's copy on the SD card (memory_pack_card, o2n/packcard.h). Before
+   EVT167's warp the store took 376 MiB, 98% full, for 959 MiB packed: once its
+   pages are on the card too, that memory is had back in milliseconds.
+   With enough free, one run of pages is written at a time, and then the card
+   rests CARD_REST times as long as the write took: the game reads its own
+   files from it. Below RECLAIM_BELOW two runs, and a rest as long as they
+   took: this runs every 100 ms or so, and EVT167's warp came 185 s after its
+   save had loaded, with 376 MiB of store. Below CARD_DROP_BELOW (or after a
+   failed map) pages that are on the card are unmapped, up to CARD_DROP_TO; if
+   there are too few of them, more are written at once, for CARD_SHORT_NS a
+   tick. */
+#define CARD_DROP_BELOW (256ull << 20)
+#define CARD_DROP_TO (384ull << 20)
+#define CARD_DROP_OOM (64ull << 20)
+#define CARD_SHORT_WRITES 16u
+#define CARD_SHORT_NS (200ull * 1000000ull) /* and none starts after this */
+#define CARD_REST 3u
+#define CARD_REST_SHORT 1u /* below RECLAIM_BELOW free */
+#define CARD_IDLE_NS (1000ull * 1000000ull) /* nothing to write: looked again after this */
+static u64 g_card_next;
+static uint64_t g_card_drops;
+
+static uint64_t card_tick(bool oom, uint64_t left)
+{
+    if (!o2n_pack_card_on()) {
+        return 0;
+    }
+    const u64 t0 = armGetSystemTick();
+    o2n_pack_card_hurry(oom || g_burst || left < PACK_HURRY);
+    if (!oom && left >= CARD_DROP_BELOW) {
+        if (g_card_next && (int64_t)(t0 - g_card_next) < 0) {
+            return 0;
+        }
+        const bool wrote = o2n_pack_card_write(false) != 0;
+        if (wrote && left < RECLAIM_BELOW) {
+            (void)o2n_pack_card_write(false);
+        }
+        const u64 t1 = armGetSystemTick();
+        g_card_next = t1 + (wrote ? (t1 - t0) * (left < RECLAIM_BELOW ? CARD_REST_SHORT : CARD_REST)
+                                  : armNsToTicks(CARD_IDLE_NS));
+        return 0;
+    }
+    uint64_t want = left < CARD_DROP_TO ? CARD_DROP_TO - left : 0;
+    want = oom && want < CARD_DROP_OOM ? CARD_DROP_OOM : want;
+    uint64_t got = o2n_pack_card_drop(want), wrote = 0;
+    for (uint32_t i = 0; i < CARD_SHORT_WRITES && got < want &&
+                         armTicksToNs(armGetSystemTick() - t0) < CARD_SHORT_NS;
+         i++) {
+        const uint64_t n = o2n_pack_card_write(true);
+        if (!n) {
+            break;
+        }
+        wrote += n;
+        got += o2n_pack_card_drop(want - got);
+    }
+    if (got && (++g_card_drops <= 24 || !(g_card_drops & (g_card_drops - 1)))) {
+        O2N_INFO("memory pack card: %lu MiB free%s: %lu KiB of the store given back in %lu ms (its "
+                 "bytes are on the card), %lu KiB of them written just now; %lu MiB free now",
+                 (unsigned long)(left >> 20), oom ? " and a map failed" : "",
+                 (unsigned long)(got >> 10),
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull),
+                 (unsigned long)(wrote >> 10), (unsigned long)(free_bytes() >> 20));
+    }
+    return got;
+}
+
+/* Packing in a burst (memory_pack_burst, EVT168). When EVT167's warp began, the
+   old scene's chunks had been in use until then, so a stage read them for the
+   first time, or found them changed since, and left them for five seconds
+   more; chunks that had come back once were left out for 30 s or longer; and a
+   stage that packed little was followed by a rest of 2 s. Two of them are in
+   the log: 1811 chunks read and 5 ready in 303 ms, and 1237 read, 138 ready.
+   So while the free memory falls fast (burst_tick), or is nearly gone, stages
+   follow each other at the priority of PACK_HURRY, two a tick: first over the
+   chunks read before, which need only be read again to be packed, passing
+   over all others, then over the rest; a chunk is cold after 1 to 2 s, and one
+   that came back may go again. Once a round of four stages found less than
+   PACK_WORTH it rests PACK_BURST_REST_NS, for the ages to pass. */
+#define PACK_BURST_BELOW (256ull << 20)
+#define PACK_BURST_TO (384ull << 20)
+#define PACK_BURST_REST_NS (1000ull * 1000000ull)
+#define PACK_BURST_STAGES 2u /* a tick */
+#define PACK_BURST_ROUND 4u
+static u64 g_burst_rest;
+static uint32_t g_burst_phase;
+static uint64_t g_burst_round, g_burst_stages, g_burst_bytes, g_burst_seen_bytes, g_burst_ns;
+
+static uint64_t pack_burst(bool oom, uint64_t left)
+{
+    if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || left < PACK_HURRY) ||
+        !g_ready || !g_o2n_commit.enabled || !o2n_pack_on()) {
+        return 0;
+    }
+    const u64 now = armGetSystemTick();
+    if (g_burst_rest && (int64_t)(now - g_burst_rest) < 0) {
+        return 0;
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    __atomic_store_n(&g_pack_ask, 0, __ATOMIC_RELEASE); /* this is the packing it asked for */
+    g_pack_early_last = now;
+    o2n_pack_set_burst(true);
+    g_pack_bursting = true;
+    uint64_t got = 0;
+    const uint64_t want = PACK_BURST_TO - left;
+    bool stopped = false;
+    for (uint32_t k = 0; k < PACK_BURST_STAGES && got < want && !stopped; k++) {
+        g_pack_seen_only = g_burst_phase < PACK_BURST_ROUND / 2;
+        const uint64_t n = pack_stage(want - got, RECLAIM_GAP_NS, false, &stopped);
+        got += n;
+        g_burst_round += n;
+        g_burst_seen_bytes += g_pack_seen_only ? n : 0;
+        g_burst_stages++;
+        if (++g_burst_phase == PACK_BURST_ROUND) {
+            g_burst_phase = 0;
+            g_burst_rest = g_burst_round < PACK_WORTH
+                               ? armGetSystemTick() + armNsToTicks(PACK_BURST_REST_NS)
+                               : 0;
+            g_burst_round = 0;
+        }
+    }
+    g_pack_seen_only = false;
+    g_pack_bursting = false;
+    o2n_pack_set_burst(false);
+    g_stat.pack_bytes += got;
+    g_stat.bytes += got;
+    g_burst_bytes += got;
+    g_burst_ns += armTicksToNs(armGetSystemTick() - now);
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    return got;
+}
+
+/* What a thread that waits for memory was given (memory_oom_wait): a line when
+   such a time begins and one when no map has failed for OOM_OVER_NS. */
+#define OOM_OVER_NS (2000ull * 1000000ull)
+#define OOM_ENOUGH (4ull << 20) /* with that much given back, no pass for a failed map */
+static struct {
+    u64 from, last;
+    uint64_t waits, card, pack, passes;
+    uint32_t n, frame;
+} g_oom;
+
+static void oom_note(bool oom, uint64_t left, uint32_t frame)
+{
+    const u64 now = armGetSystemTick();
+    const O2nCommit *c = &g_o2n_commit;
+    if (oom) {
+        if (!g_oom.last) {
+            memset(&g_oom, 0, offsetof(__typeof__(g_oom), n));
+            g_oom.from = now;
+            g_oom.waits = __atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED);
+            g_oom.frame = frame;
+            if (++g_oom.n <= 24 || !(g_oom.n & (g_oom.n - 1))) {
+                O2N_INFO("memory: a map found no memory at present %u (%lu MiB free): the thread "
+                         "waits while the runtime gives memory back, %u s at most%s (%u)",
+                         frame, (unsigned long)(left >> 20),
+                         (unsigned)((c->oom_tries ? c->oom_tries : O2N_COMMIT_OOM_TRIES) *
+                                    (O2N_COMMIT_OOM_WAIT_NS / 1000000u) / 1000u),
+                         __atomic_load_n(&c->oom_aside, __ATOMIC_RELAXED)
+                             ? ", outside the exception"
+                             : "",
+                         g_oom.n);
+            }
+        }
+        g_oom.last = now;
+        return;
+    }
+    if (!g_oom.last || armTicksToNs(now - g_oom.last) < OOM_OVER_NS) {
+        return;
+    }
+    if (g_oom.n <= 24 || !(g_oom.n & (g_oom.n - 1))) {
+        O2N_INFO("memory: no map failed any more since %lu ms after that (present %u to %u, %lu "
+                 "tries): given back meanwhile %lu KiB of the store (on the card), %lu KiB by burst "
+                 "packing, %lu KiB by passes; %lu MiB free now",
+                 (unsigned long)(armTicksToNs(g_oom.last - g_oom.from) / 1000000ull), g_oom.frame,
+                 frame,
+                 (unsigned long)(__atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED) - g_oom.waits),
+                 (unsigned long)(g_oom.card >> 10), (unsigned long)(g_oom.pack >> 10),
+                 (unsigned long)(g_oom.passes >> 10), (unsigned long)(left >> 20));
+    }
+    g_oom.last = 0;
+    o2n_oom_over();
+}
+
 /* The packing stage a graphics service pass left (g_pack_ask), on the
    supervisor, whatever the free memory reads (the GPU's headroom is what
    was short): at the low priority of the stages ahead of need, or in a hurry
@@ -1675,7 +1953,6 @@ static void reserve_tick(bool oom, uint64_t *left, uint32_t frame)
 
 void o2n_reclaim_tick(void)
 {
-    o2n_pack_pinned_tick();
     o2n_swap_spill();
     u64 t = armGetSystemTick();
     if (!g_heap_sampled || armTicksToNs(t - g_heap_sampled) >= HEAP_SAMPLE_NS) {
@@ -1686,7 +1963,6 @@ void o2n_reclaim_tick(void)
         }
     }
     uint64_t left = free_bytes();
-    o2n_pack_set_urgent(o2n_swap_on() && left < PACK_URGENT_BELOW);
     uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
     if (left < g_low_win) {
         g_low_win = left;
@@ -1700,8 +1976,29 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     burst_tick(t, left, frame);
+    if (!g_o2n_commit.sup_tls) {
+        g_o2n_commit.sup_tls = (uint64_t)(uintptr_t)armGetTls();
+    }
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
+    oom_note(oom, left, frame);
     reserve_tick(oom, &left, frame);
+    /* EVT168: the quick ways first (the card's copy of the store, then a burst
+       of packing). What they gave is a failed map's answer, and the pass over
+       all zero pages is left out then. */
+    {
+        const uint64_t card = card_tick(oom, left);
+        left = card ? free_bytes() : left;
+        const uint64_t packed = pack_burst(oom, left);
+        left = packed ? free_bytes() : left;
+        if (oom) {
+            g_oom.card += card;
+            g_oom.pack += packed;
+            if (card + packed >= OOM_ENOUGH) {
+                __atomic_store_n(&g_o2n_commit.oom_want, 0, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    }
 #if 0 /* o2n-local: EVT162 off (see pass) */
     if (!oom) {
         pack_asked();
@@ -1743,6 +2040,7 @@ void o2n_reclaim_tick(void)
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
     uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom, false);
+    g_oom.passes += oom ? got : 0;
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
         g_stat.last_rc = rc0;
@@ -1812,6 +2110,8 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
     }
     /* memory_reserve_mib: a failed map takes the reserve first, at once. */
     uint64_t res = failed ? reserve_give(want) : 0;
+    /* memory_pack_card: milliseconds, at any time. */
+    res += res < want ? o2n_pack_card_drop(want - res) : 0;
     if (res >= want) {
         return res;
     }
@@ -1874,6 +2174,13 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)g_steady_stages, (unsigned long)(g_steady_below >> 20),
                  (unsigned long)(g_steady_bytes >> 20), (unsigned long)(g_steady_ns / 1000000ull),
                  g_bursts, (unsigned long)(BURST_DROP >> 20));
+    }
+    if (g_burst_stages) {
+        O2N_INFO("memory packing: %lu burst stages (memory_pack_burst, below %lu MiB free) packed "
+                 "%lu MiB in %lu ms, %lu MiB of it chunks read before",
+                 (unsigned long)g_burst_stages, (unsigned long)(PACK_BURST_BELOW >> 20),
+                 (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
+                 (unsigned long)(g_burst_seen_bytes >> 20));
     }
     if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
         O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "

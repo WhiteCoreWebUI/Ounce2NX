@@ -3,7 +3,6 @@
 
 #include <switch.h>
 
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,8 +17,6 @@
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
 #include "o2n/zerofill.h"
-
-void o2n_commit_test_regs(uint64_t addr);
 
 #define HEAP_ALIGN (2ULL << 20)
 #define TIMING_FAULTS 32
@@ -44,81 +41,6 @@ static uint64_t info(uint32_t id)
 static bool mapped_rw(const MemoryInfo *mi)
 {
     return mi->type != MemType_Unmapped && (mi->perm & Perm_Rw) == Perm_Rw;
-}
-
-/* The dump o2n_commit_test_regs wrote at d. Returns a description of the
-   first mismatch, or NULL. */
-/* Appends one mismatch to buf; counts all of them. */
-static void bad_reg(char *buf, size_t bufsz, unsigned *count, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-static void bad_reg(char *buf, size_t bufsz, unsigned *count, const char *fmt, ...)
-{
-    size_t len = strlen(buf);
-    if ((*count)++ < 8 && len + 2 < bufsz) {
-        if (len) {
-            buf[len++] = ';';
-            buf[len++] = ' ';
-            buf[len] = 0;
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf + len, bufsz - len, fmt, ap);
-        va_end(ap);
-    }
-}
-
-/* Every register the test loaded, against what came back. Returns NULL if
-   all match, else buf with the first 8 mismatches and the total. */
-static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t bufsz)
-{
-    unsigned count = 0;
-    buf[0] = 0;
-    if (o2n_rd64(d) != addr) {
-        bad_reg(buf, bufsz, &count, "x0 = 0x%lx", (unsigned long)o2n_rd64(d));
-    }
-    for (unsigned n = 1; n <= 30; n++) {
-        uint64_t v = o2n_rd64(d + 8 * n);
-        if (n != 18 && v != 0xa500u + n) {
-            bad_reg(buf, bufsz, &count, "x%u = 0x%lx", n, (unsigned long)v);
-        }
-    }
-    uint64_t nzcv = o2n_rd64(d + 0x100) & 0xF0000000u;
-    if (nzcv != 0x60000000u) {
-        bad_reg(buf, bufsz, &count, "NZCV = 0x%lx", (unsigned long)nzcv);
-    }
-    for (unsigned n = 0; n < 32; n++) {
-        uint64_t lo = o2n_rd64(d + 0x200 + 16 * n), hi = o2n_rd64(d + 0x208 + 16 * n);
-        if (lo != 0x5100u + n || hi != 0x5100u + n) {
-            bad_reg(buf, bufsz, &count, "q%u = 0x%lx:%lx", n, (unsigned long)hi,
-                    (unsigned long)lo);
-        }
-    }
-    if (!count) {
-        return NULL;
-    }
-    size_t len = strlen(buf);
-    snprintf(buf + len, bufsz - len, " (%u wrong; expected x_n = 0xa500+n, q_n = 0x5100+n)",
-             count);
-    return buf;
-}
-
-const char *o2n_commit_check_fault(uint64_t addr, bool section, bool *pinned, char *buf,
-                                   size_t bufsz)
-{
-    volatile uint16_t *t = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
-    if (section) {
-        t[0] = 1;
-    }
-    o2n_commit_test_regs(addr);
-    *pinned = false;
-    if (section) {
-        t[0] = 0;
-        *pinned = t[1] != 0;
-        if (*pinned) {
-            svcSynchronizePreemptionState();
-        }
-    }
-    return check_regs((const uint8_t *)(uintptr_t)addr, addr, buf, bufsz);
 }
 
 static bool query(uint64_t addr, MemoryInfo *mi)
@@ -206,9 +128,9 @@ static bool self_test(O2nCommit *c)
     o2n_logfile_pump();
     o2n_summary_write("Stopped in the lazy memory self-test (a deliberate fault at boot did not "
                       "resume). See last.log.");
-    o2n_commit_test_regs(base);
     char why[200]; /* a log line holds O2N_LOG_LINE_MAX */
-    const char *bad = check_regs((const uint8_t *)(uintptr_t)base, base, why, sizeof(why));
+    bool pinned;
+    const char *bad = o2n_commit_check_fault(base, false, &pinned, why, sizeof(why));
     O2N_INFO("lazy memory self-test: fault resumed, %s (%lu fault, %lu repeat)",
              bad ? bad : "every register preserved", (unsigned long)c->faults,
              (unsigned long)c->repeats);
@@ -389,7 +311,7 @@ static void log_outside(const O2nCommit *c, bool final)
     uint64_t by[MEM_STATES] = {0}, other = 0, total = 0;
     uint64_t lazy_lo = c->base, lazy_hi = c->base + c->cap, addr = 0;
     MemoryInfo mi;
-    for (int guard = 0; guard < 8192; guard++) {
+    for (int guard = 0; guard < 65536; guard++) { /* 8192 left out 1 GiB in EVT169's warp */
         if (!query(addr, &mi) || !mi.size) {
             break;
         }

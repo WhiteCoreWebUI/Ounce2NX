@@ -102,6 +102,26 @@ that the two match.
 python3 -I scripts/o2n_cave.py games/<folder>/asm/<name>.s
 ```
 
+## How often an environment map is drawn
+
+A game that draws the scene around the camera into a small cube map, a face
+a frame, pays a whole scene pass for it. `cube_faces` names an instruction
+that runs once a frame for each map being made, after the game read how many
+more faces to draw now (`w<a>`) and how many are drawn (`w<b>`); `w<c>` is
+the map's place in the list and `x<d>` the list's address (a game can have a
+list for each of its scenes). With `gpu_probe_every = <n>` (1 to 60, off
+without it) the runtime sets `w<a>` to 0 in all but every n-th frame. The
+place must be one where 0 means "nothing this time" to the game's code.
+
+```
+cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]
+gpu_probe_every = 4
+gpu_probe_every = 4 alternate
+```
+
+`alternate` turns it off and on with the frame pacing summaries, so one run
+compares both. The summaries say what a face costs and what was saved.
+
 ## Options
 
 An option is a row in the settings app that turns patches on or off:

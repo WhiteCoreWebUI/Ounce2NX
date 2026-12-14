@@ -24,9 +24,9 @@
 #define O2N_ROMFS_HIDE_MAX 16
 #define O2N_GAME_LOG_MAX 4
 #define O2N_PROBE_MAX 4
-/* Probe veneers: the probes, the present gate (present_gate) and the scene
-   GPU time (scene_gpu_time). */
-#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 2)
+/* Probe veneers: the probes, the present gate (present_gate), the scene GPU
+   time (scene_gpu_time) and the environment map's faces (cube_faces). */
+#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 3)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
 #define O2N_OPTION_MAX 48
@@ -668,6 +668,26 @@ typedef struct {
 #define O2N_DATA_INVALIDATE_ALTERNATE 2u
     uint32_t data_invalidate;
     uint32_t data_invalidate_bad_line;
+    /* gpu_mesh_batch = off | on | alternate (off, EVT168): the task and mesh
+       workgroups of a stretch of mesh draws run together, ahead of the
+       stretch's draws, with one wait between the steps of all of them
+       instead of three or four for each draw (nvn_dk.c mb_draw;
+       O2N_MESH_BATCH_*). Task-fed draws need gpu_mesh_task_args; an
+       indirect mesh draw runs alone. alternate switches with every frame
+       pacing summary. gpu_mesh_batch_tasks = <key> ... (more lines add to
+       it): the task shaders that launch at most one mesh workgroup for each
+       of their threads, by 16-digit key, O2N_MESH_BATCH_TASKS_MAX at most: a
+       batched draw of one takes ring room for that many instead of for half
+       the ring. An invalid line sets mesh_batch_bad_line; the boot
+       refuses. */
+#define O2N_MESH_BATCH_OFF 0u
+#define O2N_MESH_BATCH_ON 1u
+#define O2N_MESH_BATCH_ALTERNATE 2u
+#define O2N_MESH_BATCH_TASKS_MAX 32u
+    uint32_t mesh_batch;
+    uint32_t mesh_batch_ntasks;
+    uint64_t mesh_batch_tasks[O2N_MESH_BATCH_TASKS_MAX];
+    uint32_t mesh_batch_bad_line;
     /* game_mode = console | handheld (console, EVT166): what am's
        GetOperationMode and GetPerformanceMode answer the game. handheld:
        always handheld, also when docked, so the game keeps its lighter
@@ -676,6 +696,55 @@ typedef struct {
        invalid line sets game_mode_bad_line; the boot refuses. */
     uint32_t game_handheld;
     uint32_t game_mode_bad_line;
+    /* gpu_fog_grid = off | 50 to 90 | alternate (off, EVT168): Zelda's fog
+       volumes hold this percentage of the cells the game asked for, each
+       way (nvn_dk.c fog_fill, o2n/foggrid.h): at 70, a third of the cells
+       for the four compute passes that fill them every frame. alternate: 70
+       and the game's own in turns, with the frame pacing summaries
+       (fog_grid_alternate). gpu_queue_times = off | on (off, EVT168): in the
+       timed frames, GPU timestamps on every queue, for what fills each pass
+       and each queue's time (nvn_dk.c qt_log, o2n/queuetimes.h).
+       gpu_flow_half = off | on (off, EVT171): the five passes that make the
+       velocity of Zelda's low mist run in every other frame (nvn_dk.c
+       flow_skip, o2n/flowhalf.h). An invalid line of any sets
+       queue_bad_line; the boot refuses. */
+#define O2N_FOG_GRID_MIN 50u
+#define O2N_FOG_GRID_MAX 90u
+#define O2N_FOG_GRID_ALTERNATE 70u
+    uint32_t fog_grid;
+    uint32_t fog_grid_alternate;
+    uint32_t queue_times;
+    uint32_t flow_half;
+    uint32_t queue_bad_line;
+    /* gpu_draw_timing = off | on (off, EVT168): the Settings app's "Draw
+       timing" from the game's own file. One frame in 150 gets a timestamp
+       and two counters before every draw on the queue that presents, and the
+       frame pacing summary lists the shader pairs and passes that took the
+       most GPU time: ordinary and mesh draws apart, with the vertex and
+       pixel shader runs, and what the draws that began behind a wait took.
+       Those frames run slower. An invalid line sets draw_timing_bad_line;
+       the boot refuses. */
+    uint32_t draw_timing;
+    uint32_t draw_timing_bad_line;
+    /* gpu_light_cap = off | count | <n> | <n> alternate (off, EVT168), n 1
+       to 64: the pixel shaders with Zelda's light loop go through
+       min(lights of the pixel's cluster, a limit) + 1 turns, the limit being
+       word 0x710 of a uniform buffer (its cluster counts and grid in known
+       buffers too). count: each summary logs that limit and one reading of
+       how many lights the clusters hold, nothing is changed. n: the limit is
+       lowered to n on the GPU's timeline for the pass that reads it and put
+       back after it, so a pixel takes at most n clustered lights (the sun's
+       turn stays); lights past it go dark where more than n overlap. A limit
+       the game wrote with a uniform buffer update is left alone until the
+       CPU reads that value too; one written by a copy or a shader is not
+       told apart.
+       alternate switches with every frame pacing summary. An invalid line
+       sets light_cap_bad_line; the boot refuses. */
+#define O2N_LIGHT_CAP_COUNT 0xFFu
+#define O2N_LIGHT_CAP_MAX 64u
+    uint32_t light_cap; /* 0 off, O2N_LIGHT_CAP_COUNT, or n */
+    uint32_t light_cap_alternate;
+    uint32_t light_cap_bad_line;
     /* gpu_cached_pools = uncached | cached: how the GPU memory blocks over
        the game's CPU-cached memory pools map their memory for the CPU
        (O2N_CACHED_POOLS_*). The Switch 2's nvnMemoryPoolFlushMappedRange
@@ -687,6 +756,24 @@ typedef struct {
        sets cached_pools_bad_line; the boot refuses. */
     uint32_t cached_pools;
     uint32_t cached_pools_bad_line;
+    /* gpu_readback_cached = off | on (off, EVT168): a CPU-cached pool that one
+       texture copy of 1 MiB or more fills becomes cached for the CPU once the
+       thread that recorded the copy has seen the queue finish (nvn.c, the
+       readbacks), so the game reads the picture at cache speed. For games
+       that make such a pool for one copy, as Zelda does for the save's
+       picture. No effect with gpu_cached_pools = cached. An invalid line
+       sets readback_cached_bad_line; the boot refuses. */
+    uint32_t readback_cached;
+    uint32_t readback_cached_bad_line;
+    /* caller_priority = current | own (current, EVT168): the priority a game
+       thread gets back after a wait for the graphics service thread, during
+       which it runs a step higher (gfx.c boost_caller). current: the one it
+       ran at when the wait began, also when that was another thread's
+       (priority inheritance), which then stays for good. own: the one the
+       game gave it. An invalid line sets caller_prio_bad_line; the boot
+       refuses. */
+    uint32_t caller_prio_own;
+    uint32_t caller_prio_bad_line;
     /* gpu_pool_parts = <MiB>, 16..4096: a memory pool over lazy memory of at
        least this size whose address the game asks for
        (nvnMemoryPoolGetBufferAddress) gets no GPU memory block over the
@@ -721,6 +808,20 @@ typedef struct {
        memory_pack_steady_bad_line; the boot refuses. */
     uint32_t memory_pack_steady_mib;
     uint32_t memory_pack_steady_bad_line;
+    /* memory_pack_card = <MiB>, 0 or 64..1024 (0, EVT168): the packed chunks are
+       written to a file of that size on the SD card while the game plays, and
+       their memory is had back at once when little is free (o2n/packcard.h).
+       memory_pack_burst = on|off (off, EVT168): while the free memory falls
+       fast, packing goes on without rests, with shorter ages
+       (src/runtime/reclaim.c pack_burst).
+       memory_oom_wait = <seconds>, 0..120 (0, EVT168): how long a thread that
+       finds no memory waits for the runtime to give some back, outside the
+       exception (o2n/commit.h oom_aside); 0: 2 s, in it, as before. An invalid
+       line of the three sets memory_warp_bad_line; the boot refuses. */
+    uint32_t memory_pack_card_mib;
+    uint32_t memory_pack_burst;
+    uint32_t memory_oom_wait_s;
+    uint32_t memory_warp_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks
        for. A line with an option (declared above) holds only while that
@@ -818,6 +919,24 @@ typedef struct {
     uint32_t scene_gpu_time_bad_line;
     uint16_t scene_gpu_over, scene_gpu_under, scene_gpu_hold; /* per mille; 0: no hold */
     uint8_t scene_gpu_over_n, scene_gpu_under_n;
+    /* cube_faces = <module>+0x<offset> 0x<word there> w<a> w<b> w<c> x<d> [note]:
+       an instruction that runs once a frame for each environment map the
+       game is making, after it read how many more faces to draw now into
+       w<a> (w0..w15) and the faces drawn so far into w<b>; w<c> is the map's
+       place in the list, rising from 0, and x<d> the list's address (these
+       three 0..28; o2n/cubefaces.h).
+       gpu_probe_every = <n> [alternate]: 1 to O2N_CUBE_EVERY_MAX (1: every
+       frame, as the game does it, and no hook). Above 1 the game draws such
+       a face only in every n-th frame; alternate turns that off and on with
+       the frame pacing summaries. It needs the cube_faces line. An invalid
+       or second cube_faces line, an invalid gpu_probe_every, or one above 1
+       without the hook, sets cube_faces_bad_line; the boot refuses. */
+    O2nPatch cube_faces;
+    uint8_t cube_faces_reg[4]; /* more, done, place, list */
+    bool has_cube_faces;
+    uint32_t cube_every; /* 0 (no line) and 1: as the game does it */
+    bool cube_alternate;
+    uint32_t cube_faces_bad_line;
     O2nPeekCond probe_if[O2N_PROBE_MAX];
     uint32_t probe_if_count;
     uint32_t probe_if_bad_line;

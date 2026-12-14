@@ -28,7 +28,7 @@ static O2nGameInfo *load(const char *dir, const char *text)
     }
     fputs(text, f);
     /* Last, so the bad lines keep their numbers: a game.ini needs its title. */
-    fputs("title_id = 0x01003b3f305ea000\n", f);
+    fputs("title_id = 0x0123456789abcdef\n", f);
     fclose(f);
     O2nGameInfo *gi = calloc(1, sizeof(*gi));
     if (!gi || !o2n_game_info_load(gi, path)) {
@@ -42,21 +42,52 @@ int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : ".";
 
-    O2nGameInfo *gi = load(dir, "title_id = 0x01003b3f305ea000\n");
+    O2nGameInfo *gi = load(dir, "title_id = 0x0123456789abcdef\n");
     CHECK(!gi->trails_off && !gi->backoff_ms && !gi->headroom_set && !gi->small_headroom_set);
     CHECK(!gi->pool_share_kib && !gi->reserve_mib && !gi->mesh_task_args && !gi->mesh_indexed);
     CHECK(!gi->mesh_cond);
     CHECK(!gi->black_watch && !gi->clear_known && !gi->watch_bad_line);
     CHECK(!gi->data_invalidate && !gi->data_invalidate_bad_line);
+    CHECK(!gi->mesh_batch && !gi->mesh_batch_ntasks && !gi->mesh_batch_bad_line);
     CHECK(!gi->game_handheld && !gi->game_mode_bad_line);
+    CHECK(!gi->fog_grid && !gi->fog_grid_alternate && !gi->queue_times && !gi->flow_half && !gi->queue_bad_line);
+    CHECK(!gi->draw_timing && !gi->draw_timing_bad_line);
+    CHECK(!gi->light_cap && !gi->light_cap_alternate && !gi->light_cap_bad_line);
+    CHECK(gi->bind_cache == O2N_BIND_CACHE_OFF && !gi->bind_cache_bad_line);
     CHECK(!gi->memory_pack_off && !gi->memory_pack_own && !gi->memory_pack_bad_line);
     CHECK(!gi->memory_pack_steady_mib && !gi->memory_pack_steady_bad_line);
     CHECK(!gi->mesh_cull);
+    CHECK(!gi->has_cube_faces && !gi->cube_every && !gi->cube_alternate);
+    CHECK(!gi->cube_faces_bad_line);
     CHECK(!gi->buffer_headroom_mib && !gi->buffer_headroom_bad_line);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_OFF && !gi->compute_wait_bad_line);
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
+    CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
+    CHECK(!gi->memory_warp_bad_line);
+    free(gi);
+
+    gi = load(dir, "memory_pack_card = 1024\n"
+                   "memory_pack_card = 64\n"
+                   "memory_pack_burst = on\n"
+                   "memory_oom_wait = 120\n");
+    CHECK(gi->memory_pack_card_mib == 64 && gi->memory_pack_burst == 1);
+    CHECK(gi->memory_oom_wait_s == 120 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card = 512\n"
+                   "memory_pack_card = 63\n"); /* line 2 */
+    CHECK(gi->memory_pack_card_mib == 512 && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack_card = 1025\n"); /* line 1 */
+    CHECK(!gi->memory_pack_card_mib && gi->memory_warp_bad_line == 1);
+    free(gi);
+    gi = load(dir, "memory_pack_card = 0\n"
+                   "memory_oom_wait = 121\n"); /* line 2 */
+    CHECK(!gi->memory_oom_wait_s && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack_burst = yes\n"); /* line 1 */
+    CHECK(!gi->memory_pack_burst && gi->memory_warp_bad_line == 1);
     free(gi);
 
     gi = load(dir, "gpu_compute_wait = on\n");
@@ -94,6 +125,34 @@ int main(int argc, char **argv)
                    "gpu_copy_sync = fence\n"); /* line 2 */
     CHECK(gi->copy_sync == 1 && gi->copy_sync_bad_line == 2);
     free(gi);
+    gi = load(dir, "gpu_light_cap = 6\n"
+                   "gpu_light_cap = 4 alternate\n"
+                   "gpu_draw_timing = on\n"
+                   "gpu_bind_cache = alternate\n");
+    CHECK(gi->light_cap == 4 && gi->light_cap_alternate && !gi->light_cap_bad_line);
+    CHECK(gi->draw_timing == 1 && !gi->draw_timing_bad_line);
+    CHECK(gi->bind_cache == O2N_BIND_CACHE_ALTERNATE && !gi->bind_cache_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_light_cap = 64\n"
+                   "gpu_draw_timing = off\n"
+                   "gpu_draw_timing = always\n"); /* line 3 */
+    CHECK(gi->light_cap == 64 && !gi->light_cap_alternate && !gi->light_cap_bad_line);
+    CHECK(!gi->draw_timing && gi->draw_timing_bad_line == 3);
+    free(gi);
+    gi = load(dir, "gpu_light_cap = 5 alternate\n"
+                   "gpu_light_cap = count\n");
+    CHECK(gi->light_cap == O2N_LIGHT_CAP_COUNT && !gi->light_cap_alternate);
+    free(gi);
+    static const char *const k_bad[] = {"0", "65", "-1", "4alternat", "4 on", "on", "alternate",
+                                        "4 alternate 2"};
+    for (size_t i = 0; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+        char text[64];
+        snprintf(text, sizeof(text), "gpu_light_cap = off\ngpu_light_cap = %s\n", k_bad[i]);
+        gi = load(dir, text);
+        CHECK(!gi->light_cap && gi->light_cap_bad_line == 2);
+        free(gi);
+    }
+
     gi = load(dir, "gpu_depth_equal = lequal\n");
     CHECK(gi->depth_equal == 1 && !gi->depth_equal_bad_line);
     free(gi);
@@ -106,7 +165,7 @@ int main(int argc, char **argv)
     CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);
     free(gi);
 
-    gi = load(dir, "title_id = 0x01003b3f305ea000\n"
+    gi = load(dir, "title_id = 0x0123456789abcdef\n"
                    "gpu_trails = off\n"
                    "memory_backoff_ms = 2000\n"
                    "gpu_map_headroom_mib = 96\n"
@@ -119,6 +178,9 @@ int main(int argc, char **argv)
                    "gpu_clear_known = probe\n"
                    "game_mode = handheld\n"
                    "gpu_data_invalidate = alternate\n"
+                   "gpu_mesh_batch = alternate\n"
+                   "gpu_mesh_batch_tasks = 1425c3bb047acd0b a5288d0a6c4971fd\n"
+                   "gpu_mesh_batch_tasks = EFAA4FA6A80BA719\n"
                    "gpu_mesh_indexed = on\n"
                    "gpu_mesh_cull = on\n");
     CHECK(gi->mesh_cull == 1);
@@ -133,6 +195,10 @@ int main(int argc, char **argv)
     CHECK(gi->game_handheld == 1 && !gi->game_mode_bad_line);
     CHECK(!gi->watch_bad_line);
     CHECK(gi->data_invalidate == O2N_DATA_INVALIDATE_ALTERNATE && !gi->data_invalidate_bad_line);
+    CHECK(gi->mesh_batch == O2N_MESH_BATCH_ALTERNATE && !gi->mesh_batch_bad_line);
+    CHECK(gi->mesh_batch_ntasks == 3 && gi->mesh_batch_tasks[0] == 0x1425c3bb047acd0bull &&
+          gi->mesh_batch_tasks[1] == 0xa5288d0a6c4971fdull &&
+          gi->mesh_batch_tasks[2] == 0xefaa4fa6a80ba719ull);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     free(gi);
@@ -154,6 +220,37 @@ int main(int argc, char **argv)
     CHECK(gi->game_handheld == 1 && gi->game_mode_bad_line == 2);
     free(gi);
 
+    gi = load(dir, "gpu_fog_grid = alternate\n"
+                   "gpu_queue_times = on\n");
+    CHECK(gi->fog_grid == O2N_FOG_GRID_ALTERNATE && gi->fog_grid_alternate == 1);
+    CHECK(gi->queue_times == 1 && !gi->queue_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_fog_grid = alternate\n"
+                   "gpu_fog_grid = 50\n"
+                   "gpu_fog_grid = 90\n");
+    CHECK(gi->fog_grid == 90 && !gi->fog_grid_alternate && !gi->queue_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_fog_grid = 60\n"
+                   "gpu_fog_grid = 49\n"     /* line 2 */
+                   "gpu_fog_grid = 91\n"     /* line 3 */
+                   "gpu_fog_grid = half\n"   /* line 4 */
+                   "gpu_queue_times = 1\n"); /* line 5 */
+    CHECK(gi->fog_grid == 60 && !gi->fog_grid_alternate && gi->queue_bad_line == 2);
+    CHECK(!gi->queue_times);
+    free(gi);
+    gi = load(dir, "gpu_flow_half = on\n");
+    CHECK(gi->flow_half == 1 && !gi->queue_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_flow_half = on\n"
+                   "gpu_flow_half = 2\n" /* line 2 */
+                   "gpu_flow_half = off\n");
+    CHECK(!gi->flow_half && gi->queue_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_fog_grid = 60\n"
+                   "gpu_fog_grid = off\n");
+    CHECK(!gi->fog_grid && !gi->fog_grid_alternate && !gi->queue_bad_line);
+    free(gi);
+
     gi = load(dir, "memory_pack = own\n"
                    "memory_pack = on\n"
                    "memory_pack_steady = 1024\n"
@@ -168,6 +265,64 @@ int main(int argc, char **argv)
     CHECK(gi->memory_pack_steady_mib == 512 && gi->memory_pack_steady_bad_line == 2);
     CHECK(gi->memory_pack_bad_line == 4 && !gi->memory_pack_off && !gi->memory_pack_own);
     free(gi);
+
+    /* The environment map's hook and how often its faces are drawn. */
+#define CUBE "cube_faces = main+0x33d738 0x4b16014a w9 w8 w20 x19 the list of maps\n"
+    gi = load(dir, CUBE "gpu_probe_every = 8\n"
+                        "gpu_probe_every = 4 alternate\n");
+    CHECK(gi->has_cube_faces && !gi->cube_faces_bad_line);
+    CHECK(gi->cube_faces.offset == 0x33d738 && gi->cube_faces.old_word == 0x4b16014a);
+    CHECK(strcmp(gi->cube_faces.module, "main") == 0);
+    CHECK(strcmp(gi->cube_faces.note, "the list of maps") == 0);
+    CHECK(gi->cube_faces_reg[0] == 9 && gi->cube_faces_reg[1] == 8);
+    CHECK(gi->cube_faces_reg[2] == 20 && gi->cube_faces_reg[3] == 19);
+    CHECK(gi->cube_every == 4 && gi->cube_alternate);
+    free(gi);
+    gi = load(dir, "gpu_probe_every = 60\n" CUBE); /* the order does not matter */
+    CHECK(gi->cube_every == 60 && !gi->cube_alternate && !gi->cube_faces_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_probe_every = 1\n"); /* as the game does it: no hook needed */
+    CHECK(gi->cube_every == 1 && !gi->has_cube_faces && !gi->cube_faces_bad_line);
+    free(gi);
+    gi = load(dir, "game_mode = console\n"
+                   "gpu_probe_every = 4\n"); /* line 2: no hook */
+    CHECK(gi->cube_faces_bad_line == 2);
+    free(gi);
+    static const char *const k_cube_bad[] = {
+        CUBE CUBE,
+        CUBE "gpu_probe_every = 0\n",
+        CUBE "gpu_probe_every = 61\n",
+        CUBE "gpu_probe_every = 1 alternate\n",
+        CUBE "gpu_probe_every = alternate\n",
+        CUBE "gpu_probe_every = 4alternate\n",
+        CUBE "gpu_probe_every = 4 alternate now\n",
+        CUBE "gpu_probe_every = -4\n",
+#define BAD "game_mode = console\ncube_faces = main+0x33d738 0x4b16014a "
+        BAD "w9 w8 w20\n", /* the line without the list */
+        BAD "w9 w8 w20 w19\n",
+        BAD "w9 w8 w20 the list of maps\n",
+        BAD "w9 w8 w20 x29\n",
+        BAD "w9 w8 w20 x9\n",
+        BAD "w9 w8 w20 x8\n",
+        BAD "w9 w8 w20 x20\n",
+        BAD "w9 w8 w20 x4294967296\n",
+        BAD "w16 w8 w20 x19\n",
+        BAD "w9 w29 w20 x19\n",
+        BAD "w9 w9 w20 x19\n",
+        BAD "w9 w8 w8 x19\n",
+        BAD "x9 w8 w20 x19\n",
+        "game_mode = console\ncube_faces = main+0x33d73a 0x4b16014a w9 w8 w20 x19\n",
+#undef BAD
+    };
+    for (size_t i = 0; i < sizeof(k_cube_bad) / sizeof(k_cube_bad[0]); i++) {
+        gi = load(dir, k_cube_bad[i]);
+        if (gi->cube_faces_bad_line != 2) {
+            printf("FAIL the bad environment map lines, case %u: line %u\n", (unsigned)i,
+                   gi->cube_faces_bad_line);
+            g_fail++;
+        }
+        free(gi);
+    }
 
     gi = load(dir, "gpu_trails = mesh\n");
     CHECK(gi->trails_off == 2 && !gi->trails_bad_line);
@@ -213,6 +368,25 @@ int main(int argc, char **argv)
     free(gi);
     gi = load(dir, "gpu_pool_share_kib = 0\n");
     CHECK(gi->pool_share_bad_line == 0 && gi->pool_share_kib == 0);
+    free(gi);
+
+    /* EVT168's two: off without a line, and a bad value keeps the last good one. */
+    gi = load(dir, "gpu_trails = on\n");
+    CHECK(!gi->readback_cached && !gi->readback_cached_bad_line);
+    CHECK(!gi->caller_prio_own && !gi->caller_prio_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_readback_cached = on\n"
+                   "caller_priority = own\n");
+    CHECK(gi->readback_cached == 1 && !gi->readback_cached_bad_line);
+    CHECK(gi->caller_prio_own == 1 && !gi->caller_prio_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_readback_cached = on\n"
+                   "gpu_readback_cached = cached\n" /* line 2 */
+                   "caller_priority = own\n"
+                   "caller_priority = current\n"
+                   "caller_priority = 44\n"); /* line 5 */
+    CHECK(gi->readback_cached == 1 && gi->readback_cached_bad_line == 2);
+    CHECK(gi->caller_prio_own == 0 && gi->caller_prio_bad_line == 5);
     free(gi);
 
     if (g_fail) {

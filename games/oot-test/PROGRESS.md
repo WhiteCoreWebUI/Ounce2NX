@@ -34,6 +34,7 @@ How to read it:
 | [EVT135-154](#evt135-154-flicker-black-blocks-and-white-streaks) | Flicker, black blocks, white streaks | White streaks gone (EVT153), copies in order (EVT141) |
 | [EVT155-162](#evt155-162-mesh-speed-and-memory) | Mesh speed, GPU memory | Faster mesh draws; memory that holds up |
 | [EVT163-167](#evt163-167-whole-picture-on-battery) | Whole picture, on battery | **Playable rooms at 20 to 24 fps on battery**, no black blink |
+| [EVT168](#evt168-long-frames-and-the-warp) | Long frames, the warp, cheaper frames | Not tested yet |
 
 ## EVT1-51: boot and memory
 
@@ -1645,3 +1646,207 @@ For memory:
 - A texture flickers now and then.
 
 <p><img src="../../docs/zelda-evt/evt167.jpg" width="480" alt="EVT167"><br><em>On battery, handheld: no black blink any more, in any of 4461 frames. 40 to 50 ms a frame in the rooms. The warp with the ocarina gets to its loading screen and runs out of memory there.</em></p>
+
+## EVT168: long frames and the warp
+
+2026-12-14.
+
+### EVT168 (12-14)
+
+**Change.** Six parts, each written and then checked by a second pair of
+eyes, and the six together once more.
+
+The single frames of 0.2 to 0.8 s:
+- They are not GPU work. The graphics queue stands at an event that the
+  game's CPU sets: 551.6 of 593.9 ms in EVT167's frame 3215. Meanwhile a
+  worker thread packs the picture of an autosave, with two JPEG encodes of
+  about 0.8 s each. A thread census that EVT166 took in such a frame shows
+  exactly that worker running.
+- The runtime made it worse twice. After a wait for the graphics thread it
+  gave a game thread the priority it ran at, which can be one lent by
+  another thread, so low workers climbed to the level of the frame's own
+  jobs. And the picture, 8.4 MiB read byte by byte, was not cached for the
+  CPU.
+- `caller_priority = own` and `gpu_readback_cached = on` undo both. New log
+  lines name the busiest game threads of a long frame and what each queue
+  waited for.
+
+The warp with the ocarina:
+- Packed memory is also written to a file on the SD card while the game
+  plays (`memory_pack_card = 512`; the idea is WhiteCoreWebUI's). When a new
+  scene takes the memory, the copies in RAM go at once: some 350 MiB of them
+  in EVT167's state before the warp.
+- While free memory falls fast, packing goes on without rests
+  (`memory_pack_burst = on`).
+- A thread that finds no memory waits up to 30 s for some
+  (`memory_oom_wait = 30`), outside the exception, so it holds up no other
+  thread. In EVT167 the thread that could have freed memory stood behind
+  such a wait for 22 s. The loading screen may take longer.
+- The runtime's own heap (80 MiB) was full of small holes by then: 1483
+  tables for shaders that read memory by address could not be made, and the
+  draws that need them were left out. Such blocks now come from the GPU's
+  arena when the heap has no room.
+
+The cost of a normal frame:
+- `gpu_mesh_batch = alternate`: the compute steps of a run of mesh draws go
+  together: all tasks, one wait, all mesh workgroups, one wait. Alone, each
+  draw makes the GPU go idle three or four times, about 21 us even when it
+  draws nothing.
+- `gpu_probe_every = 4`: the pass that drew some 220 draws into a 128x128
+  target, 6.6 ms of a 55 ms frame, is the game's environment map (the scene
+  around the camera again, for reflections and ambient light). It now draws
+  one face in 4 frames, so this light follows in about 1.2 s, not 0.4.
+- `gpu_fog_grid = alternate`: the fog's three-dimensional textures are
+  filled at 70% of the game's cells each way, a third of them in all. The
+  passes without any draw that took 2 to 5 ms seem to be this work of the
+  compute queue, taking its turn on the GPU.
+- 266 pixel shaders in the fix pack have their instructions in a better
+  order, so less time goes to waiting for results. A model gives 1 to 1.7 ms
+  in the colour pass.
+- `gpu_black_watch` is off: the blink it was made for is gone.
+
+For the log: `gpu_queue_times = on` (who has the GPU in a timed frame),
+`gpu_draw_timing = on` (one frame in 150 timed draw by draw) and
+`gpu_light_cap = count` (how many lights a pixel loops over).
+
+**Result.** It crashed while a save was loading, so there is no gameplay
+and nothing above was measured.
+- Free memory fell below 256 MiB for the first time, the RAM copies of 8 MiB
+  went as planned, and the first chunk that had to come back from the card
+  ended the process.
+- The thread leaves the exception to read the card, through the way out made
+  in EVT167 for threads that the kernel has pinned. That way calls
+  `SynchronizePreemptionState`. The kernel allows it only to a pinned thread,
+  and this one was not. For any other thread it is an unknown system call.
+- The emulated kernel of the tests let every thread call it, so they passed.
+
+### EVT169 (12-14)
+
+**Change.** EVT168 again, with that way out mended. The kernel's source was
+read for every step of it, and the emulated kernel made as strict: EVT168's
+code now fails 10 of its 13 modes.
+- The call is made only by a thread that is pinned. The game's own calls of
+  it go through the same check.
+- No thread waits inside the exception for another one that brings memory in.
+  With a third thread pinned on that one's core, all three stopped for good.
+- A thread whose preemption count is set but that the kernel did not pin
+  (another one is pinned on its core) may make no system call at all, not
+  even leave the exception. Its count is now 0 while it is being served.
+- A thread that is outside runs above the game's threads, as others may spin
+  on the lock it holds.
+- The status lines took three locks that a thread waiting for memory can
+  hold. Only the thread that writes those lines gives memory back, so it
+  would have waited the full 30 s in vain. They read without the locks now.
+- A crash inside one of the SDK's preemption-free sections leaves a report.
+- A self-test at boot sends real chunks to the card and back through that
+  way, on the console's own kernel, before the game starts, and checks every
+  register and byte. If it finds a fault, the card and the long wait are off
+  for that run. If a start dies in it, the next one leaves both off. EVT168's
+  code dies in it.
+
+**Result.** The save loads again, play is even, and the warp still has no
+memory. On battery, in handheld mode, with the clock tool (GPU 614 MHz).
+
+The way out to the card:
+- The self-test at boot passed, and the crash of EVT168 is gone.
+- Over the run 653 MiB went to the card and 187 MiB came back, in some
+  12,000 reads. No read or write failed and no chunk was lost.
+
+Frames, over 4869 of them in a row (4444 to 9312, some 260 s):
+- 51 to 56 ms on average. One frame took over 100 ms, and none took 200.
+- The two switches set to `alternate` gave four combinations, each measured
+  three or four times:
+
+  | ms between frames | Fog at 70% | Fog at the game's size |
+  |---|---|---|
+  | Mesh draws in batches | 51.1 | 52.8 |
+  | Mesh draws alone | 54.0 | 55.9 |
+
+  So the batches save about 3 ms and the smaller fog grid about 2 ms. Within
+  a batch a mesh draw takes 211 us of GPU time, and alone 280 us.
+- The environment map costs about 1 ms a frame, with one face in 4 frames.
+- The log does not name the place, so these times are not set against
+  EVT167's rooms (40 to 50 ms) or its hall (61 ms).
+
+The single slow frames:
+- The game read back two save pictures in this run, at frames 3419 and 3420.
+  Those frames took 115 and 123 ms, where such frames took 200 to 800 ms.
+  Each read took 34 ms of CPU time.
+- That is only two, and the long even stretch had none. More saves during
+  play have to confirm it.
+
+The warp with the ocarina:
+- It did not crash, but it did not get through. From about frame 9950 the
+  game mapped some 530 MiB more, and 256 MiB were free when it began.
+- The 512 MiB file on the card was full, and so was memory: 0 MiB free. From
+  then on the same chunks were packed and brought back over and over, some
+  30,800 packs in the last minutes.
+- The last frames took 12 to 47 s each. The log ends there without a crash
+  report, so the game was most likely closed by hand.
+- The card gives room for what nobody reads. Here the game reads most of it
+  again, so more waiting does not help: the warp needs more room, or less
+  memory in use before it starts.
+
+### EVT170 (12-14)
+
+**Change.** More room for the warp. EVT169's log was read for what kept memory
+full at its end. It found three things that more waiting could not give back:
+- The file on the card was full at 512 MiB, so some 110 MiB of packed bytes
+  stayed in memory. The file is 1 GiB now.
+- A chunk that does not compress to 48 KiB or less was never packed, and was
+  tried again every five minutes: 4678 times in that run. These are an
+  estimated 100 to 290 MiB. They go to the card whole now, once they are cold,
+  and their memory comes back when little is free. An eighth of the file stays
+  free for chunks that do compress.
+- The card took 7.5 MiB a second, in writes of 512 KiB at a low priority. While
+  a scene loads, writes are up to 2 MiB now and go before the game's reads.
+  While the game plays they stay as they were, as a chunk that is needed again
+  may wait behind one.
+
+Also:
+- A census in the log says what stays in memory while little is free, and why:
+  in the GPU's pools, read lately, brought back too often, and so on. The line
+  on memory outside the lazy heap stopped after 8192 regions and left out about
+  1 GiB; it counts them all now.
+- The two switches EVT169 measured stay at their better setting: mesh draws in
+  batches, and the fog grid at 70%.
+- The self-test at boot also sends a chunk that does not compress to the card
+  and back.
+
+The warp needed an estimated 250 to 380 MiB more than EVT169 had. Whether this
+is enough has to be seen on the console.
+
+**Result.** Tested on 2026-12-14, in handheld mode, with the GPU at 614 MHz.
+
+Play:
+- From frame 1390 to 4106 a frame took 43 to 46 ms (about 22 fps). The GPU was
+  busy for 32 to 38 ms of that. Other stretches took 47 to 69 ms.
+- The rest is ours. The thread that sends the game's drawing to the GPU took 23
+  to 28 ms a frame for it, where EVT167 took 5 to 7. The logs of the three
+  builds, compared by kind of command, show the cost only in the few kinds that
+  look at the fog's and the lights' buffers since EVT168. Each look searched
+  every memory pool, for about 1 ms, some 17 times a frame: an estimated 18 ms.
+
+The warp with the ocarina:
+- It crashed, after some minutes of play. Memory was at 0 MiB from frame 5434,
+  with more than 1.2 GiB packed, 480 MiB of it only on the card. Then a buffer
+  the GPU got no memory for was read at address 0x4000, and the GPU stopped.
+- The card took about 13 MiB a second, too little for the pace of the load.
+  Some 1.45 GiB lie in memory pools the GPU uses, which cannot be packed.
+- So a larger file is not the way. The warp must also work right after the game
+  starts, with nothing packed ahead. It needs less memory in use.
+
+### EVT171 (12-14)
+
+**Change.** Speed, with 30 fps on battery as the goal. The warp waits.
+- The search for a buffer's memory asks the index of GPU memory blocks first,
+  which names the pool, and looks only there. This also goes for the game's
+  events, conditions and timestamps.
+- The mist that lies over the ground is a map of 512x512 cells that the compute
+  queue moves every frame. It took 8.4 ms of a timed frame in EVT170, and 4.8 of
+  them went to the mist's velocity, which is never seen itself. That part runs
+  in every other frame now (`gpu_flow_half`). The visible map is still made in
+  every frame.
+- The log's count of lights reads the larger grids the game uses.
+
+**Result.** Not tested yet.

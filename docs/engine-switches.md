@@ -19,6 +19,9 @@ test builds ([PROGRESS.md](../games/oot-test/PROGRESS.md)).
 | `memory` | `lazy`, `real` | `lazy`: the game sees a large heap, mapped in chunks as it touches them. `lazy_heap_mib` sets its size (512 to 30720) and `lazy_chunk_kib` the chunk (4 to 2048, a power of two). `real`: it gets as much memory as is free. |
 | `memory_pack` | `on`, `off`, `own` | Whether memory left alone for a while is packed (LZ4) when the process runs short. `own` packs only what the game maps itself, never the lazy heap. |
 | `memory_pack_steady` | `0`, to 1024 (MiB) | Below that much free memory, packing goes on between the reclaim passes for as long as it finds cold chunks, with at most one pause of some 2.5 ms in a frame. Without it, one stage runs every 2 s and packs 8 to 9 MiB. |
+| `memory_pack_card` | `0`, 64 to 1024 (MiB) | Packed chunks are also written to `sdmc:/switch/ounce2nx/memory-pack.bin`, a file of that size, while the game plays. Chunks that do not compress go there whole, as long as an eighth of the file is free for the others; without this key they stay in memory. When less than 256 MiB is free, or a map finds no memory, the RAM copies go at once. A chunk that is needed again is read back from the card and checked against its hash. At boot a pattern is written and read back; if it comes back wrong, the card is not used. Then a few chunks go the whole way to the card and back through the exception entry (see `memory_oom_wait`). At 0 the file of an earlier run is deleted. |
+| `memory_pack_burst` | `off`, `on` | While the free memory falls fast below 256 MiB, or a map found none, packing goes on without rests and takes a chunk as cold after 1 to 2 s instead of 5. A chunk that came back waits 6 s for each time it did, instead of 30 s or more. |
+| `memory_oom_wait` | `0`, to 120 (seconds) | How long a thread that finds no memory waits for some to be given back. It waits outside the exception, so it holds up no other thread's fault. At 0 it waits 2 s inside it, and then the game crashes. With this or `memory_pack_card` on, a boot self-test sends faults through that path. If it finds something wrong, both are off for the run. If a start dies in it, the file `sdmc:/switch/ounce2nx/memory-pack.test` stays, and later starts of the same build leave both off; delete the file to test again. |
 | `memory_reserve_mib` | `0`, to 256 | Holds that much from the first frame on. When a map finds no memory, 16 MiB of it goes back at once, before any reclaim pass. |
 | `memory_backoff_ms` | `0`, to 60000 | Stops packing, and the graphics service's own reclaim passes, for that long after they find under 1 MiB. Those passes are also what makes room: with 2000, Zelda ran out of memory (EVT158). |
 | `gpu_map_headroom_mib`, `gpu_map_small_headroom_mib` | `128`, 0 to 1024 | The memory left free for the game when lazy memory is mapped for the GPU, for any map and for maps of 1 MiB or less. Lower values take the room packing needs (EVT158). |
@@ -26,6 +29,7 @@ test builds ([PROGRESS.md](../games/oot-test/PROGRESS.md)).
 | `gpu_pool_parts` | none, 16 to 4096 (MiB) | A lazy memory pool of at least this size whose address the game asks for gets GPU blocks only where it is used, not one over the whole pool. |
 | `gpu_pool_share_kib` | `0`, 128 to 4096 (a power of two) | Pools of 64 KiB or less share one GPU block per aligned window of that size. Each block takes about 1 ms to make and some 1.5 KiB of the GPU driver's memory. |
 | `gpu_cached_pools` | `uncached`, `cached` | How the CPU sees the GPU blocks over the game's CPU-cached pools. |
+| `gpu_readback_cached` | `off`, `on` | A CPU-cached pool filled by one texture copy (1 MiB or more) becomes cached for the CPU once the thread that made the copy has waited for the queue. For games that make a pool for each picture they read back: Zelda packs its save picture from one (EVT168). |
 
 ## Order of the GPU's work
 
@@ -39,6 +43,7 @@ these waits costs time.
 | `gpu_copy_sync` | `off`, `on` | Each run of copies on the copy engine is fenced against the 3D engine. Without it, a copy can land late, under a draw that reads it (EVT141). |
 | `gpu_barrier_l2` | `off`, `on`, `alternate` | Whether a game barrier that invalidates texture or shader caches also flushes the GPU's L2 cache. |
 | `gpu_async_submit` | `on`, `off` | Whether the game's submits return once queued, or wait until the graphics thread has run them. |
+| `caller_priority` | `current`, `own` | The priority a game thread gets back after it waited for the graphics thread, during which it runs a step higher. `current`: the one it ran at when the wait began. If that was another thread's (a lock both use), it stays for good, and low workers climb to the frame threads' priority. `own`: the one the game gave it (EVT168). |
 
 ## Mesh shaders
 
@@ -50,6 +55,8 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 | `gpu_mesh_task_args` | `off`, `on` | The task shader's last workgroup writes the arguments of the mesh dispatch and draw, which drops a small dispatch and a wait for each draw. With a pack from before EVT130, task-fed draws draw nothing. |
 | `gpu_mesh_indexed` | `off`, `on` | Mesh triangles are drawn with an index buffer, so the vertex shader runs about once a vertex. Needs a pack built with `--indexed-vs`; other shaders stay unindexed. |
 | `gpu_mesh_cond` | `off`, `on` | A task-fed mesh draw that the game's condition rejects launches no mesh workgroups; without it, only the last draw is skipped. Needs `gpu_mesh_task_args`. |
+| `gpu_mesh_batch` | `off`, `on`, `alternate` | The compute steps of consecutive mesh draws run together, ahead of the draws: all tasks, one wait, all mesh workgroups, one wait. Without it, each draw waits for the GPU to go idle three or four times. A batch ends at anything that could write what the steps read: a barrier, a dispatch, a copy, a uniform update, new render targets, a draw that stores to memory, a condition whose counters were reported inside the batch. Task-fed draws need `gpu_mesh_task_args`. The log gives the batches' sizes, what ended them, and the GPU time of each step in and out of them (EVT168). |
+| `gpu_mesh_batch_tasks` | shader keys, 32 at most | The task shaders that launch at most one mesh workgroup a thread. Their batched draws take that much of the mesh ring, others half of it. The log names a listed one that launches more. |
 | `gpu_mesh_cull` | `off`, `on` | A small shader after each mesh dispatch drops primitives with a vertex at an all-zero or not finite position. The log counts them for each mesh shader. |
 
 ## Draws, clears and caches
@@ -64,13 +71,17 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 | `gpu_data_invalidate` | `off`, `on`, `alternate` | The runtime's own shader cache invalidations keep the instruction cache, unless shader code was uploaded since the queue's last full one. |
 | `gpu_tiled_cache` | `off`, `on`, `alternate` | Whether the game's tiled cache calls reach the GPU. |
 | `gpu_max_anisotropy` | none, `1`, `2`, `4`, `8`, `16` | The most anisotropic filtering a sampler gets. It can follow an option: `@<option> 4`. |
+| `gpu_light_cap` | `off`, `count`, 1 to 64, `<n> alternate` | The most clustered lights a pixel takes in Zelda's light loop; lights past it go dark where more overlap. `count` changes nothing and logs how many lights the clusters hold, once a summary. |
 | `gpu_ordered_dither` | `keep`, `flat` | Whether dither tables in the shaders stay, or fades switch at half opacity. |
+| `gpu_fog_grid` | `off`, 50 to 90 (per cent), `alternate` | Zelda fills three-dimensional fog textures on its compute queue every frame, over a grid whose scale is in two of its constant buffers. This writes a smaller scale into both, that percentage of the game's each way; the shaders, dispatches and textures stay as they are. At 70, the fog passes work on a third of the cells. `alternate`: 70 and the game's own grid in turns. If the two buffers do not agree, the game's own grid stays. |
+| `gpu_flow_half` | `off`, `on` | Zelda moves a map of low mist around the player every frame. Five of its compute passes make the mist's velocity, which is never seen itself; `on` runs them in every other frame. The passes that make the visible map run in every frame. |
 
 ## What the game is told
 
 | Key | Values | What it does |
 |---|---|---|
 | `game_mode` | `console`, `handheld` | `handheld`: the game keeps its handheld settings when docked too. The runtime's own picture and the clocks still follow the console. |
+| `gpu_probe_every` | `1`, to 60, above 1 also followed by `alternate` | The game draws a face of its environment map (the scene around the camera, for reflections and ambient light) in one frame of that many, so the light follows later. A whole map at a scene change stays. Needs a `cube_faces` line ([profile.md](profile.md#how-often-an-environment-map-is-drawn)). |
 | `gpu_timestamps` | `ns`, `raw` | The unit of the timestamps in the game's GPU reports: nanoseconds, or the Switch 1's own 614.4 ticks a microsecond. |
 
 ## Diagnostics
@@ -79,4 +90,6 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 |---|---|---|
 | `gpu_trails` | `on`, `off`, `mesh` | GPU timestamps around every dispatch of the compute queues and after every step of a mesh draw, for the stall report. The compute part makes each dispatch run alone; `mesh` keeps only the mesh part, which waits for nothing. |
 | `gpu_black_watch` | `off`, `on` | Reads every frame back at 16x9 in nine places, from the scene to the screen, without waiting. The log names the first place that turned dark. |
+| `gpu_queue_times` | `off`, `on` | In the timed frames, GPU timestamps on every queue: the log says what filled each pass (draws, copies, waits, or another queue's turn) and what each of the compute queue's effects took. |
+| `gpu_draw_timing` | `off`, `on` | One frame in 150 is timed draw by draw, and each summary lists the shader pairs and the passes by GPU time, with vertices, pixels and the draws behind a wait; mesh draws apart. Those frames run slower. |
 | `gpu_bisect`, `gpu_bisect_ms` | shader keys, a phase's length | Leaves out the draws of the listed shaders in phases, to find which one draws something wrong. |
