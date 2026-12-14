@@ -20447,9 +20447,10 @@ static void fog_window_log(uint64_t n)
 static bool g_flow_half;
 static O2nFlowHalf g_flow;
 
-void o2n_nvn_set_flow_half(bool on)
+void o2n_nvn_set_flow_half(uint32_t every)
 {
-    g_flow_half = on;
+    g_flow_half = every != 0;
+    g_flow.every = every;
 }
 
 static void flow_window_log(uint64_t n)

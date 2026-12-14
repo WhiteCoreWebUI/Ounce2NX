@@ -271,6 +271,9 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_flow_half = on\n");
     CHECK(gi->flow_half == 1 && !gi->queue_bad_line);
     free(gi);
+    gi = load(dir, "gpu_flow_half = quarter\n");
+    CHECK(gi->flow_half == 2 && !gi->queue_bad_line);
+    free(gi);
     gi = load(dir, "gpu_flow_half = on\n"
                    "gpu_flow_half = 2\n" /* line 2 */
                    "gpu_flow_half = off\n");

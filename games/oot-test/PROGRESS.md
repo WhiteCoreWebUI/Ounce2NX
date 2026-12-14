@@ -34,7 +34,7 @@ How to read it:
 | [EVT135-154](#evt135-154-flicker-black-blocks-and-white-streaks) | Flicker, black blocks, white streaks | White streaks gone (EVT153), copies in order (EVT141) |
 | [EVT155-162](#evt155-162-mesh-speed-and-memory) | Mesh speed, GPU memory | Faster mesh draws; memory that holds up |
 | [EVT163-167](#evt163-167-whole-picture-on-battery) | Whole picture, on battery | **Playable rooms at 20 to 24 fps on battery**, no black blink |
-| [EVT168-173](#evt168-long-frames-and-the-warp) | Long frames, speed, the warp and memory | 24 to 28 fps in most of the play on battery (EVT171); memory still runs out after some scenes (EVT172) |
+| [EVT168-174](#evt168-long-frames-and-the-warp) | Long frames, speed, the warp and memory | 24 to 28 fps in most of the play on battery (EVT171); memory holds through several scenes and the warp works (EVT173) |
 
 ## EVT1-51: boot and memory
 
@@ -1917,5 +1917,42 @@ Why it closed, both times: no memory was left.
 
 Scenes the game dropped have to load again when the player returns. This should
 also help the warp, as it does not depend on what was packed before.
+
+**Result.** One run of some 8400 frames, in the Spirit Temple and the Temple of
+Time, partly on the charger. Nothing closed or broke.
+
+Memory:
+- What the game maps itself levelled off at 1919 MiB, as planned. During and
+  after the warp it reached 2189.
+- At least 148 MiB stayed free, most of the time 250 to 560. No request for
+  memory failed or had to wait.
+- The warp with the ocarina completed, for the first time, and the autosave
+  after it too. It has not been tried right after starting the game.
+
+Speed, in ms a frame, with the time the GPU worked:
+
+| Place | GPU clock | Frame | GPU |
+|---|---|---|---|
+| Spirit Temple, on battery | 614 MHz | 42 to 43 | 37 to 40 |
+| Spirit Temple, on the charger | 922 MHz | 34 to 37 | 28 to 32 |
+| Temple of Time, on the charger, while it loads | 922 MHz | 55 to 63 | 28 to 33 |
+| After the warp, on battery | 614 MHz | 66 | 58 |
+
+- The long frames on the charger in the Temple of Time are not the GPU's. The
+  graphics service spent the time on new textures and memory blocks.
+- In a timed frame on battery, the fog, the mist, the lights and other compute
+  work took 16 ms of the GPU.
+
+### EVT174 (12-14)
+
+**Change.** Two pieces of GPU work less. The shader packs stay EVT172's.
+- The game guards some of its clears with a condition. For 13 to 15 of them a
+  frame the runtime knows beforehand that they will not run. They were left out
+  already, but their condition was still sent, with a full wait before it when
+  its counters were new. Now nothing is sent (`gpu_clear_known = on`). In
+  EVT165 to EVT167, none of 237,349 such clears would have run.
+- The velocity of the low mist is made in one frame of four, no longer in every
+  other one (`gpu_flow_half = quarter`). It takes some 4.5 ms in the frame that
+  makes it, so about 1 ms a frame on average. The mist may move more slowly.
 
 **Result.** Not tested yet.

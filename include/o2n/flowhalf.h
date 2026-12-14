@@ -7,14 +7,16 @@
  * velocity (the last velocity carried along and pushed by what moves in it;
  * its divergence; a pressure in two passes; the pressure taken off), then two
  * carry the mist along that velocity and shape it. The velocity changes
- * slowly and is never seen itself, so it can be made in every other frame: the
+ * slowly and is never seen itself, so it can be made in every other frame, or
+ * in one of four (EVT174; an even number, as maps may take turns): the
  * two that make the visible map run in every frame, with the camera's
  * movement of that frame in their constants.
  *
  * The choice is made at the first of the five and holds for the four after it,
  * which must come in their order on the same queue; anything else runs as the
- * game recorded it. A velocity is left out only right after one that ran, so
- * a map that has just been made never starts without one. Portable: tested on
+ * game recorded it. A velocity is left out only in the frames right after one
+ * that ran, so a map that has just been made never starts without one. Portable:
+ * tested on
  * the host (tests/flow_half.c).
  */
 #ifndef O2N_FLOWHALF_H
@@ -24,11 +26,10 @@
 #include <stdint.h>
 
 #define O2N_FLOW_STEPS 5u
-/* A velocity older than this many presents is not used again. */
-#define O2N_FLOW_AGE 2u
-
 typedef struct {
-    bool ran;       /* the last round ran, at present `at` */
+    uint32_t every; /* one round of this many runs; 0 and 1 count as 2 */
+    bool ran;       /* a round ran, the last at present `at` */
+    uint32_t since; /* rounds left out since it */
     bool skip;      /* this round is left out */
     uint32_t next;  /* the step of this round that comes next, 0: none is open */
     uint32_t queue;
@@ -57,9 +58,12 @@ static inline bool o2n_flow_skip(O2nFlowHalf *f, uint64_t key, uint32_t queue, u
         return false;
     }
     if (step == 1) {
-        f->skip = f->ran && present >= f->at && present - f->at <= O2N_FLOW_AGE;
-        f->ran = !f->skip;
-        if (f->ran) {
+        /* A velocity older than `every` presents is not used again. */
+        const uint32_t every = f->every > 2u ? f->every : 2u;
+        f->skip = f->ran && f->since + 1u < every && present >= f->at && present - f->at <= every;
+        f->since = f->skip ? f->since + 1u : 0;
+        if (!f->skip) {
+            f->ran = true;
             f->at = present;
         }
         f->queue = queue;

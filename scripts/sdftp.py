@@ -567,6 +567,18 @@ def read_clear_known(path):
     return v
 
 
+def read_flow_half(path):
+    """The profile's 'gpu_flow_half = off|on|quarter' value, or None."""
+    lines = read_key_lines(path, "gpu_flow_half")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "quarter"):
+        die("%s: gpu_flow_half must be off, on or quarter" % at)
+    return v
+
+
 def read_data_invalidate(path):
     """The profile's 'gpu_data_invalidate = off|on|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_data_invalidate")
@@ -1568,9 +1580,9 @@ def ini_text(profile):
         info += "# Whether the timed frames have GPU timestamps on every queue (o2n/config.h).\n"
         info += "gpu_queue_times = %s\n" % qt
         print("game.ini: gpu_queue_times = %s" % qt)
-    fh = read_on_off(profile, "gpu_flow_half")
+    fh = read_flow_half(profile)
     if fh:
-        info += "# Whether the low mist's velocity is made in every other frame (o2n/config.h).\n"
+        info += "# How often the low mist's velocity is made: on, in every other frame (o2n/config.h).\n"
         info += "gpu_flow_half = %s\n" % fh
         print("game.ini: gpu_flow_half = %s" % fh)
     bw = read_on_off(profile, "gpu_black_watch")

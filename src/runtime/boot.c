@@ -1738,8 +1738,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->game_mode_bad_line);
     }
     if (gi->queue_bad_line) {
-        FAIL("%s line %u: gpu_fog_grid must be off, %u to %u or alternate, gpu_queue_times and "
-             "gpu_flow_half on or off",
+        FAIL("%s line %u: gpu_fog_grid must be off, %u to %u or alternate, gpu_queue_times "
+             "on or off, gpu_flow_half off, on or quarter",
              O2N_GAME_INFO_NAME, gi->queue_bad_line, O2N_FOG_GRID_MIN, O2N_FOG_GRID_MAX);
     }
     if (gi->draw_timing_bad_line) {
@@ -2544,10 +2544,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_mesh_cond(gi->mesh_cond != 0);
     o2n_nvn_set_fog_grid(gi->fog_grid, gi->fog_grid_alternate != 0);
     o2n_nvn_set_queue_times(gi->queue_times != 0);
-    o2n_nvn_set_flow_half(gi->flow_half != 0);
+    o2n_nvn_set_flow_half(gi->flow_half ? 1u << gi->flow_half : 0);
     if (gi->flow_half) {
-        O2N_INFO("%s: the low mist's velocity is made in every other frame (gpu_flow_half)",
-                 O2N_GAME_INFO_NAME);
+        O2N_INFO("%s: the low mist's velocity is made in one frame of %u (gpu_flow_half)",
+                 O2N_GAME_INFO_NAME, 1u << gi->flow_half);
     }
     if (gi->fog_grid || gi->queue_times) {
         O2N_INFO("%s: fog grid at %u%% of the game's each way%s (gpu_fog_grid; 0: the game's own); "

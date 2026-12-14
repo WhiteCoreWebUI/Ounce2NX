@@ -22,7 +22,7 @@ Other games are untested.
 ## Zelda: Ocarina of Time (this fork)
 
 This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest
-tested build is EVT172 (2026-12-14).
+tested build is EVT173 (2026-12-14).
 
 <img src="docs/zelda-evt/evt167.jpg" width="480" alt="EVT167: the Spirit Temple on a Switch 1, on battery">
 
@@ -31,8 +31,9 @@ tested build is EVT172 (2026-12-14).
 - **Speed:** on battery, with the GPU at 614 MHz, the rooms of the Spirit
   Temple run at 20 to 24 fps and its entrance hall at about 16. The target
   is a steady 20 fps on battery, then 30.
-- **Does not work yet:** long play through several scenes, and the warp with the
-  ocarina, run out of memory and the game closes. A texture flickers now and then.
+- **Memory:** since EVT173 the game drops the scenes it has left. A long run
+  through two temples, with a warp by ocarina, ended with memory to spare.
+- **Does not work yet:** a texture flickers now and then.
 - **By hand:** the desktop app does not make all of its files yet.
 
 More about it:

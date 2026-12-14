@@ -6,8 +6,8 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT172** (`0.1.122-evt172`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt172-12-14). Rows marked
+Latest tested build: **EVT173** (`0.1.123-evt173`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt173-12-14). Rows marked
 with another build were last measured in that one.
 
 | What | State |
@@ -21,9 +21,9 @@ with another build were last measured in that one.
 | Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
 | The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws |
 | Most of the play, on the charger (GPU at 922 MHz) | 35 ms a frame at best, 28 fps |
-| Long play through several scenes | **Closes** when no memory is left (EVT172). EVT173 has a fix, not tested yet |
+| Long play through several scenes | Works: some 8400 frames with at least 148 MiB free (EVT173, one run) |
 | Doors between rooms | Work |
-| Warp with the ocarina | **Crashes** in its loading screen, with no memory free |
+| Warp with the ocarina | Works (EVT173, one warp). Not tried right after starting the game |
 | Single slow frames | The two with a save picture took 115 and 123 ms in EVT169 (0.2 to 0.8 s before). More saves have to confirm it |
 
 Times are from one Switch 1 in handheld mode, on battery, with a clock tool:
@@ -37,14 +37,12 @@ play is smooth.
 
 ## What is left
 
-- Memory: the game kept the scenes it had left, as it was told that gigabytes
-  were free. EVT173 tells it of a budget (`memory_game_budget_mib = 2048`).
-- Memory for the warp: the next scene loads while the old one still stands.
-  Packing memory to a file on the SD card is too slow for it, and the warp has
-  to work right after the game starts. So less has to be in use: some 1.45 GiB
-  lie in the GPU's memory pools, which cannot be packed.
-- Speed: the GPU is the limit. EVT172 made most of the heavy mesh shaders
-  cheaper. The pixel shaders of the colour pass come next.
+- The warp right after the game starts, and more long runs.
+- Speed: the GPU is the limit in play. 30 fps needs some 8 ms less a frame in
+  the Spirit Temple on battery. EVT174 leaves out two pieces of its work. The
+  pixel shaders of the colour pass and the compute effects come next.
+- Loading in play, as in the Temple of Time: new textures and memory blocks
+  hold the graphics service.
 - The texture that flickers.
 
 ## How it runs on a Switch 1
@@ -54,6 +52,8 @@ Memory:
 - The game asks for more memory than a Switch 1 has. It gets a 9.5 GiB lazy
   heap, backed in 64 KiB chunks as it touches them. Chunks that read all
   zero are given back when memory runs short, and cold ones are packed.
+- The game drops old scenes only when little memory is left. It is told of a
+  budget of 2 GiB, so it does so in time (`memory_game_budget_mib`).
 - Its GPU memory pools are mapped in parts (`gpu_pool_parts`): only where
   textures, buffers and descriptors lie.
 - A texture cut rewrites its 11,589 texture files with smaller textures, from

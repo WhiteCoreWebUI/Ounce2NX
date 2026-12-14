@@ -75,7 +75,7 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 | `gpu_light_cap` | `off`, `count`, 1 to 64, `<n> alternate` | The most clustered lights a pixel takes in Zelda's light loop; lights past it go dark where more overlap. `count` changes nothing and logs how many lights the clusters hold, once a summary. |
 | `gpu_ordered_dither` | `keep`, `flat` | Whether dither tables in the shaders stay, or fades switch at half opacity. |
 | `gpu_fog_grid` | `off`, 50 to 90 (per cent), `alternate` | Zelda fills three-dimensional fog textures on its compute queue every frame, over a grid whose scale is in two of its constant buffers. This writes a smaller scale into both, that percentage of the game's each way; the shaders, dispatches and textures stay as they are. At 70, the fog passes work on a third of the cells. `alternate`: 70 and the game's own grid in turns. If the two buffers do not agree, the game's own grid stays. |
-| `gpu_flow_half` | `off`, `on` | Zelda moves a map of low mist around the player every frame. Five of its compute passes make the mist's velocity, which is never seen itself; `on` runs them in every other frame. The passes that make the visible map run in every frame. |
+| `gpu_flow_half` | `off`, `on`, `quarter` | Zelda moves a map of low mist around the player every frame. Five of its compute passes make the mist's velocity, which is never seen itself; `on` runs them in every other frame, `quarter` in one frame of four. The passes that make the visible map run in every frame. |
 
 ## What the game is told
 

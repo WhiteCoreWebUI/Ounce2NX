@@ -50,7 +50,7 @@ int main(void)
 
     /* After a pause (a scene's load) the first round runs, whatever the last
        one did. */
-    CHECK(frame(&f, 140 + O2N_FLOW_AGE + 1) == 0);
+    CHECK(frame(&f, 140 + 2 + 1) == 0);
     CHECK(frame(&f, 144) == O2N_FLOW_STEPS);
     CHECK(frame(&f, 900) == 0);
     CHECK(frame(&f, 901) == O2N_FLOW_STEPS);
@@ -65,6 +65,18 @@ int main(void)
     CHECK(o2n_flow_skip(&f, k[0], 1, 905));
     CHECK(!o2n_flow_skip(&f, k[1], 0, 905)); /* another queue */
     CHECK(!o2n_flow_skip(&f, k[4], 1, 905));
+
+    /* One of four: three left out after each that runs. */
+    O2nFlowHalf h = {.every = 4};
+    for (uint64_t p = 0; p < 40; p++) {
+        CHECK(frame(&h, 200 + p) == (p % 4 ? O2N_FLOW_STEPS : 0u));
+    }
+    CHECK(h.rounds == 40 && h.left == 30);
+    /* Never one older than four presents. */
+    CHECK(frame(&h, 240) == 0);
+    CHECK(frame(&h, 244) == O2N_FLOW_STEPS);
+    CHECK(frame(&h, 245) == 0);
+    CHECK(frame(&h, 900) == 0);
 
     /* Steps without a first one run. */
     O2nFlowHalf g = {0};

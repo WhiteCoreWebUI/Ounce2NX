@@ -704,9 +704,10 @@ typedef struct {
        (fog_grid_alternate). gpu_queue_times = off | on (off, EVT168): in the
        timed frames, GPU timestamps on every queue, for what fills each pass
        and each queue's time (nvn_dk.c qt_log, o2n/queuetimes.h).
-       gpu_flow_half = off | on (off, EVT171): the five passes that make the
-       velocity of Zelda's low mist run in every other frame (nvn_dk.c
-       flow_skip, o2n/flowhalf.h). An invalid line of any sets
+       gpu_flow_half = off | on | quarter (off, EVT171): the five passes that
+       make the velocity of Zelda's low mist run in every other frame, or in
+       one of four (EVT174) (nvn_dk.c, o2n/flowhalf.h): flow_half 1 or 2, the
+       power of two of the frames. An invalid line of any sets
        queue_bad_line; the boot refuses. */
 #define O2N_FOG_GRID_MIN 50u
 #define O2N_FOG_GRID_MAX 90u
