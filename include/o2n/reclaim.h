@@ -40,6 +40,8 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
 /* memory_backoff_ms (o2n/config.h): 0 for none. Boot, before the game. */
 void o2n_reclaim_set_backoff(uint32_t ms);
+/* memory_pack_steady (o2n/config.h): 0 for none. Boot, before the game. */
+void o2n_reclaim_set_steady(uint32_t mib);
 
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
@@ -54,6 +56,23 @@ void o2n_reclaim_log_status(bool final);
 /* Taken around anything that pauses the game's threads (the reclaim and
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
+/* The same without waiting: false if it is taken. */
+bool o2n_pause_trylock(void);
 void o2n_pause_unlock(void);
+/* Pauses a game thread (handle, and its place from o2n_gate_threads_at), under
+   the pause lock. The kernel pauses a thread that is pinned in one of the
+   SDK's preemption-free sections only once the section ends, and makes the
+   caller wait for that: for good, if the section waits for the caller in
+   turn (a thread that faulted in one waits for the exception slot, which a
+   paused thread or the caller itself may hold; another spins for the first
+   one's lock). So the section's end is waited for here first, wait_ns at most.
+   A thread found with the count set at every try for two seconds, and never
+   pinned, does not run: it waits in the kernel with the count left set. It is
+   paused the plain way then, which does not wait for a thread that is not
+   pinned; without that, one such thread would refuse every reclaim pass for
+   the rest of the run. 0; O2N_PAUSE_SECTION if the section did not end, with
+   nothing asked; or the kernel's result. */
+#define O2N_PAUSE_SECTION 0xfffffffeu
+uint32_t o2n_pause_thread(uint32_t handle, uint8_t at, uint64_t wait_ns);
 /* Whether the pause lock is taken (the supervisor watchdog's report). */
 bool o2n_pause_lock_taken(void);

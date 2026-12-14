@@ -411,14 +411,13 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
            thread inside its memset, where FP/SIMD registers may be live
            (runs 45 to 48: the game's logic froze in the menu right after
            such drops, frames and sound going on). */
-        if (!bit_set(c, idx) && packed_set(c, idx)) {
-            if (!in_run) {
-                run = p;
-                in_run = true;
-            }
-            continue;
-        }
-        if (bit_set(c, idx)) {
+        /* Mapped, packed, then mapped again: a chunk goes from mapped to
+           packed in a pause of the game (its packed bit is set first) and
+           back in a restore (mapped is set first), and either may come
+           between two of these reads. Up to EVT166 packed was read before
+           mapped: a chunk packed in between read as neither, so its fill
+           was left out and its old data came back later. */
+        if (bit_set(c, idx) || packed_set(c, idx) || bit_set(c, idx)) {
             if (!in_run) {
                 run = p;
                 in_run = true;

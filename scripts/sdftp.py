@@ -555,6 +555,54 @@ def read_cond_wait(path):
     return v
 
 
+def read_clear_known(path):
+    """The profile's 'gpu_clear_known = off|probe|on' value, or None."""
+    lines = read_key_lines(path, "gpu_clear_known")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "probe", "on"):
+        die("%s: gpu_clear_known must be off, probe or on" % at)
+    return v
+
+
+def read_data_invalidate(path):
+    """The profile's 'gpu_data_invalidate = off|on|alternate' value, or None."""
+    lines = read_key_lines(path, "gpu_data_invalidate")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("off", "on", "alternate"):
+        die("%s: gpu_data_invalidate must be off, on or alternate" % at)
+    return v
+
+
+def read_game_mode(path):
+    """The profile's 'game_mode = console|handheld' value, or None."""
+    lines = read_key_lines(path, "game_mode")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("console", "handheld"):
+        die("%s: game_mode must be console or handheld" % at)
+    return v
+
+
+def read_memory_pack(path):
+    """The profile's 'memory_pack = on|off|own' value, or None."""
+    lines = read_key_lines(path, "memory_pack")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = v.strip()
+    if v not in ("on", "off", "own"):
+        die("%s: memory_pack must be on, off or own" % at)
+    return v
+
+
 def read_depth_equal(path):
     """The profile's 'gpu_depth_equal = equal|lequal' value, or None."""
     lines = read_key_lines(path, "gpu_depth_equal")
@@ -1362,7 +1410,14 @@ def ini_text(profile):
         info += "# The depth test of draws that test depth equal without writing it (o2n/config.h).\n"
         info += "gpu_depth_equal = %s\n" % deq
         print("game.ini: gpu_depth_equal = %s" % deq)
-    for key, hi, note in (("memory_backoff_ms", 60000,
+    mpk = read_memory_pack(profile)
+    if mpk:
+        info += "# Which of the game's memory is packed when little is free (o2n/config.h).\n"
+        info += "memory_pack = %s\n" % mpk
+        print("game.ini: memory_pack = %s" % mpk)
+    for key, hi, note in (("memory_pack_steady", 1024,
+                           "MiB free below which packing goes on between the passes, 0 for never"),
+                          ("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,
                            "MiB left free for the game when lazy memory is mapped for the GPU"),
@@ -1391,6 +1446,26 @@ def ini_text(profile):
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
+    bw = read_on_off(profile, "gpu_black_watch")
+    if bw:
+        info += "# Whether every frame is checked for black in nine places (o2n/config.h).\n"
+        info += "gpu_black_watch = %s\n" % bw
+        print("game.ini: gpu_black_watch = %s" % bw)
+    ck = read_clear_known(profile)
+    if ck:
+        info += "# What happens to a conditional clear known to be false (o2n/config.h).\n"
+        info += "gpu_clear_known = %s\n" % ck
+        print("game.ini: gpu_clear_known = %s" % ck)
+    di = read_data_invalidate(profile)
+    if di:
+        info += "# Whether data invalidations leave the instruction cache alone (o2n/config.h).\n"
+        info += "gpu_data_invalidate = %s\n" % di
+        print("game.ini: gpu_data_invalidate = %s" % di)
+    gm = read_game_mode(profile)
+    if gm:
+        info += "# The console mode the game is told (o2n/config.h).\n"
+        info += "game_mode = %s\n" % gm
+        print("game.ini: game_mode = %s" % gm)
     cp = read_cached_pools(profile)
     if cp:
         info += "# How the game's CPU-cached memory pools are mapped for the CPU (docs/profile.md).\n"

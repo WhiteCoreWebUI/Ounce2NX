@@ -10,7 +10,8 @@ calls and services, and the graphics.
 
 Those with a profile in [`games/`](../games/): Pokopia and Mario Tennis
 Fever, and Fast Fusion (in progress). Expect frame-rate drops and some
-visual errors. Other games are untested.
+visual errors. Zelda: Ocarina of Time is experimental
+([its page](../games/oot-test/README.md)). Other games are untested.
 
 ### Does it work on stock firmware?
 

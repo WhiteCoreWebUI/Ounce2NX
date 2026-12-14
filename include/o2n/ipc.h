@@ -275,3 +275,7 @@ void o2n_ipc_log_busiest(void);
    handheld, 1 docked, -1 before the game asked. The game asks again when
    am tells it the mode changed. */
 int o2n_ipc_operation_mode(void);
+/* game_mode = handheld (o2n/config.h): the game reads handheld in both am
+   answers; o2n_ipc_operation_mode still gives the console's mode. Boot,
+   before the game starts. */
+void o2n_ipc_set_game_handheld(bool on);

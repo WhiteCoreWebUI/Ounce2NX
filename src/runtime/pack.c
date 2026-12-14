@@ -16,6 +16,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
+#include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/log.h"
 #include "o2n/pack.h"
@@ -77,7 +78,8 @@ static struct {
     uint64_t packed_now, own_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
-        held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full;
+        held_ticks, spilled_now, spills, swap_backs, swap_failed, spill_failed, ring_full,
+        quiet, ran_on, held_set, kept, kept_full;
 } g_st;
 
 /* Swap (o2n/swap.h): the file's slots, a bit each (under the pack lock), and the
@@ -655,12 +657,26 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
         s->until = now_s() + REJECT_SECONDS;
         return false;
     }
-    if (hash64k((const void *)(uintptr_t)chunk) != hash) {
-        g_st.changed++;
-        s->until = now_s() + 30u;
+    if (!trylock()) {
         return false;
     }
-    if (!trylock()) {
+    /* Only the game's threads are paused: the graphics service writes what
+       the game's NVN objects hold, and those lie in this memory. A write of
+       its between the check and the unmap was lost up to EVT166, so the chunk
+       is read-only first, as in a reclaim (o2n_commit_reclaim): the write then
+       takes a permission fault, which the exception entry retries, and after
+       the unmap a fault on a packed chunk, which brings it back. */
+    if (R_FAILED(svcSetMemoryPermission((void *)(uintptr_t)chunk, CHUNK, Perm_R))) {
+        g_st.not_plain++;
+        s->until = now_s() + REJECT_SECONDS;
+        unlock();
+        return false;
+    }
+    if (hash64k((const void *)(uintptr_t)chunk) != hash) {
+        svcSetMemoryPermission((void *)(uintptr_t)chunk, CHUNK, Perm_Rw);
+        g_st.changed++;
+        s->until = now_s() + 30u;
+        unlock();
         return false;
     }
     /* Marked before the unmap: a touch after it finds the packed bit. */
@@ -677,6 +693,7 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
             bit_set1(c->bitmap, w.idx);
         }
         bit_clr(w.bits, w.idx);
+        svcSetMemoryPermission((void *)(uintptr_t)chunk, CHUNK, Perm_Rw);
         g_st.unmap_failed++;
         s->until = now_s() + REJECT_SECONDS;
         unlock();
@@ -712,10 +729,15 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
    between those two SVCs the chunk is mapped with zeros, and a thread that
    reads or writes it then (no fault: it is mapped) would see zeros or lose
    its write under the restored data (runs 34 and 37 crashed on null
-   pointers soon after own memory came back). Under the pack lock: one
-   restore at a time. */
-static uint32_t g_ph[O2N_GATE_MAX_THREADS];
-static bool g_pp[O2N_GATE_MAX_THREADS];
+   pointers soon after own memory came back). The graphics service's thread
+   too: it reads and writes the game's NVN objects. Under the pack lock: one
+   restore at a time. A thread that stays in a preemption-free section for
+   OTHERS_WAIT_NS runs on: it may be waiting for this one (o2n/reclaim.h
+   o2n_pause_thread). */
+#define OTHERS_WAIT_NS 20000ull
+static uint32_t g_ph[O2N_GATE_MAX_THREADS + 1];
+static uint8_t g_pat[O2N_GATE_MAX_THREADS + 1];
+static bool g_pp[O2N_GATE_MAX_THREADS + 1];
 static uint32_t g_npp;
 
 
@@ -831,33 +853,73 @@ __attribute__((unused)) static bool thread_in_section_tls(Handle h)
     return true;
 }
 
-static void others_resume(void);
 static uint32_t g_section_backoffs;
 
+/* A count that stays set on a thread that does not run (o2n/reclaim.h): since
+   when, and how often it was found so. Under the pause lock. */
+#define HELD_NS 2000000000ull
+#define HELD_TRIES 16u
+static struct {
+    u64 since;
+    uint32_t n;
+} g_held_sec[O2N_GATE_MAX_THREADS];
+
+uint32_t o2n_pause_thread(uint32_t handle, uint8_t at, uint64_t wait_ns)
+{
+    const u64 t0 = armGetSystemTick();
+    uint32_t v;
+    while ((v = o2n_gate_in_section(at)) != 0) {
+        const u64 now = armGetSystemTick();
+        if (armTicksToNs(now - t0) < wait_ns) {
+            continue;
+        }
+        if (at >= O2N_GATE_MAX_THREADS) {
+            return O2N_PAUSE_SECTION;
+        }
+        if (v >> 16) { /* pinned: the kernel would make this thread wait for it */
+            g_held_sec[at].n = 0;
+            return O2N_PAUSE_SECTION;
+        }
+        if (!g_held_sec[at].n++) {
+            g_held_sec[at].since = now;
+        }
+        if (g_held_sec[at].n < HELD_TRIES ||
+            armTicksToNs(now - g_held_sec[at].since) < HELD_NS) {
+            return O2N_PAUSE_SECTION;
+        }
+        g_st.held_set++;
+        return svcSetThreadActivity(handle, ThreadActivity_Paused);
+    }
+    if (at < O2N_GATE_MAX_THREADS) {
+        g_held_sec[at].n = 0;
+    }
+    return svcSetThreadActivity(handle, ThreadActivity_Paused);
+}
+
+/* True if a thread runs on. */
 static bool others_pause(void)
 {
+    bool runs = false;
     u64 self = 0;
+    const uint64_t self_tls = (uint64_t)(uintptr_t)armGetTls();
     svcGetThreadId(&self, CUR_THREAD_HANDLE);
-    g_npp = o2n_gate_threads(g_ph, O2N_GATE_MAX_THREADS);
-    for (uint32_t i = 0; i < g_npp; i++) {
-        u64 tid = 0;
-        bool me = R_SUCCEEDED(svcGetThreadId(&tid, g_ph[i])) && tid == self;
-        if (!me && !o2n_thread_may_pause(g_ph[i])) {
-            g_npp = i;
-            others_resume();
-            g_section_backoffs++;
-            return false;
-        }
-        g_pp[i] = !me && R_SUCCEEDED(svcSetThreadActivity(g_ph[i], ThreadActivity_Paused));
-        if (g_pp[i] && o2n_thread_in_section(g_ph[i])) {
-            /* Everyone paused so far goes again; the restore tries later. */
-            g_npp = i + 1;
-            others_resume();
-            g_section_backoffs++;
-            return false;
-        }
+    g_npp = o2n_gate_threads_at(g_ph, g_pat, O2N_GATE_MAX_THREADS);
+    const uint32_t service = o2n_gfx_service_handle();
+    if (service) {
+        g_pat[g_npp] = O2N_GATE_NO_PLACE;
+        g_ph[g_npp++] = service;
     }
-    return true;
+    for (uint32_t i = 0; i < g_npp; i++) {
+        const uint64_t tls = o2n_gate_thread_tls(g_pat[i]);
+        u64 tid = 0;
+        const bool is_self = tls ? tls == self_tls
+                                 : R_SUCCEEDED(svcGetThreadId(&tid, g_ph[i])) && tid == self;
+        uint32_t rc = is_self ? 1 : o2n_pause_thread(g_ph[i], g_pat[i], OTHERS_WAIT_NS);
+        g_pp[i] = !rc;
+        g_st.ran_on += rc == O2N_PAUSE_SECTION;
+        runs |= rc == O2N_PAUSE_SECTION;
+    }
+    return runs;
 }
 
 static void others_resume(void)
@@ -988,6 +1050,60 @@ void o2n_pack_spill_done(uint64_t chunk, uint32_t gen, uint32_t slot, bool writt
     unlock();
 }
 
+/* What the threads that ran on wrote to a chunk between its map and its alias,
+   when it read as zeros: the words that are not zero then (the chunk is out of
+   their reach by now), put over the data once that is back, byte by byte.
+   Above all the SDK's busy mutexes: a free one is 0 in the packed data too, so
+   a thread that took one in that moment took it rightly, and the data put back
+   over it would let a second thread in (a test of five threads that come to
+   one lock together, with such chunks packed again and again: one take in 800
+   lost). Under the pack lock. */
+#define KEPT_WORDS 64u
+static struct {
+    uint32_t at;
+    uint64_t v;
+} g_kept[KEPT_WORDS];
+
+static uint32_t kept_take(const uint8_t *from)
+{
+    const uint64_t *w = (const uint64_t *)(const void *)from;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < CHUNK / 8; i++) {
+        if (!w[i]) {
+            continue;
+        }
+        if (n == KEPT_WORDS) { /* not a few microseconds' writes: fresh memory not zeroed */
+            g_st.kept_full++;
+            return 0;
+        }
+        g_kept[n].at = i;
+        g_kept[n++].v = w[i];
+    }
+    return n;
+}
+
+static void kept_put(uint8_t *to, uint32_t n)
+{
+    for (uint32_t k = 0; k < n; k++) {
+        const uint64_t v = g_kept[k].v;
+        uint64_t mask = 0;
+        for (uint32_t b = 0; b < 64; b += 8) {
+            mask |= (v >> b) & 0xff ? 0xffull << b : 0;
+        }
+        uint64_t *w = (uint64_t *)(void *)to + g_kept[k].at;
+        *w = (*w & ~mask) | v;
+    }
+    g_st.kept += n;
+}
+
+/* quiet: from a thread that stands in a preemption-free section of the SDK
+   (o2n_pack_section_fault), whose lock others may spin for inside sections of
+   their own, pinned: the kernel pauses a pinned thread only once it lets go,
+   so pausing them here would wait for threads that wait for this one. The
+   chunk is mapped and aliased with nobody paused (two SVCs, some
+   microseconds; what others write to it then is kept, kept_take), and it is
+   never packed again. Nor does it wait for the pause lock: if it is free it is
+   held, so no pack pause stops this thread in the middle. */
 static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -997,7 +1113,7 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
     }
     Slot *s = w.s;
     uint32_t rc = 0;
-    bool paused = false;
+    bool paused = false, locked = false, runs = quiet;
     uint32_t have = 0, have_gen = 0; /* the slot + 1 in the read buffer, and its commit */
     for (uint32_t tries = 0;; tries++) {
         lock();
@@ -1032,36 +1148,27 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
         }
         /* Not while a reclaim pass has the game paused (its resume would
            undo ours, ours its): the pass lock, then the game's threads. */
+        locked = true;
         if (quiet) {
-            /* The thread is in an SDK preemption-free section (restore_safe): pausing
-               the others could wait for good on one pinned behind a lock this thread
-               holds (the kernel pauses a pinned thread only once it is let go). The
-               chunk is mapped and aliased away one SVC apart, the game running. */
-            rc = o2n_commit_svc_map(chunk, CHUNK);
-            if (!rc) {
-                g_quiet_restores++;
-                break;
-            }
-            unlock();
+            locked = o2n_pause_trylock();
         } else {
-        o2n_pause_lock();
+            o2n_pause_lock();
+        }
         u64 t0 = armGetSystemTick();
-        if (!others_pause()) {
-            o2n_pause_unlock();
-            unlock();
-            svcSleepThread(1000000ull);
-            continue;
+        if (!quiet) {
+            runs = others_pause();
         }
         rc = o2n_commit_svc_map(chunk, CHUNK);
         if (!rc) {
             paused = true;
-            g_st.held_ticks += armGetSystemTick() - t0;
+            g_st.held_ticks += quiet ? 0 : armGetSystemTick() - t0;
             break;
         }
         others_resume();
-        o2n_pause_unlock();
-        unlock();
+        if (locked) {
+            o2n_pause_unlock();
         }
+        unlock();
         if (!o2n_commit_rc_waits(rc) || tries >= O2N_COMMIT_OOM_TRIES) {
             g_st.restore_failed++;
             if (have) {
@@ -1090,10 +1197,11 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
             alias = true;
         }
     }
+    const uint32_t kept = alias && runs ? kept_take(dst) : 0;
     /* With the alias the chunk is out of reach (a touch faults and waits
        for this restore): the game runs on. Without it, it stays paused
        until the data is in. */
-    if (alias && paused) {
+    if (alias && paused && !quiet) {
         others_resume();
         o2n_pause_unlock();
         paused = false;
@@ -1102,12 +1210,15 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
         g_st.alias_failed++;
     }
     int32_t got = lz_dec(have ? g_o2n_swap_rbuf : blob(s->ref), s->len, dst, CHUNK);
+    kept_put(dst, kept);
     if (alias) {
         svcUnmapMemory((void *)(uintptr_t)g_tmp, (void *)(uintptr_t)chunk, CHUNK);
     }
     if (paused) {
         others_resume();
-        o2n_pause_unlock();
+        if (locked) {
+            o2n_pause_unlock();
+        }
     }
     if (got != (int32_t)CHUNK) {
         g_st.restore_failed++;
@@ -1145,7 +1256,8 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
     }
     s->until = now_s() + (30u << (n < 4 ? n - 1 : 3));
     if (quiet) {
-        s->backn = 255; /* touched in a preemption-free section: never packed again */
+        s->backn = 255;
+        g_st.quiet++;
     }
     unlock();
     if (have) {
@@ -1163,7 +1275,9 @@ static uint32_t restore(uint64_t chunk, bool fault, bool quiet)
    comes back after. A thread pinned already (the entry sends those through
    o2n_unpin_tramp first, so only one pinned since) is resumed without the
    restore: it faults again and is let go there. Letting it go here would
-   take its ReturnFromException away (run 43). */
+   take its ReturnFromException away (run 43). In fact the kernel pins at
+   every fault taken with the count set, so such a thread reaches
+   o2n_pack_section_fault below, not this. */
 extern uint64_t g_o2n_unpin_count;
 static uint32_t g_pinned_retry;
 
@@ -1233,34 +1347,92 @@ void o2n_pack_pinned_counts(uint32_t *reqs, uint32_t *done, uint32_t *full)
     *full = __atomic_load_n(&g_pin_full, __ATOMIC_RELAXED);
 }
 
+/* From o2n_unpin_tramp (commit_asm.s): the thread faulted at far inside a
+   preemption-free section, was pinned by that, and has now let itself go,
+   outside the exception and on a stack of slot's. With its count at 0
+   meanwhile it may call any SVC: a packed chunk comes back, what was never
+   mapped or given back is mapped (as before an SVC), and the access goes
+   through when it is tried again. After WhiteCoreWebUI's o2n_pack_section_fault
+   (commit 2e96055 of WhiteCoreWebUI/Ounce2NX), which found the freeze this
+   ends: the same fault pinning the thread for good, with a lock of the
+   game's held.
+
+   A fault this cannot help (an address of nobody's, a map that failed) comes
+   right back: then the count stays at 0, so the next fault pins nobody and
+   the entry's own path takes it, to its retries or the crash report. Before,
+   such a thread went round for good. */
+#define SECTION_SLOTS 32u    /* commit_asm.s UNPIN_SLOTS */
+#define SECTION_FAST 8u      /* the same fault again: tried at once this often, */
+#define SECTION_TRIES 2000u  /* then 100 us apart up to here */
+#define SECTION_WAIT_NS 100000ll
+#define SECTION_KEPT 6u
+#define SECTION_AGAIN_NS 50000000ull /* "right back": within this */
+static struct {
+    uint64_t tls, far;
+    u64 at;
+    uint32_t n;
+} g_sec_last[SECTION_SLOTS];
+static uint64_t g_sec_faults, g_sec_stuck;
+static uint64_t g_sec_kept[SECTION_KEPT]; /* the first different chunks */
+
+static void section_note(uint64_t chunk)
+{
+    for (uint32_t i = 0; i < SECTION_KEPT; i++) {
+        uint64_t v = __atomic_load_n(&g_sec_kept[i], __ATOMIC_RELAXED);
+        if (v == chunk || (!v && __atomic_compare_exchange_n(&g_sec_kept[i], &v, chunk, false,
+                                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))) {
+            return;
+        }
+    }
+}
+
+void o2n_pack_section_fault(uint64_t far, uint32_t slot)
+{
+    uint8_t *tls = armGetTls();
+    volatile uint16_t *t = (volatile uint16_t *)(tls + 0x100);
+    const uint16_t saved = t[0];
+    t[0] = 0;
+    if (t[1]) { /* pinned again since: it faults again, and comes back here */
+        t[0] = saved;
+        __atomic_add_fetch(&g_pinned_retry, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    const uint64_t chunk = far & ~(uint64_t)(CHUNK - 1);
+    uint32_t n = 0;
+    if (slot < SECTION_SLOTS) { /* the slot is this thread's until the trap */
+        const u64 now = armGetSystemTick();
+        const bool same = g_sec_last[slot].tls == (uint64_t)(uintptr_t)tls &&
+                          g_sec_last[slot].far == far &&
+                          armTicksToNs(now - g_sec_last[slot].at) < SECTION_AGAIN_NS;
+        n = same ? g_sec_last[slot].n + 1 : 0;
+        g_sec_last[slot].at = now;
+        g_sec_last[slot].tls = (uint64_t)(uintptr_t)tls;
+        g_sec_last[slot].far = far;
+        g_sec_last[slot].n = n;
+    }
+    if (!n) {
+        __atomic_add_fetch(&g_sec_faults, 1, __ATOMIC_RELAXED);
+        section_note(chunk);
+    } else if (n > SECTION_FAST) {
+        svcSleepThread(SECTION_WAIT_NS);
+    }
+    uint32_t rc = g_on ? restore(chunk, true, true) : 0;
+    if (!rc) {
+        rc = o2n_gate_commit(chunk, CHUNK);
+    }
+    if (rc || n > SECTION_TRIES) {
+        __atomic_add_fetch(&g_sec_stuck, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    t[0] = saved;
+}
+
 uint32_t o2n_pack_fault(uint64_t chunk)
 {
     return restore_safe(chunk, true);
 }
 
-/* From o2n_unpin_tramp (commit_asm.s): a thread that faulted inside an SDK
-   preemption-free section, now unpinned and out of the exception. Its
-   disable count is cleared while the memory comes in (so the SVCs below are
-   allowed), then set back; the access is retried after. Packed chunks
-   (either space) come back; plain lazy chunks are mapped. */
-static uint32_t g_section_faults;
-void o2n_pack_section_fault(uint64_t far)
-{
-    __atomic_add_fetch(&g_section_faults, 1, __ATOMIC_RELAXED);
-    uint64_t chunk = far & ~(uint64_t)(CHUNK - 1);
-    volatile uint16_t *t = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
-    uint16_t saved = t[0];
-    t[0] = 0;
-    if (t[1]) {
-        t[0] = saved;
-        return;
-    }
-    (void)restore(chunk, true, saved != 0); /* 0 at once when the chunk is not packed */
-    if (o2n_commit_inside(&g_o2n_commit, chunk)) {
-        (void)o2n_commit_range(&g_o2n_commit, chunk, CHUNK);
-    }
-    t[0] = saved;
-}
+static uint32_t g_section_faults; /* o2n-local: counted by the old handler; 0 now */
 
 uint32_t o2n_pack_own_fault(uint64_t chunk)
 {
@@ -1399,12 +1571,20 @@ uint32_t o2n_pack_unmap_ahead(uint64_t addr, uint64_t size)
     return rc;
 }
 
+void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store)
+{
+    const uint64_t all = g_st.packed_now, o = g_st.own_now;
+    *own = o * CHUNK;
+    *lazy = (all > o ? all - o : 0) * CHUNK;
+    *store = g_room.pages * CHUNK;
+}
+
 void o2n_pack_log(bool final)
 {
     if (!g_on || (!g_st.packs && !final)) {
         return;
     }
-    O2N_INFO("memory packing: %lu MiB packed now (%lu MiB of it the game's own memory) in %lu "
+    O2N_INFO_LONG("memory packing: %lu MiB packed now (%lu MiB of it the game's own memory) in %lu "
              "MiB of store (%lu packs in all, %lu of the game's own memory; packed to %lu%%); "
              "came back: %lu by touch, %lu for an SVC or a pool (%lu of the game's own); %lu "
              "dropped; %lu left for good; %u own segments",
@@ -1439,6 +1619,31 @@ void o2n_pack_log(bool final)
                  (unsigned long)rmax, (unsigned long)wr, (unsigned long)(wf + g_st.spill_failed),
                  (unsigned long)g_st.swap_failed, (unsigned long)g_st.ring_full);
     }
+    const uint64_t raw = g_st.packed_now * CHUNK, store = g_room.pages * CHUNK;
+    const uint64_t lazy = (g_st.packed_now - g_st.own_now) * CHUNK;
+    O2N_INFO("memory packing:   %lu MiB won now (packed less its store); %lu MiB packed of the "
+             "lazy heap, %lu MiB of it still mapped (%s)",
+             (unsigned long)((raw > store ? raw - store : 0) >> 20), (unsigned long)(lazy >> 20),
+             (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20),
+             o2n_pack_lazy_on() ? "packed too" : "left out: memory_pack = own");
+    if (g_sec_faults || g_sec_stuck || g_st.ran_on) {
+        O2N_INFO_LONG("memory packing:   %lu faults inside the SDK's preemption-free sections "
+                 "served (%lu of them packed chunks, never packed again; %lu left to the crash "
+                 "path); %lu times a thread in one ran on while a chunk came back; %lu words "
+                 "written meanwhile kept (%lu times too many); first chunks 0x%lx, 0x%lx, 0x%lx, "
+                 "0x%lx",
+                 (unsigned long)g_sec_faults, (unsigned long)g_st.quiet,
+                 (unsigned long)g_sec_stuck, (unsigned long)g_st.ran_on,
+                 (unsigned long)g_st.kept, (unsigned long)g_st.kept_full,
+                 (unsigned long)g_sec_kept[0],
+                 (unsigned long)g_sec_kept[1], (unsigned long)g_sec_kept[2],
+                 (unsigned long)g_sec_kept[3]);
+    }
+    if (g_st.held_set) {
+        O2N_INFO("memory packing:   %lu pauses of a thread whose preemption count stays set "
+                 "while it does not run",
+                 (unsigned long)g_st.held_set);
+    }
     O2N_INFO("memory packing:   restores kept the game paused %lu ms in all; %u restores put "
              "off for a pinned thread, %lu pinned threads let go at the entry; %lu dropped by "
              "zero fills, %lu by unmaps; the store's pages are %lu%% full, %u more empty",
@@ -1463,7 +1668,7 @@ void o2n_pack_log_stage(uint64_t ns, uint64_t scanned, uint64_t read, uint32_t r
     if (k > 40 && k % 25) {
         return;
     }
-    O2N_INFO("memory packing: stage %lu: %lu ms, %lu chunks passed, %lu read, %u ready, %lu MiB "
+    O2N_INFO_LONG("memory packing: stage %lu: %lu ms, %lu chunks passed, %lu read, %u ready, %lu MiB "
              "packed in %u pauses%s; now %lu MiB packed (%lu own) in %lu MiB of store; in all "
              "%lu first reads or changed, %lu not cold yet, %lu not worth it, %lu changed "
              "before the pause, %lu unreadable, %lu came back (%lu by touch)",

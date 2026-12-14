@@ -1,6 +1,6 @@
 """Builds the Switch 1 form of NVN2 mesh shaders (tools/shaders/o2n_mesh.py) from their translation.
 
-usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs]
+usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -12,7 +12,11 @@ pack entry of the compute shader is marked as a mesh or task shader's (o2n_shpac
 
 --indexed-vs: a mesh shader of 3 vertices a primitive also gets its indexed pass-through vertex
 shader, dksh/<vsi key>.dksh and meta/<vsi key>.json (o2n_mesh.vertex_shader(i, indexed=True)), which
-the runtime's gpu_mesh_indexed draws with. Without it the pack is as before.
+the runtime's gpu_mesh_indexed draws with. Without it the pack is as before. A mesh shader with
+per-primitive outputs gets none: its draws stay unindexed (o2n_mesh.py).
+
+--direct-out: the mesh shaders' bodies store their vertices and indices in the buffers themselves
+(o2n_mesh.py, direct output). Only the compute shaders change: no other shader, nor the runtime.
 """
 import concurrent.futures as cf
 import json
@@ -38,7 +42,7 @@ def vs_meta(key):
     return {"key": key, "stage": "vs", "cbufs": [], "sbufs": [], "textures": [], "images": []}
 
 
-def build(uam, gdir, out, j, indexed=False):
+def build(uam, gdir, out, j, indexed=False, direct=False):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -59,9 +63,9 @@ def build(uam, gdir, out, j, indexed=False):
         json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
         return
     vk = om.vs_key(k)
-    compile_one(uam, out, k, om.wrap_compute(src, i), "comp")
+    compile_one(uam, out, k, om.wrap_compute(src, i, direct), "comp")
     compile_one(uam, out, vk, om.vertex_shader(i), "vert")
-    if indexed and i["verts"] == 3:
+    if indexed and i["verts"] == 3 and not i["primitive"]:
         ik = om.vsi_key(k)
         compile_one(uam, out, ik, om.vertex_shader(i, indexed=True), "vert")
         json.dump(vs_meta(ik), open(os.path.join(out, "meta", ik + ".json"), "w"))
@@ -73,8 +77,8 @@ def build(uam, gdir, out, j, indexed=False):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--indexed-vs"]
-    indexed = len(args) != len(sys.argv) - 1
+    args = [a for a in sys.argv[1:] if a not in ("--indexed-vs", "--direct-out")]
+    indexed, direct = "--indexed-vs" in sys.argv[1:], "--direct-out" in sys.argv[1:]
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
@@ -82,7 +86,7 @@ def main():
     ok, failed = 0, []
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed)) for j in jobs]
+        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()

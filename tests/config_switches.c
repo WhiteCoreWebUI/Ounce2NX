@@ -46,6 +46,11 @@ int main(int argc, char **argv)
     CHECK(!gi->trails_off && !gi->backoff_ms && !gi->headroom_set && !gi->small_headroom_set);
     CHECK(!gi->pool_share_kib && !gi->reserve_mib && !gi->mesh_task_args && !gi->mesh_indexed);
     CHECK(!gi->mesh_cond);
+    CHECK(!gi->black_watch && !gi->clear_known && !gi->watch_bad_line);
+    CHECK(!gi->data_invalidate && !gi->data_invalidate_bad_line);
+    CHECK(!gi->game_handheld && !gi->game_mode_bad_line);
+    CHECK(!gi->memory_pack_off && !gi->memory_pack_own && !gi->memory_pack_bad_line);
+    CHECK(!gi->memory_pack_steady_mib && !gi->memory_pack_steady_bad_line);
     CHECK(!gi->mesh_cull);
     CHECK(!gi->buffer_headroom_mib && !gi->buffer_headroom_bad_line);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
@@ -110,6 +115,10 @@ int main(int argc, char **argv)
                    "memory_reserve_mib = 64\n"
                    "gpu_mesh_task_args = on\n"
                    "gpu_mesh_cond = on\n"
+                   "gpu_black_watch = on\n"
+                   "gpu_clear_known = probe\n"
+                   "game_mode = handheld\n"
+                   "gpu_data_invalidate = alternate\n"
                    "gpu_mesh_indexed = on\n"
                    "gpu_mesh_cull = on\n");
     CHECK(gi->mesh_cull == 1);
@@ -120,6 +129,10 @@ int main(int argc, char **argv)
     CHECK(gi->pool_share_kib == 512);
     CHECK(gi->reserve_mib == 64);
     CHECK(gi->mesh_task_args == 1 && gi->mesh_indexed == 1 && gi->mesh_cond == 1);
+    CHECK(gi->black_watch == 1 && gi->clear_known == O2N_CLEAR_KNOWN_PROBE);
+    CHECK(gi->game_handheld == 1 && !gi->game_mode_bad_line);
+    CHECK(!gi->watch_bad_line);
+    CHECK(gi->data_invalidate == O2N_DATA_INVALIDATE_ALTERNATE && !gi->data_invalidate_bad_line);
     CHECK(!gi->trails_bad_line && !gi->backoff_bad_line && !gi->headroom_bad_line);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
     free(gi);
@@ -134,6 +147,26 @@ int main(int argc, char **argv)
     CHECK(gi->pool_share_kib == 4096 && gi->reserve_mib == 256);
     CHECK(gi->mesh_indexed == 0 && gi->trails_off == 0);
     CHECK(!gi->pool_share_bad_line && !gi->reserve_bad_line && !gi->mesh_bad_line);
+    free(gi);
+
+    gi = load(dir, "game_mode = handheld\n"
+                   "game_mode = docked\n"); /* line 2 */
+    CHECK(gi->game_handheld == 1 && gi->game_mode_bad_line == 2);
+    free(gi);
+
+    gi = load(dir, "memory_pack = own\n"
+                   "memory_pack = on\n"
+                   "memory_pack_steady = 1024\n"
+                   "memory_pack_steady = 768\n");
+    CHECK(!gi->memory_pack_off && !gi->memory_pack_own && !gi->memory_pack_bad_line);
+    CHECK(gi->memory_pack_steady_mib == 768 && !gi->memory_pack_steady_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_steady = 512\n"
+                   "memory_pack_steady = 1025\n"  /* line 2 */
+                   "memory_pack_steady = some\n"  /* line 3 */
+                   "memory_pack = both\n");       /* line 4 */
+    CHECK(gi->memory_pack_steady_mib == 512 && gi->memory_pack_steady_bad_line == 2);
+    CHECK(gi->memory_pack_bad_line == 4 && !gi->memory_pack_off && !gi->memory_pack_own);
     free(gi);
 
     gi = load(dir, "gpu_trails = mesh\n");

@@ -47,6 +47,16 @@
       "id": "7a5a8454816c1adf",
       "what": "an integer times -(2^k - 1) or -(2^k + 1) keeps its sign (P4rfa1t/Ounce2NX 7749df3): both negated operands of ISCADD are another encoding, plus one, so x * -3 came out as 5x + 1. A block reached by a tree edge and then a cross edge, the exit of a main function that returns early, is no longer left out of the code (nmorgowicz/Ounce2NX 10db3ac, P4rfa1t/Ounce2NX 96ed2e9). Optimization can make such a multiply from any source, so every shader is compiled again",
       "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "88d1d5f35f59fc9d",
+      "what": "an atomic on an image bound by number (imageAtomic*) has its own encoding: SUATOM with bit 54 clear, the handle in bits 36 to 48 and the type in bits 51 to 53. It was given the register form, which took the handle from a register nothing had set, and the image was never written (Zelda's SMAA weights, EVT165)",
+      "rule": [{"glsl": "imageAtomic"}]
+    },
+    {
+      "id": "750e328f1e0e2148",
+      "what": "the scheduler gives out the six dependency barriers better: barrier 5 is for reads only, results no one in the block reads share one, and a write that finds none free shares the one waited on next (at most 32 instructions on one), where each load of a run waited for the one before it. Only the scheduling words change, in nearly every shader; O2N_UAM_OLD_BARS=1 in the environment gives the old ones (Zelda, EVT165)",
+      "rule": [{"glsl": "^"}]
     }
   ]
 }

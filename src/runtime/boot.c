@@ -1697,6 +1697,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "must be on or off",
              O2N_GAME_INFO_NAME, gi->mesh_bad_line);
     }
+    if (gi->watch_bad_line) {
+        FAIL("%s line %u: gpu_black_watch must be on or off, gpu_clear_known off, probe or on",
+             O2N_GAME_INFO_NAME, gi->watch_bad_line);
+    }
+    if (gi->game_mode_bad_line) {
+        FAIL("%s line %u: game_mode must be console or handheld", O2N_GAME_INFO_NAME,
+             gi->game_mode_bad_line);
+    }
+    if (gi->data_invalidate_bad_line) {
+        FAIL("%s line %u: gpu_data_invalidate must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->data_invalidate_bad_line);
+    }
     if (gi->cached_pools_bad_line) {
         FAIL("%s line %u: gpu_cached_pools must be uncached or cached", O2N_GAME_INFO_NAME,
              gi->cached_pools_bad_line);
@@ -1708,6 +1720,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_pack_bad_line) {
         FAIL("%s line %u: memory_pack must be on, off or own", O2N_GAME_INFO_NAME,
              gi->memory_pack_bad_line);
+    }
+    if (gi->memory_pack_steady_bad_line) {
+        FAIL("%s line %u: memory_pack_steady must be MiB, 0 to 1024", O2N_GAME_INFO_NAME,
+             gi->memory_pack_steady_bad_line);
     }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
@@ -2443,6 +2459,30 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_mesh_indexed(gi->mesh_indexed != 0);
     o2n_nvn_set_mesh_cull(gi->mesh_cull != 0);
     o2n_nvn_set_mesh_cond(gi->mesh_cond != 0);
+    o2n_nvn_set_black_watch(gi->black_watch != 0);
+    o2n_nvn_set_clear_known(gi->clear_known);
+    o2n_nvn_set_data_invalidate(gi->data_invalidate);
+    o2n_ipc_set_game_handheld(gi->game_handheld != 0);
+    if (gi->game_handheld) {
+        O2N_INFO("%s: the game is told the console is handheld, also when docked (game_mode "
+                 "handheld)",
+                 O2N_GAME_INFO_NAME);
+    }
+    if (gi->data_invalidate != O2N_DATA_INVALIDATE_OFF) {
+        O2N_INFO("%s: the runtime's shader cache invalidations leave the instruction cache alone "
+                 "unless code was uploaded%s (gpu_data_invalidate %s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->data_invalidate == O2N_DATA_INVALIDATE_ON ? "" : ", in turns (alternate)",
+                 gi->data_invalidate == O2N_DATA_INVALIDATE_ON ? "on" : "alternate");
+    }
+    if (gi->black_watch || gi->clear_known) {
+        O2N_INFO("%s: black-frame watch %s (gpu_black_watch), conditional clears known to be "
+                 "false %s (gpu_clear_known)",
+                 O2N_GAME_INFO_NAME, gi->black_watch ? "on" : "off",
+                 gi->clear_known == O2N_CLEAR_KNOWN_ON      ? "not sent"
+                 : gi->clear_known == O2N_CLEAR_KNOWN_PROBE ? "left out, their condition sent"
+                                                            : "sent");
+    }
     if (gi->mesh_cond) {
         O2N_INFO("%s: task-fed mesh draws under the game's conditional rendering launch their mesh "
                  "workgroups only when the condition holds (gpu_mesh_cond on%s)",
@@ -2669,6 +2709,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         } else {
             o2n_swap_set(gi->memory_swap_mib);
         }
+        o2n_reclaim_set_steady(gi->memory_pack_steady_mib);
+        O2N_INFO("%s: memory_pack %s; steady packing %s (memory_pack_steady %u)",
+                 O2N_GAME_INFO_NAME,
+                 gi->memory_pack_off   ? "off"
+                 : gi->memory_pack_own ? "own (the lazy heap is left out)"
+                                       : "on (the lazy heap and the game's own memory)",
+                 gi->memory_pack_steady_mib ? "below that many MiB free" : "off",
+                 gi->memory_pack_steady_mib);
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {

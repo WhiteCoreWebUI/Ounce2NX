@@ -1,0 +1,1647 @@
+# Zelda: Ocarina of Time, test by test
+
+The whole road of this profile, from the first boot to the latest test on
+the console. For where it stands now, what is left and how to set it up, see
+the profile's [README](README.md).
+
+How to read it:
+
+- Each build that went to the console is an **EVT**, numbered in order. The
+  title's version ends with the number (`0.1.117-evt167`), and commits are
+  named after it.
+- Each entry has what the build changed and what the console showed. A build
+  often answers the question the one before it left.
+- Frame times depend on the GPU clock: 614 MHz on battery and 922 MHz on the
+  charger or docked. The target is on battery, 50 ms a frame (20 fps) or
+  less.
+- Until EVT130 the times of single passes, mesh draws and dispatches read
+  1/1.6276 of the real ones (EVT131 found it). Frame times were right.
+- The switches named here (`gpu_...`, `memory_...`) are explained in [engine
+  switches](../../docs/engine-switches.md).
+- "Queue 1" is the game's graphics queue, "queue 2" its async compute queue.
+
+## The road in short
+
+| Runs | What it was about | What came out of it |
+|---|---|---|
+| [EVT1-51](#evt1-51-boot-and-memory) | Boot and memory | The game boots to its menu, with a 9.5 GiB heap on 3.2 GiB; the first scene runs out of memory |
+| [EVT52-64](#evt52-64-reaching-the-3d-scene) | Crashes on the way to the 3D scene | The cause was per-core data of threads folded onto two cores |
+| [EVT65-77](#evt65-77-missing-shaders-calls-and-memory) | Missing shaders, dropped calls, memory | 4 to 10 fps in a scene with only the HUD; the RomFS is made from the dump alone |
+| [EVT78-95](#evt78-95-mesh-shaders-and-gpu-culling) | Mesh shaders and the GPU's culling | Mesh shaders run as compute; raw memory loads were read as floats |
+| [EVT96-112](#evt96-112-task-shaders-and-gpu-stops) | Task shaders and GPU stops | Gameplay runs with no hang and no refused submission |
+| [EVT113-117](#evt113-117-every-shader-and-the-first-3d-picture) | Every shader of the game | **First 3D picture** (EVT117) |
+| [EVT118-134](#evt118-134-the-right-picture) | Colours, depth, conditions, deadlocks | **The right picture** (EVT127); the Spirit Temple loads (EVT134) |
+| [EVT135-154](#evt135-154-flicker-black-blocks-and-white-streaks) | Flicker, black blocks, white streaks | White streaks gone (EVT153), copies in order (EVT141) |
+| [EVT155-162](#evt155-162-mesh-speed-and-memory) | Mesh speed, GPU memory | Faster mesh draws; memory that holds up |
+| [EVT163-167](#evt163-167-whole-picture-on-battery) | Whole picture, on battery | **Playable rooms at 20 to 24 fps on battery**, no black blink |
+
+## EVT1-51: boot and memory
+
+2026-12-08. These builds are not written up one by one: the first commits
+hold them together
+([1280da9](https://github.com/arthur-moebios/Ounce2NX/commit/1280da9) is
+EVT51, the stable baseline that later builds are compared with).
+
+The problem: the game asks for more memory than a Switch 1 process has (3285
+MiB). What these builds made:
+
+- **Memory on demand.** The game sees a 9.5 GiB heap. Each 64 KiB chunk is
+  mapped at its first touch.
+- **Memory given back.** Chunks that read all zero, and memory only the GPU
+  used, go back near the limit.
+- **A texture cut.** Levels over `texture_size` are not drawn, and their
+  memory goes back. Since EVT39 each texture gets a GPU block of its own in
+  place of 2 MiB windows, which freed about 240 MiB.
+- **Packing.** Memory left alone for 5 s is packed with LZ4 and unmapped; a
+  touch brings it back. In the menu it froze the game (EVT45 to EVT50), so
+  EVT51 keeps it for emergencies. EVT167 fixes the cause and packs again.
+- **Patches** for the Switch 2 parts a Switch 1 lacks: the NVN version
+  check, virtual microphones, thread pools, and shadow maps, output and
+  engine buffers sized for 12 GiB.
+
+Where the memory went when EVT44 ran out of it, in the first scene:
+
+| Part | MiB |
+|---|---|
+| The game's other data | about 1000 |
+| The engine's own heaps (sound, probes, models, modules) | about 870 |
+| Textures | about 400 |
+| Model buffers | 350 |
+| The runtime | about 300 |
+| Switch 2 shader code, never run here | 286 |
+| Render targets | 232 |
+
+Lessons that still hold:
+
+- The game uses all 96 threads of the process. A new runtime thread takes
+  the place of one of its own (EVT47: the movie decoder's).
+- Inside the SDK's preemption-free sections a thread pinned by the kernel
+  may make only three system calls. Any other ends the process (EVT39,
+  EVT40).
+- Runtime code that runs on the game's threads may not touch the floating
+  point registers.
+
+## EVT52-64: reaching the 3D scene
+
+2026-12-08 and 2026-12-09.
+
+### EVT52 to EVT56 (12-08)
+
+**Change.** Five steps on top of the baseline:
+- a table of every shader in the game's files (the prekey table), so the
+  memory of shader code goes back at once: about 284 MiB;
+- `gpu_pool_parts`: a large pool gets GPU blocks only where it is used (the
+  terrain's pool: 59 MiB used of 202);
+- atomics on misaligned addresses, which the Switch 1's CPU refuses, run in
+  the exception entry;
+- the table of GPU addresses for raw-memory shaders is built in O(n log n)
+  and kept while nothing changes. It had been built again for every draw, at
+  one or two frames a second;
+- crash reports show the memory behind the registers.
+
+### EVT57 (12-08)
+
+**Change.** The blocks of single textures stay out of the raw-memory table.
+With them it needed 11140 rows, and the shaders' lookup holds 8191: the
+draws were skipped, and the game crashed right after.
+
+**Result.** The game goes on to a scene where three runs crash in the same
+place, in its draw-list code.
+
+### EVT58 (12-08)
+
+**Change.** Packing can be turned off (`memory_pack = off`), as it was the
+suspect.
+
+**Result.** A GPU page fault at frame 976, in a table of addresses freed
+while the GPU still had draws that read it.
+
+### EVT59 (12-08)
+
+**Change.** Such a table is freed only after its fence was sent and passed.
+
+**Result.** A crash at frame 1146: a reclaim pass gave back memory in the
+middle of the game's own map call.
+
+### EVT60 (12-08)
+
+**Change.** Reclaim passes leave out the range of a map or unmap call in
+flight.
+
+**Result.** With packing on again, the draw-list crash is back.
+
+### EVT61 (12-08)
+
+**Change.** The crash log says whether packing ever touched the memory
+behind each register.
+
+**Result.** The crash again. Two chunks near it had been packed, but not the
+one that held the bad entry.
+
+### EVT62 (12-08)
+
+**Change.** `memory_pack = own`: the lazy heap is never packed, only the
+memory the game maps itself.
+
+**Result.** The crash again, with almost nothing packed. Packing is not the
+cause.
+
+### EVT63 (12-09)
+
+**Change.** The runtime stops calling the game's command memory callbacks
+while the game has them turned off.
+
+**Result.** The crash again.
+
+### EVT64 (12-09)
+
+**Change.** Threads the game puts on cores 3 to 5 run on cores 1 and 2 here.
+They are now told their own core's number. The game keeps data for each
+core, and two threads had been writing to the same one.
+
+**Result.** **The crash is gone.** The game gets to the 3D scene and shows
+the HUD only: 144 of the scene's shaders are not in the pack.
+
+## EVT65-77: missing shaders, calls and memory
+
+2026-12-09.
+
+### EVT65 (12-09)
+
+**Change.** The game builds some shaders at run time, so no file holds them.
+The console dumps up to 1024 of them (64 before), and they are translated on
+the PC into a fix pack, `shaders.fix.pack`.
+
+**Result.** Still the HUD only, with 51 of the missing shaders in. 94 more
+are missing.
+
+### EVT66 (12-09)
+
+**Change.** Counts the calls to Switch 2 features that do nothing here.
+
+**Result.** The whole console goes down at the game's start: the game opened
+ten sessions of the system's network service, which ran out of them.
+
+### EVT67 (12-09)
+
+**Change.** The game's copies of that session share one. The game does not
+go on-line here.
+
+**Result.** No more of that.
+
+### EVT68 and EVT69 (12-09)
+
+**Change.** The counts are listed every 10 s, over several lines.
+
+**Result.** In the scene, about 790 calls a frame to bind textures
+(`BindTexturesDeferred`) do nothing, and some 50 mesh draws are dropped.
+
+### EVT70 (12-09)
+
+**Change.** `BindTexturesDeferred` binds textures.
+
+**Result.** About 4 frames a second, with the GPU at 77 MHz at times.
+
+### EVT71 (12-09)
+
+**Change.** The game asks for a CPU boost at boot. On a Switch 1 that mode
+slows the GPU to 77 MHz, so the request is no longer passed on.
+
+### EVT72 (12-09)
+
+**Change.** The replay of the game's commands is timed by kind.
+
+**Result.** Indexed draws take 98 us each, most of it in looking up the
+table of GPU addresses.
+
+### EVT73 (12-09)
+
+**Change.** That table is reused while no memory pool changes.
+
+**Result.** About 10 frames a second in the scene, 4 before.
+
+### EVT74 (12-09)
+
+**Change.** A timing window also ends after 20 s.
+
+**Result.** Playing the ocarina ends the game.
+
+### EVT75 (12-09)
+
+**Change.** One vibration command that only a Switch 2 knows is answered by
+the runtime.
+
+**Result.** The ocarina plays, and then the game runs out of memory.
+
+### EVT76 and EVT77 (12-09)
+
+**Change.** Reports on where the game's memory is. Also since this point,
+the game's RomFS is prepared from the dump alone
+([docs/romfs.md](../../docs/romfs.md)): smaller textures, models and heaps,
+and one image in place of 186,583 files.
+
+**Result.** The texture pool grows from 257 to 428 MiB: the game places each
+new texture in fresh memory.
+
+## EVT78-95: mesh shaders and GPU culling
+
+2026-12-09. Most of the scenery is drawn by mesh shaders, a stage the Switch
+1's GPU does not have, and a chain of compute shaders decides on the GPU
+what gets drawn.
+
+### EVT78 (12-09)
+
+**Change.** A mesh shader runs as a compute shader that writes its vertices
+and indices to a ring buffer, followed by a normal draw of them.
+
+**Result.** The 3D picture stays black.
+
+### EVT79 to EVT82 (12-09)
+
+**Change.** The passes of one frame are summed up and read back, after the
+first mesh draw. It took four builds to get that frame: the game never
+registers an image the usual way, stops with `diagnostics = on`, and ran out
+of memory.
+
+**Result.** The scene's target is cleared and drawn to, but gets no
+geometry.
+
+### EVT83 (12-09)
+
+**Change.** The mesh draws' inputs and outputs are read back.
+
+**Result.** Every mesh draw is indirect, and its record asks for 0
+workgroups.
+
+### EVT84 and EVT85 (12-09)
+
+**Change.** The compute dispatches that write those records are logged, with
+their order.
+
+**Result.** The culling chain on queue 2 runs no workgroups either.
+
+### EVT86 to EVT88 (12-09)
+
+**Change.** The first culling shader's buffers and pointers are read back
+around its dispatch.
+
+**Result.** It gets its inputs and writes none of its outputs.
+
+### EVT89 to EVT93 (12-09)
+
+**Change.** Its pointers, the depth pictures it samples and the raw-memory
+table are checked as the GPU sees them.
+
+**Result.** All of them are right.
+
+### EVT94 (12-09)
+
+**Change.** A build of that shader with counters at each of its 11 exits.
+
+**Result.** 3008 of its 3072 threads leave at the item count, which reads 0.
+The pointer before it reads 0x4f1d0b00 where memory holds 0x9d0b0000: the
+same number as a float.
+
+### EVT95 (12-09)
+
+**Change.** **Found.** The shader translator took every word read from raw
+memory for a float and converted it. Such loads now keep their bits. 40
+shaders that read raw memory, and 9 mesh shaders, are translated again.
+
+## EVT96-112: task shaders and GPU stops
+
+2026-12-09 and 2026-12-10.
+
+### EVT96 (12-09)
+
+**Change.** Task shaders, the stage that feeds most mesh shaders, run as a
+compute step of their own. The extractor finds them in the game's files: 17
+task and 491 mesh shaders.
+
+**Result.** The game stops at the first frame with them: the GPU driver
+refuses a submission of 2041 entries.
+
+### EVT97 (12-09)
+
+**Change.** A list of commands ends well before the driver's limit.
+
+**Result.** The game stops at its first task-fed mesh draw.
+
+### EVT98 (12-09)
+
+**Change.** The loops of task and mesh shaders end after 65536 rounds.
+
+**Result.** No change.
+
+### EVT99 (12-09)
+
+**Change.** The GPU writes a timestamp after each step of the first 32
+task-fed draws.
+
+**Result.** The GPU had not stopped. The driver refuses a submission while
+its ring of commands is full, and the game's work in it was dropped.
+
+### EVT100 (12-09)
+
+**Change.** A refused submission is sent again for up to 3 s while the GPU
+works the ring down.
+
+**Result.** The game goes on to load a save, then a GPU page fault.
+
+### EVT101 (12-09)
+
+**Change.** Every mesh draw is trailed, and a fault names the runtime's own
+memory.
+
+**Result.** The fault comes at the draw whose outputs and task payloads lie
+on two sides of the ring buffer's end.
+
+### EVT102 (12-09)
+
+**Change.** Both come from one piece of the ring.
+
+**Result.** Past that fault, over 1000 mesh draws. The game then stops on a
+GPU error.
+
+### EVT103 (12-09)
+
+**Change.** Every GPU channel is read when the game stops.
+
+**Result.** The fault is on queue 2: a write far outside all GPU memory.
+
+### EVT104 (12-09)
+
+**Change.** Each submit checks every queue's channel, so the fault is found
+where it happens.
+
+**Result.** Out of memory while the save loads.
+
+### EVT105 (12-09)
+
+**Change.** The game's 11,589 textures are cut to 256 pixels, from 2710 to
+603 MiB. They go to the card in an overlay over the RomFS image
+(`movies.pack`).
+
+**Result.** Memory is fine: the least free went from 0 to 476 MiB. The write
+fault is back.
+
+### EVT106 (12-09)
+
+**Change.** A compute trail names the dispatch at fault.
+
+**Result.** Compute shader `a039399e6336de1b`, at the start of gameplay, for
+a new save and an existing one.
+
+### EVT107 and EVT108 (12-10)
+
+**Change.** The raw-memory table is checked at the fault, then the addresses
+the shader computes.
+
+**Result.** Both are right. But the fault address minus the table's address
+is the same game buffer's address each time.
+
+### EVT109 (12-10)
+
+**Change.** **Found, in the shader compiler (uam).** Its lowering of atomics
+had no case for global memory, so a raw global atomic was treated as a
+storage-buffer access. That added buffer 0's address, the raw-memory table,
+to the atomic's own. The fix is in `tools/shaders/uam/o2n-uam.patch`, and
+the two shaders that use raw atomics are built again.
+
+**Result.** **Gameplay starts**, with no GPU fault. It hangs a few frames
+in, at mesh draw
+#1633. No channel reports an error, but the driver's submissions time out.
+Then presenting stops, and the game crashes on a null pointer.
+
+### EVT110 (12-10)
+
+**Change.** The compute trails are logged when a submission is refused.
+
+**Result.** The compute queue did not hang in a dispatch. The GPU ended
+every dispatch of the frame before. It stopped before the first dispatch of
+the next frame, behind a wait on an event that the main queue signals each
+frame. The main queue had stopped too, before that frame's first mesh draw.
+The two queues may be waiting on each other.
+
+### EVT111 (12-10)
+
+**Change.** Events and syncs are trailed too.
+
+**Result.** EVT111's event trail found the cause. At that frame, the main
+queue waits for an event that the game sets from the CPU, after it has
+submitted the frame. The frame's work behind that wait (about 120 mesh draws
+with task shaders) did not fit in the GPU's command list ring of 2048
+entries. The submission was refused, the game could not go on to set the
+event, and after 3 s the rest of the submission was dropped. The dropped
+commands then led to the crash.
+
+### EVT112 (12-10)
+
+**Change.** EVT112 asks the GPU driver for a ring of 8192 entries for the
+game's queues. If the driver refuses, it asks for 4096, then 2048.
+
+**Result.** The driver gave all seven game queues 8192 entries. The ring
+still filled a few times, but each submission went in within 17 ms.
+
+**Gameplay runs**, with no hang and no refused submission, past frame 2000.
+
+## EVT113-117: every shader, and the first 3D picture
+
+2026-12-10.
+
+### EVT113 (12-10)
+
+**Change.** EVT113 adds 20 of the 23 vertex, pixel and compute shaders that
+gameplay used and the fix pack lacked. The other 3 are compute shaders that
+uam cannot build yet. Two need more registers than TGSI can index
+(`7c511cc23ff85d14`, `fa3033d05c0a41d6`). One uses a texture offset that is
+not a constant (`d17eefaff4f0bc23`).
+
+**Result.** No 3D picture yet: the presented frame was black. The scene's
+960x540 target had colour but no depth, and the upscale pass that makes the
+1280x720 frame ran with no shader. That pass is a small neural network
+(`agl_ndsr*.pck`), and its compute shaders were the ones uam could not
+build.
+
+### EVT114 (12-10)
+
+**Change.** **Every shader of the game in one pack**, so they no longer turn
+up one at a time. The engine keeps its own shaders in agl shader archives
+(`.sharcb`) and network packages (`.pck`), which the extractor did not read.
+It reads them now and finds 42,828 shaders, including all 168 that the
+console dumped and no earlier extraction had. The translator now runs the
+HMMA helper as a loop, and it adds a non-constant texture offset to the
+coordinates. All shaders were built again with the current translator and
+uam: 42,303 of 42,308 vertex, pixel and compute shaders and all 516 mesh and
+task shaders. The 5 that fail are compute shaders that need too many
+registers; the game has not asked for them. The pack holds every shader the
+old main pack and fix pack had.
+
+**Result.** EVT114 stopped at boot, right after the game's first RomFS
+reads. Six new agl pixel shaders need 0x10000 of scratch per warp; the
+largest before needed 0xe000. The first queue reserved 8 MiB more, before
+the game asks how much memory it has. The game sizes its heap from that
+answer: 6876 MiB instead of 6884. Then it ends itself, as it did with
+`diagnostics = on`.
+
+### EVT115 (12-10)
+
+**Change.** EVT115 writes the same pack with its graphics scratch held at
+0xe000 (`o2n_shpack.py --gfx-scratch-max`). The runtime refuses those six
+shaders at load, and the game has not asked for them.
+
+**Result.** EVT115 booted and ran to frame 756, with the picture still
+black. Then it hung and crashed the way EVT109 to EVT111 did. Queue 1 waited
+for an event that the game sets from the CPU after it submits the frame.
+With every shader in the pack, the work behind that wait (more than 425 mesh
+draws with task shaders) overflowed the 8192-entry ring.
+
+### EVT116 (12-10)
+
+**Change.** The ring asks for 32768 entries.
+
+**Result.** EVT116 ran to frame 1954 with no hang and no refused submission,
+at about 10 frames a second. The title and menus show, but gameplay is still
+black. All four dispatches of the upscale pass now run with their real
+shaders, yet the images they write stay zero. Those shaders read their sizes
+and scales from constant bank 24, which holds the NVN2 push constants. The
+game pushes 0x74 bytes before the pass with
+`nvnCommandBufferPushComputeConstants`, which was a stub. The shader pack
+also dropped bank 24 from every shader that reads it (63 of them).
+
+### EVT117 (12-10)
+
+**Change.** EVT117 records the pushed bytes, binds them as bank 24 to the
+compute shaders that read it, and ships those 63 entries as a fix pack over
+EVT115's pack.
+
+**Result.** **The first 3D picture**: the Desert Colossus with its sky, sand
+and HUD, at about 10 frames a second (105 ms of GPU time a frame). It is
+broken, though. Ground patches are missing, Link and most objects are
+absent, and long thin triangles hang in the air. About 110 frames into
+gameplay, a task-fed mesh draw reads unmapped GPU memory and the game stops.
+
+The "11 mesh draws, culling counts zero" finding of EVT113 to EVT117 was
+taken 5 frames after the first mesh draw. The game's camera was still at (0,
+1.5, 3), and its GPU culling rightly kept nothing.
+
+<p><img src="../../docs/zelda-evt/evt117.jpg" width="480" alt="EVT117"><br><em>The first 3D picture, once the compute push constants were bound as bank 24. Broken, about 10 fps.</em></p>
+
+## EVT118-134: the right picture
+
+2026-12-10 and 2026-12-11.
+
+### EVT118 (12-10)
+
+**Change.** No fix: it measures at a settled frame, 60 presents in. It times
+every pass, every mesh draw step and every compute dispatch on the GPU. It
+also reads back 48 mesh draws' counts against the room the runtime gives
+them, and runs the culling shader with counters at each of its exits (a fix
+pack entry).
+
+**Result.** EVT118 hung 25 presents into gameplay, before its measured
+frame. No submission was refused and no GPU channel failed. Queue 1 had 20
+ring slices the GPU had not passed, and queue 2 had one. Then the graphics
+service timed out and the game stopped. The trails that would say where each
+queue stopped are logged only at a refused submission or a channel failure.
+
+### EVT119 (12-10)
+
+**Change.** The only GPU change since EVT117 was the probed culling shader.
+EVT119 drops it (the fix pack is EVT117's again). It also logs the mesh,
+compute and event trails in the stall report, with the waits of the list
+each queue stopped in, and measures at 30 presents in.
+
+**Result.** EVT119 did not hang. It ran slowly (about 110 ms a frame) and
+looked blurred and flickering. The game renders the scene at 569x320 and
+upscales it to 1280x720. Its timed frame spent 98 ms in queue 1's passes:
+- 31 ms in the upscale pass;
+- 27 and 13 ms in the two scene passes (37 ms of mesh draws in all);
+- 7 ms in one full-screen shadow draw.
+
+Queue 2's compute took 17 ms. The upscale pass's last dispatch is a small
+neural network: 194 tensor-core matrix products per thread group, emulated
+through shared memory.
+
+### EVT120 (12-10)
+
+**Change.** EVT120 replaces that dispatch with a linear 2D engine blit from
+the texture it reads to the image it writes.
+
+**Result.** EVT120 crashed while the save loaded, 28 presents after the
+first mesh draw. It hit the same GPU page fault as EVT117: a read in the
+mesh dispatch of a draw fed by task shader a5288d0a6c4971fd.
+- The faulting addresses are game addresses plus 4 GiB: 0x68abf7000 in
+  EVT120, 0x6741c5000 in EVT117.
+- When none of a draw's tasks launches a mesh workgroup, the mesh dispatch
+  still runs one. It reads task 0's payload, which no task wrote, so it gets
+  whatever the mesh ring held before. That can be 0xffffffff, an unused
+  primitive's index from an earlier draw.
+- The payload's first word picks the meshlet, an index into the game's
+  storage buffer, and uam reads it with no bounds check.
+
+### EVT121 (12-10)
+
+**Change.** EVT121 zeroes task 0's payload before each task dispatch.
+
+**Result.** EVT121 had no GPU page fault. It ran from the first mesh draw
+until it ran out of memory after a teleport (3284 of 3285 MiB in use).
+- Its timed frame spent 66 ms in queue 1's passes, against EVT119's 98 ms:
+  the blit saved about 31 ms.
+- The screenshots show the desert with false colours on some frames and
+  right ones on others. The network's input is E5BGR9 (a shared exponent),
+  and the 2D engine copies it as raw bits. The frames of the other variant,
+  whose dispatch was not replaced, had right colours.
+
+<p><img src="../../docs/zelda-evt/evt121.jpg" width="480" alt="EVT121"><br><em>The neural upscaler's dispatch as a 2D blit: false colours, because its E5BGR9 input was copied as raw bits.</em></p>
+
+### EVT122 (12-10)
+
+**Change.** EVT122 replaces the blit with the runtime's own compute shader
+(`upnn_csh.glsl`). It reads the game's texture with texel fetches, so the
+texture unit decodes the format, filters it bilinearly and writes the game's
+image. Only the image needs to be registered now, so both variants are
+replaced.
+
+**Result.** EVT122's resize ran from the first mesh draw (present 734).
+Then, 25 presents in, the game's sync wait went unanswered for 20 s, as
+EVT118's did at the same point.
+- No GPU fault, no refused submission, and every fenced sync had passed by
+  the stall report. The graphics service thread was idle, waiting for work.
+- The mesh trail's scan found mesh draw #2501 not drawn. Its log, moments
+  later, found it drawn and #2502 reached. So queue 1's GPU still moved: a
+  frame that took tens of seconds rather than a GPU that stopped. The trail
+  gives no time between draws, so where that time went is not known.
+
+### EVT123 (12-10)
+
+**Change.** EVT123 keeps the resize. Its stall report adds the GPU time of
+the last mesh draws: the longest draws, the longest gaps between draws (with
+the game's records between), and whether the GPU writes more marks in the
+half second after.
+
+**Result.** EVT123 did not stop. It played to frame 2583, with the 3D world
+in the right colours. The resize takes 1 ms of GPU time a frame (the network
+upscaler took 31 ms). Two problems remain:
+- Up to frame 2480 frames took about 107 ms, almost all of it GPU time:
+  queue 1's passes take 69 ms, the emulated mesh draws 37 ms of that (26 ms
+  in the mesh shaders), and queue 2's compute 17 ms.
+- From frame 2481 the raw-address table needed 8197 ranges, past the 8191
+  rows the shaders' lookup holds. From then on every raw-memory draw and
+  dispatch was skipped, and each one walked every pool again to rebuild a
+  table that could not fit. That took the replay from 13.5 to 128 ms a
+  frame: 186 ms frames, with the GPU idle 58 ms of each.
+
+<p><img src="../../docs/zelda-evt/evt123.jpg" width="480" alt="EVT123"><br><em>A runtime compute resize instead of the blit: right colours, about 107 ms a frame.</em></p>
+
+### EVT124 (12-10)
+
+**Change.** EVT124 builds the table without the pieces that send pools' CPU
+addresses when the whole table does not fit. The game's raw-memory shaders
+use GPU addresses. An address that no row holds is only skipped, never sent
+elsewhere.
+
+**Result.** EVT124's table fit: 4085 ranges without the CPU pieces, no more
+pool walks, and replay back at about 4 ms a frame. The picture did not
+change (white Link, a pale temple), and gameplay is GPU-bound at 72 to 126
+ms a frame. A scene load ran out of memory at frame 2993. Its readback shows
+why the objects are not drawn: the colour pass repeats the depth prepass's
+289 draws against a second depth target, and that target held only the clear
+value (1.0), so no draw passed its depth test. The game fills that target
+with a depth clear and then a copy of the prepass's depth. deko3d sends
+copies to the copy engine, which nothing orders with the 3D work around it.
+
+<p><img src="../../docs/zelda-evt/evt124.jpg" width="480" alt="EVT124"><br><em>An overflowing raw-memory table rebuilt to fit. The picture is unchanged.</em></p>
+
+### EVT125 (12-10)
+
+**Change.** EVT125 puts a full barrier before each run of copies and another
+after it (with the texture and Zcull caches invalidated). The pass summary
+also logs each pass's depth test and the frame's copies and depth clears.
+
+**Result.** EVT125 was slower in places and flickered more; the depth stayed
+at 1.0. Its new lines show the copy is not the problem. The prepass's depth
+is copied into the second target, but later passes clear that target to 1.0
+again, the colour pass among them, right before its 290 draws test for an
+equal depth. The game's code wraps such clears in
+`nvnCommandBufferSetRenderEnableConditional` (40 call sites): the GPU is
+meant to skip them unless two counters in memory differ. The runtime logged
+that call as unsupported and ran everything.
+
+<p><img src="../../docs/zelda-evt/evt125.jpg" width="480" alt="EVT125"><br><em>Full barriers around copy-engine copies. The colour pass's depth target read back as 1.0, so most of the scene did not draw.</em></p>
+
+### EVT126 (12-10)
+
+**Change.** EVT126 sends it to the GPU. A call that `o2n-deko3d.patch` adds
+to deko3d writes the 3D engine's render enable (the counters' address and
+the compare mode), and `SetRenderEnable` or the end of a submit sets it back
+to always. The pass summary counts the draws and clears each pass had under
+it.
+
+**Result.** EVT126 stopped at gameplay start (frame 1157) with a GPU page
+fault in a task-fed mesh draw's mesh step: a read at 0x693550000, the game's
+storage buffer plus 0xe8000000. That is the EVT117/EVT120 fault, which
+EVT121 fixed by zeroing task 0's payload, and the same mesh shader ran
+thousands of times in EVT125. The render enable stayed on the GPU from the
+game's call to its next `SetRenderEnable`. deko3d's `dkCmdBufPushData`, the
+zeroing among it, writes through the 3D engine's inline-to-memory methods,
+which that enable can drop, while the mesh emulation's compute steps still
+ran.
+
+### EVT127 (12-10)
+
+**Change.** EVT127 keeps the game's condition in the runtime and sets the
+render enable only around each of the game's draws and clears (for a mesh
+draw, around its final draw), back to always right after. Everything the
+runtime sends in between runs whatever the counters say.
+
+**Result.** EVT127 fixed the picture: the temple, the cliffs, Link, the HUD
+and the minimap are drawn properly. Some artifacts remain: pale flat patches
+on the ground, holes that show the sky, and an occasional black frame. It is
+slow, though:
+- Steady frames take about 105 ms, with the GPU busy about 101 ms.
+- The clock tool lowered the GPU from 922 to 614 MHz around frame 1400.
+- In the timed frame (922 MHz), 50 ms went to the passes on queue 1, and 28
+  ms of that went to the mesh emulation: task steps 5.5 ms, mesh steps 16.7
+  ms, draws 5.0 ms, 143 mesh draws.
+
+Each task-fed mesh draw had four full barriers. Two of them also invalidated
+the L2 cache.
+
+<p><img src="../../docs/zelda-evt/evt127.jpg" width="480" alt="EVT127"><br><em>The render enable set only around the game's draws and clears: the picture is right, at about 105 ms a frame.</em></p>
+
+### EVT128 (12-10)
+
+**Change.** EVT128 keeps the full barrier only where the command front end
+reads arguments that a shader wrote, after meshfix. It waits for idle after
+the task and mesh dispatches, and drops every L2 invalidation in the mesh
+steps. The game's own barriers have never had one (`gpu_barrier_l2 off`).
+
+**Result.** EVT128 drew better textures, but it still flickers and is still
+slow:
+- In the timed frame (922 MHz), the mesh emulation took 26.8 ms instead of
+  27.8 ms. The task steps fell from 5.5 to 2.6 ms, and meshfix rose from 0.4
+  to 1.6 ms.
+- Gameplay frames ran at about 111 ms. The GPU dropped from 922 to 614 MHz
+  as gameplay started, as it did in EVT127.
+
+The flicker hides whole screen-aligned blocks of terrain and cliff. The sky
+shows through them, and they change from frame to frame. The colour pass
+draws with depth EQUAL against a copy of the prepass depth, which the copy
+engine makes. Zcull, the GPU's coarse depth culling by screen tile, does not
+see copy-engine writes. The runtime also drops the game's Zcull save and
+restore calls, and some of the game's depth clears are conditional.
+
+<p><img src="../../docs/zelda-evt/evt128.jpg" width="480" alt="EVT128"><br><em>Lighter barriers between mesh steps. Screen blocks still flicker, and a white streak crosses the screen.</em></p>
+
+### EVT129 (12-10)
+
+**Change.** EVT129 adds a `gpu_zcull = on | off` game setting (on by
+default) and turns it off for Zelda. The game's queues are then made without
+Zcull, and only the exact per-pixel depth test decides.
+
+**Result.** EVT129 stopped 25 presents into gameplay, like EVT118 and EVT122
+did.
+- The GPU paused for 12.3 s between two mesh draws of queue 1, then ran its
+  backlog at full speed. Nothing was refused, and no channel reported an
+  error.
+- The graphics service gave up after 20 s, and the game stopped.
+- The stall report at 15 s came after the GPU had moved on, so it could not
+  show what the GPU had waited on.
+
+### EVT130 (12-10)
+
+**Change.** EVT130 changes only diagnostics, and Zcull stays off. The stall
+report now comes at 5 s, inside such a pause, and again at 15 s.
+
+**Result.** Never run on the console. An offline pass over the logs of
+EVT119 to EVT129 gave a set of [engine
+switches](../../docs/engine-switches.md) to try, one at a time.
+
+### EVT131 (12-10)
+
+**Change.** The compute and mesh trails are off (`gpu_trails = off`): the
+compute trail made 84 of queue 2's 123 dispatches a frame wait for no reason
+of the game's. Each queue's waits are timed instead, and the log has the
+console's temperature. GPU times are converted from the timer's real unit
+(614.4 ticks a microsecond): EVT128's frame had 84 ms of passes on queue 1,
+not 52, and EVT129's pause of 12.3 s was the service's whole 20 s.
+
+**Result.** Two runs, two stops, one cause. The first stopped 26 presents
+into gameplay, as EVT118, EVT122 and EVT129 had. The second, on the charger,
+ran at 18 to 20 fps and stopped at the Spirit Temple's door.
+- The graphics service waited inside deko3d for room in a queue's own
+  command memory: 2 MiB on queue 1, 256 KiB on queue 2.
+- The GPU could not free it, as it waited for a signal the service had not
+  sent yet.
+
+<p><img src="../../docs/zelda-evt/evt131.jpg" width="480" alt="EVT131"><br><em>On the charger (922 MHz), about 18-20 fps. The run stopped at the Spirit Temple's door. This print is from a second run of EVT131.</em></p>
+
+### EVT132 and EVT133 (12-10)
+
+**Change.** deko3d's command memory for a queue follows what the game asks
+for, 8 times that: 4 MiB on queues 1 and 2. EVT132 had a first try with
+more, and was never run on the console.
+
+**Result.** **That deadlock is gone.** The run stopped at the Spirit Temple
+for another reason: memory reached 0 MiB free once, the stand-in block for
+buffers without GPU memory could not be made, and was never tried again. A
+buffer then got address 0.
+
+### EVT134 (12-11)
+
+**Change.** The stand-in block is made early, while memory is free, and
+tried again if it fails.
+
+**Result.** The Spirit Temple loads with no fault, at 40 to 55 ms a frame on
+the charger. The picture has stale or black screen blocks with a staircase
+edge, and white streaks from Navi and the lights.
+
+<p><img src="../../docs/zelda-evt/evt134.jpg" width="480" alt="EVT134"><br><em>Inside the Spirit Temple, with no fault, at 40-55 ms a frame. Stale screen blocks in a staircase, and white streaks.</em></p>
+
+## EVT135-154: flicker, black blocks and white streaks
+
+2026-12-11.
+
+### EVT135 (12-11)
+
+**Change.** The game draws its final picture right after the dispatch that
+writes it, with no barrier. The Switch 2's driver orders the two, and deko3d
+lets them overlap. `gpu_compute_wait = on` makes draws and dispatches wait
+for such work.
+
+**Result.** Too slow, about 110 ms a frame: about 80 waits a frame fell
+between dispatches. Then the runtime's own heap (80 MiB) was full, a new
+block of shader programs failed, and the game crashed.
+
+### EVT136 (12-11)
+
+**Change.** `gpu_compute_wait = draws` waits only before draws, signals and
+fences. The program and texture tables grow in the GPU's memory, not in the
+runtime's heap. The frame pacing summary now shows what the heap holds.
+
+**Result.** EVT136 ran without a crash; the runtime heap peaked at 70.6 MiB.
+The picture still has black blocks where Navi's glow piles up over the
+frames. Their edges follow geometry, and several start right at the screen's
+centre lines. The game draws its colour pass, and several passes before it,
+under conditional rendering: the GPU skips those draws and clears when two
+occlusion counters compare as the game asked. The GPU's front end reads the
+counters when the command gets there, while the draws whose reports write
+them may still be in the pipeline.
+
+<p><img src="../../docs/zelda-evt/evt136.jpg" width="480" alt="EVT136"><br><em>No crash, about 51 ms a frame. Black blocks where the colour pass, all of it under conditional rendering, did not draw.</em></p>
+
+### EVT137 (12-11)
+
+**Change.** EVT137 adds `gpu_cond_wait = on | off` (off by default) and
+turns it on for Zelda: the first draw or clear under each condition waits
+for all the work before it (a full barrier). OpenGL drivers for this GPU
+wait for the query the same way before a conditional render that must wait.
+The pass listing now shows where each condition is set and ended, and the
+reports written to its counters.
+
+**Result.** EVT137: most of the temple now draws whole, with no black
+blocks. One print out of eight is still broken, and Navi's glow leaves long
+white trails. The game sets about 250 conditions a frame there, one for each
+object or pass. Each block reports counter type 16 (a top-of-pipe timestamp
+in NVN's list) to its first counter after its draws. The waits (about 225 a
+frame) took frames from about 50 to 71 ms at 922 MHz.
+
+<p><img src="../../docs/zelda-evt/evt137.jpg" width="480" alt="EVT137"><br><em>Each condition waits for its counters: 7 of 8 prints whole, but 71 ms a frame.</em></p>
+
+### EVT138 (12-11)
+
+**Change.** EVT138 adds `gpu_cond_wait = needed`, which Zelda uses. A
+condition waits only when its counters may have been written since the
+queue's last full wait:
+- a report to one of them;
+- the game's compute work;
+- a wait on a sync or an event;
+- more reports than the runtime tracks.
+
+The runtime's own full barriers (copy runs, mesh task steps) count as such
+waits. The pass listing now keeps every condition's address and shows what
+the CPU sees in its counters.
+
+**Result.** EVT138 stopped at the first gameplay frame:
+- queue 2 was held at an event wait;
+- queue 1 was inside a submit, with 61 ring slices the GPU had not passed;
+- the service thread waited for room in queue 1's ring.
+
+Earlier EVTs stopped the same way at gameplay start (EVT118, 122, 129 and
+131).
+
+### EVT139 (12-11)
+
+**Change.** Diagnostics only. Each event wait in the stall report now shows
+the event's current value.
+
+**Result.** EVT139 (battery, GPU at 614 MHz) did not stop.
+- Frames took about 65 ms in the temple (GPU busy 64 ms).
+- `needed` waited before about 12 of 148 conditions a frame.
+- Most of the picture was right, but screen blocks still flashed black or
+  stale, worst while the scene loaded.
+
+<p><img src="../../docs/zelda-evt/evt139.jpg" width="480" alt="EVT139"><br><em>Waits only when the counters may have changed: 65 ms a frame on battery. Blocks flash again.</em></p>
+
+### EVT140 (12-11)
+
+**Change.** The conditions on the objects compare counters no report writes.
+The CPU sees zero in them, even in their time words, so a shader must write
+them. EVT140 adds gpu_cond_wait = stores: needed, plus any of the game's
+draws whose shaders store to memory. The hardware header's does-global-store
+bit marks those shaders; uam sets it for buffer and image stores and for
+atomics. After such a draw, the next condition waits. The pacing line counts
+these draws and waits, and the first 16 storing shaders are logged.
+
+**Result.** EVT140 (charger, GPU at 922 MHz) looked the same as EVT139.
+- Only 3 of the game's shaders store to memory, in about 2 draws a frame.
+  They added no wait.
+- Both prints at the temple's entrance show a black rectangle at the same
+  place as EVT139's, and a dark mosaic over the rest.
+
+The rectangle is shaped like a memory range: it starts mid-row and ends at a
+row's end. The game copies its depth prepass into the colour pass's depth
+target with the copy engine, and the colour pass tests depth equal. A copy
+that lands late leaves part of the target with the last frame's depth:
+- where the camera moved, nothing draws, and the screen goes black or
+  mosaic;
+- with a still camera, the picture comes out right.
+
+<p><img src="../../docs/zelda-evt/evt140.jpg" width="480" alt="EVT140"><br><em>The same as EVT139: a black rectangle at the temple's entrance (a late depth copy).</em></p>
+
+### EVT141 (12-11)
+
+**Change.** The full barriers around a run of copies order the 3D and
+compute work only. EVT141 adds gpu_copy_sync = on:
+- before each run, the 3D engine releases a semaphore once its earlier work
+  is done, and the channel waits for it;
+- after the run, the copy engine releases one after its copies, and the
+  channel waits for that.
+
+These are the nvc0 fences: a 3D QUERY_GET with fence, a copy engine one-word
+semaphore, and a host acquire. They come from a new call in
+o2n-deko3d.patch.
+
+**Result.** EVT141 (charger) closed before the temple's scene loaded.
+- At frame 1459 no frame came for 20 s, and the game was stopped.
+- The graphics service waited for room in queue 1's command ring. Queue 1's
+  GPU had not passed 51 sent lists, and in the oldest one every game event
+  wait was already met. Queue 2 waited on an event that queue 1 signals.
+- EVT138, with no copy engine fences, stopped the same way: queue 1's GPU in
+  a list with no event wait at all.
+
+### EVT142 (12-11)
+
+**Change.** So the stop may be the old intermittent one, or a copy engine
+fence that is never released. EVT142 tells them apart at the next stall:
+- each copy engine fence first writes its payload to a fifth word as the
+  channel gets there (a host release with no wait for idle), then waits. The
+  stall report reads the words: a fence the channel reached whose semaphore
+  was not released is where it waits;
+- the runtime's own fence waits in game queues 1-4 (a big-scratch dispatch,
+  the scene upscaler, the DLSS stand-in, the present upscaler) are kept with
+  their record and fence. The stall report lists those in the list the GPU
+  stopped in, signalled or not;
+- the stall report names the ring slice the graphics service waits for, and
+  the queue that last fenced each sync the GPU has not passed.
+
+The fences' memory is now uncached on the GPU side too, so the CPU reads
+what the GPU wrote.
+
+**Result.** EVT142 (charger, GPU at 922 MHz) did not stop. It ran at about
+50 ms a frame (20 fps), GPU-bound.
+- The black rectangle at the temple's entrance is gone from the prints: the
+  copy engine fences (EVT141) keep the depth copy in order.
+- Some frames have black edges and patches over the scene, where the colour
+  pass drew nothing. The same view 3 s earlier was whole.
+- Navi and the torches leave rows of white glows at their earlier places,
+  and long white streaks. It looks like an effect that keeps bright pixels
+  from earlier frames.
+- In the pause menu, some item slots are solid gold or black rectangles.
+
+<p><img src="../../docs/zelda-evt/evt142.jpg" width="480" alt="EVT142"><br><em>Copy engine fences (EVT141): the rectangle is gone, about 50 ms a frame. Black edges on some frames, and Navi's white trails.</em></p>
+
+### EVT143 (12-11)
+
+**Change.** The colour pass tests depth equal against the copy of the depth
+prepass. EVT143 adds gpu_depth_equal = lequal: the game's draws that test
+depth equal without writing it test less or equal, so a fragment a little
+nearer than the prepass's still draws. For the glows:
+- the frame listings show every queue 1 dispatch with the textures and
+  images it binds (size and format);
+- the upscaler's resize logs its input and output again whenever they
+  change. EVT142 logged only the title's first two runs.
+
+**Result.** EVT143 stopped on a black screen as gameplay started (frame
+1069), the intermittent stop of EVT118, 122, 129, 131, 138 and 141.
+- The graphics service waited 14 s for room in queue 1's command ring.
+- Queue 1's GPU was in list 2424, 32 records (1027009-1027040) with no event
+  wait and no runtime wait. Queue 2 waited on an event that queue 1 signals.
+- The copy engine fences are not the cause: the last one the channel reached
+  was released.
+
+### EVT144 (12-11)
+
+**Change.** The flight recorder keeps the last 32768 records of each queue,
+so it still held that list, about 20,000 records back, but the stall report
+dumped only the last 121. EVT144 (EVT143 plus this) dumps the list each
+queue's GPU stopped in, with the 128 records before it. Each indirect draw,
+dispatch and mesh draw there also gets the words at its GPU address as they
+are at the stall: a count or grid size that no one wrote yet would keep the
+GPU busy for seconds.
+
+**Result.** EVT144 (charger, GPU at 922 MHz) did not stop and felt a little
+faster, but looked worse:
+- large black triangles and boxes drew over doorways and stairs;
+- the game keeps that geometry out with the equal depth test. With less or
+  equal it is nearer than the prepass's depth, so it draws.
+
+<p><img src="../../docs/zelda-evt/evt144.jpg" width="480" alt="EVT144"><br><em>Depth test less or equal instead of equal: black triangles and boxes over doorways and stairs. EVT145 goes back to equal.</em></p>
+
+### EVT145 (12-11)
+
+**Change.** So the colour pass draws geometry that the depth prepass does
+not have, and the equal test is part of the picture. EVT145 goes back to
+gpu_depth_equal = equal. Its listings:
+- give each queue its own budget of dispatch lines (EVT144's queue 2 used
+  all 160 before queue 1's first dispatch);
+- log the shaders and fragment textures of the first two draws of each queue
+  1 pass, to read the bloom and streak passes;
+- leave out the game's 4x4 dummy textures, and split long lines instead of
+  cutting them at 240 characters.
+
+**Result.** EVT145 (charger) stopped on a black screen as gameplay started
+(frame 1073), as EVT143 had:
+- queue 1's GPU was in a depth prepass list (80 draws, 43 of them mesh
+  draws, an occlusion counter after each) with no wait and no indirect draw;
+- it still moved: the graphics service waited 15 s for one slice of the
+  command ring, then 2 ms for the slice ten further on;
+- after 20 s the service call deadline marked the graphics service stuck,
+  and every later call failed (800,000 errors), so the game could not draw
+  again even when the GPU caught up.
+
+### EVT146 (12-11)
+
+**Change.** EVT144 went through the same point at 78 ms a frame. So the GPU
+sometimes crawls through a frame there. EVT146:
+- adds gpu_trails = mesh: the mesh trail alone, a GPU timestamp after each
+  step of a mesh draw and no wait. The stall report then names the longest
+  mesh draws and the longest gaps between them, with their records;
+- raises the service call deadline from 20 s to 90 s, so a frame the GPU
+  crawls through no longer ends graphics for good. A line says when frames
+  come again after a stall.
+
+**Result.** EVT146 (charger) stopped on a black screen after the save loaded
+(frame 1688):
+- this time queue 1's GPU did not move: the graphics service waited for the
+  same slice of its command ring at 5 s and at 15 s (17 s, then 27 s), and
+  the call ran out at 90 s;
+- neither stall report had the NVN part: it was read from the report's
+  thread only once the service was marked stuck, and the longer deadline put
+  that past both reports;
+- before it, memory ran low (58 MiB free): over 2,000 buffers had no GPU
+  memory and read the shared stand-in block.
+
+### EVT147 (12-11)
+
+**Change.** Every run since EVT139, stalled or not, logged records dropped
+for lack of command memory, but only when the game finalized a command
+buffer: not when, nor what. A piece dropped for want of control memory loses
+every record in it, event signals included. EVT147:
+- reads the NVN report from the stall report's thread once the graphics
+  service has waited 10 s for a GPU;
+- logs each drop as it happens: why, the record's op, its bytes and the
+  present (16 lines per kind).
+
+**Result.** EVT147 (charger, 922 MHz) did not stop: gameplay ran at about 60
+ms a frame.
+- Its drops were all records put into command buffers that never had command
+  memory (0 of 0 bytes). No piece was dropped for want of control memory.
+- The prints show Navi's light as long white streaks of blurred glows at her
+  earlier positions (the torches too).
+
+### EVT148 (12-11)
+
+**Change.** EVT148 bisects the fragment shaders around the colour pass: the
+light passes before it and the effect and bloom passes after it, 31 shaders
+(gpu_bisect, 11 phases of 4 s; the phase number is in the top-left corner).
+Its listing also logs each new shader pair of a queue 1 pass past its first
+two draws.
+
+**Result.** EVT148 stopped on a black screen at its first gameplay frame. It
+was a deadlock:
+- queue 1's GPU waited at the frame's start for an event the game's CPU
+  sets;
+- meanwhile the game sent the rest of the frame, more than the 16 MiB
+  command ring holds;
+- the graphics service waited for ring room while holding its mailbox;
+- the game's main thread, which sets the event, waited for the mailbox
+  (nvnSyncWait).
+
+### EVT149 (12-11)
+
+**Change.** EVT149 does not wait for good: when the GPU has not passed the
+ring's next slice in 250 ms, the commands go on in spill slices of 256 KiB
+(at most 128 a queue, made on demand) until it does. Blocks the GPU has
+passed go back once the ring has room again. The shader bisect stays.
+
+**Result.** EVT149 (charger, 922 MHz) did not stop, and its ring never
+needed spill slices. Gameplay ran at 49 to 65 ms a frame.
+- The bisect prints, two static views and one print per phase, showed that
+  the trails go through the bloom chain: with the bloom blur left out they
+  turn into rows of sharp dots.
+- The trails need several of the listed shaders, so the bisect could not
+  single one out.
+- Every print also had a large black stair-step area that EVT147, without
+  the bisect, did not have.
+
+### EVT150 (12-11)
+
+**Change.** EVT150 takes the bisect off the card and adds a pass mosaic.
+With both sticks pressed in, the next frame's queue 1 passes go to
+mosaic-<k>.bmp in the log folder (up to 3 a run): each pass's first colour
+target, scaled into a 256x144 tile, for the frame's last 70 passes. A log
+line names each tile's pass, so the mosaic shows which pass first has the
+trails.
+
+**Result.** EVT150 (charger, 922 MHz) did not stop. The ring used spill
+slices once, for 508 ms while the scene loaded. Gameplay ran at about 49 ms
+a frame.
+- The three mosaics show the trails already in the colour pass (queue 1 pass
+  63, 213 draws under conditional rendering). There they are rows of dark
+  dots on straight lines from Navi or a torch to the screen's edge, crossing
+  the floor, a step and a wall without bending.
+- The bloom chain's first step turns each dot into a bright one: it clamps
+  with a min, and the GPU's min of a NaN and a number is the number. The
+  dots are likely NaN pixels from a sliver triangle thinner than a pixel,
+  with a vertex far away.
+
+<p><img src="../../docs/zelda-evt/evt150.jpg" width="480" alt="EVT150"><br><em>About 49 ms a frame. Rows of dark dots run from Navi to the screen's edge; the bloom turns them into the white trail on the left.</em></p>
+
+### EVT151 (12-11)
+
+**Change.** EVT151 adds a NaN hunt to the mosaic, in two frames:
+- the mosaic's frame copies each queue 1 pass into a float target whole, and
+  counts the pixels that are not finite. The first pass with some is written
+  as hunt-<k>.bmp (NaN in magenta);
+- ten presents later, 8 of those pixels are copied before each draw into
+  that target. The log names the draw, and its shaders, after which each
+  pixel stopped being finite.
+
+**Result.** EVT151 ran two hunts. The pixels that are not finite are NaN
+(all bits set), and they first show at the end of the colour pass: 54 in one
+view, 26 in the other. The passes before it into the same texture have none.
+hunt-1.bmp shows them as the dotted lines from Navi.
+- Both hunt frames also had a large black area in the colour pass, where
+  draws under conditional rendering did not land (the blocks that still
+  flash), and the NaN dots lie inside it.
+- The second frames found no pass into the first frame's texture: the game
+  takes turns between scene textures from frame to frame.
+
+<p><img src="../../docs/zelda-evt/evt151.jpg" width="480" alt="EVT151"><br><em>A black band where draws under conditional rendering did not land; the NaN dots inside it still make the trails.</em></p>
+
+### EVT152 (12-11)
+
+**Change.** EVT152 moves the trigger of the mosaic and the hunt to the
+D-pad's right and down, held together. In Zelda both sticks pressed in move
+Link and the camera, and the hunt's second frame needs the same view. That
+frame now follows every queue 1 pass into a texture of the first target's
+size and format, and keeps the texture of the colour pass of the same
+number.
+
+**Result.** EVT152 found the draw. In the second hunt all 8 followed pixels
+turned NaN at the same draw of the colour pass: a mesh draw with a task
+shader (task 47f9b384, mesh bc9d26e2, pixel shader c56d9581). The mesh
+shader is procedural ground cover, with four threads an item.
+- All the dotted lines point at the screen's centre: the hunt's pixels lie
+  on lines through 284,160 of the 569x320 target.
+- A vertex the Switch 1 puts at the centre has an all-zero position (a
+  vertex the workgroup did not write: its stage memory starts zeroed) or one
+  that is not finite. A triangle with one such vertex draws as a sliver from
+  the centre to the other two, too thin to fill most pixels: a dotted line.
+  Its colour comes from zero or NaN inputs.
+- About 54 to 62 ms a frame, no stall.
+
+### EVT153 (12-11)
+
+**Change.** EVT153 adds `gpu_mesh_cull` (on for Zelda). After each mesh
+dispatch a small runtime shader drops the primitives with such a vertex
+before the draw. The frame pacing lines count what it dropped for each mesh
+shader, so the next log shows which shaders make them and whether the
+vertices are unwritten or not finite. The hunt stays on the D-pad.
+
+**Result** (build e9c31efe, charger, 922 MHz):
+- No white streaks. In the screenshot Navi and the torches leave no trail,
+  and both NaN hunts found no pixel that is not finite in any pass. EVT152's
+  found 38 and 126.
+- Only bc9d26e2 had primitives dropped: about 70 a frame of some 1,300, all
+  with an all-zero vertex, none with one that is not finite. So these
+  vertices were never written.
+- Mesh shader 977f8bc8 was not checked: its header was not read.
+- Thin dark dotted lines remain at the top right, without bloom. The back
+  wall of the Spirit Temple's stair hall shows black triangles.
+- About 80 ms a frame in that hall, where EVT150 took 48. The check added an
+  atomic from every thread on one word the GPU does not cache: an estimated
+  16,000 a frame, all on the same word.
+
+<p><img src="../../docs/zelda-evt/evt153.jpg" width="480" alt="EVT153"><br><em>No white streaks: Navi and the torches are clean. Thin dark dotted lines remain at the top right, and the back wall shows black triangles. About 80 ms a frame.</em></p>
+
+### EVT154 (12-11)
+
+**Change.** EVT154 keeps the check and counts only what it drops, about 70
+atomics a frame. It also logs the mesh draws left unchecked, by shader, so
+the next log shows how much the check misses.
+
+**Result** (build 77bf776b, charger, 922 MHz):
+- The white streaks stay gone. The flicker is back strong.
+- About 51 ms a frame (GPU busy 50.6 ms) in the Spirit Temple, back to
+  EVT150's level: EVT153's 80 ms were its counters.
+- The check sees only 4 mesh draws a frame of about 70. The other shaders'
+  code was given back before their programs were set (the prekey table), so
+  their position words are not known.
+- The one timed frame, just after the scene loaded: queue 1 took 64.7 ms
+  from its first pass to its last, and the mesh draws' steps 57.6 ms of it.
+  Task dispatch 6.4, meshfix 3.9, mesh dispatch 28.7, draw 17.7. The colour
+  pass took 33.4 ms (736 draws, 94 of them mesh), the pass before it 20.8 ms
+  (740, 94 mesh), a 128x128 pass 13.8 ms.
+
+<p><img src="../../docs/zelda-evt/evt154.jpg" width="480" alt="EVT154"><br><em>Still no white streaks; dark dotted lines leave Navi. About 51 ms a frame, back to EVT150's level. The flicker is back strong (not in a still).</em></p>
+
+## EVT155-162: mesh speed and memory
+
+2026-12-11.
+
+### EVT155 (12-11)
+
+**Change.** EVT155 goes after the speed first. It turns on
+`gpu_mesh_indexed` with the fix pack built for it, which holds an indexed
+pass-through vertex shader for each of the 492 mesh shaders. Until now that
+shader ran three times a triangle; indexed, the vertex cache runs it about
+once a vertex. The D-pad's left and down now time the next frame: the pass
+and mesh time lines, at the place where the game is slow, up to 8 times a
+run.
+
+**Result** (build dcb02345, charger, 922 MHz):
+- Every mesh draw is indexed (20 mesh shaders, none without an indexed
+  vertex shader), with no fault. The flicker is milder; the game is still
+  slow.
+- 45.2 ms a frame (GPU busy 43.9 ms) in the temple's last window, 61 to 69
+  ms in the earlier ones.
+- The post-load timed frame: the mesh draws' draw step took 11.9 ms where
+  EVT154's took 17.7 (235 mesh draws, 52.4 ms in all their steps). A later
+  frame: 79 mesh draws, 19.1 ms of queue 1's 29.7.
+- The mesh readback: each mesh draw launched only 15 to 65 mesh workgroups,
+  but took about 240 us. Its steps run one after the other, each after a
+  wait for idle, so the GPU mostly waits.
+- No frame was timed from the D-pad.
+
+<p><img src="../../docs/zelda-evt/evt155.jpg" width="480" alt="EVT155"><br><em>Mesh draws indexed: no new fault. Milder flicker, still slow (45 ms a frame). Dark dotted lines from Navi and a small black triangle by the stairs remain.</em></p>
+
+### EVT156 (12-11)
+
+**Change.** EVT156 turns on `gpu_mesh_task_args` (same fix pack): the task
+shaders write the mesh arguments, so each task-fed draw loses the meshfix
+run and one wait for idle. The timed frames also give each listed mesh
+draw's step times. They count what the game records between two mesh draws:
+binds and state only, other draws, or a blocker (a barrier, a dispatch, a
+copy, a wait). That says whether the compute steps of several mesh draws
+could run together, which is the larger gain.
+
+**Result** (build a8559731, charger, 922 MHz):
+- No fault. The task shaders wrote the mesh arguments (no meshfix run), but
+  the frame time did not move: 45 to 46 ms a frame where the game settled.
+- A timed frame: 236 mesh draws took 53.8 ms of queue 1's 55.7 (task step
+  14.6, mesh step 29.6, draw step 8.6). One mesh shader, 3439aaa0, took
+  about 3 ms a draw, three draws a frame; most others took tens of
+  microseconds.
+- 194 of the 235 gaps between two mesh draws held a blocker. The line naming
+  the record kinds was cut by the log, so which blocker is not known yet.
+
+<p><img src="../../docs/zelda-evt/evt156.jpg" width="480" alt="EVT156"><br><em>Task shaders write the mesh arguments: no fault, no gain (45 ms a frame). Dark dotted lines from Navi remain.</em></p>
+
+### EVT157 (12-11)
+
+**Change.** The slow mesh shaders read memory through raw addresses. The
+shader translator emits a helper for each such read: it looks the address up
+in the host's table of pools (the last entry used, a hint for its 2 MiB
+chunk, then a binary search of 13 unrolled steps). The GLSL compiler inlines
+the helper at every call. 3439aaa0 calls it 118 times and compiled to 542
+KB, where a mesh shader without raw reads is 13 to 30 KB. Each read also
+waited for two table reads in a row before the read itself.
+
+EVT157 rewrites those helpers when `o2n_mesh.py` wraps the mesh and task
+shaders, with the same results:
+- The binary search becomes a loop (`compact_raw_search`).
+- The entry used last is kept in variables of the invocation
+  (`cache_raw_entry`), so a read in the same pool as the last one reads no
+  table word.
+- 237 helpers in 156 mesh and task shaders. 3439aaa0 goes from 542 to 241
+  KB; the largest, from 994 to 426 KB.
+- The fix pack on the card is rebuilt with them; the meshsw pack is the way
+  back.
+- The record kinds between mesh draws now go on several lines.
+
+**Result** (build 975ea2f8, charger, 922 MHz):
+- No fault from the rewritten shaders. 3439aaa0's mesh step went from about
+  3.0 to 2.2-2.7 ms a draw. In the temple's hall the GPU was busy 51 ms a
+  frame, where EVT156 took 59 at the same point.
+- Large black rectangles covered the hall's upper half in every print. At
+  the entrance a 2 MiB window of pool 73 was refused with 108 MiB free,
+  because 128 MiB are kept for the game. Four of its buffers then read the
+  stand-in block. The same four buffers were lost in EVT140, EVT146 and
+  EVT150, which showed the same black rectangle; the runs that kept them did
+  not.
+- Every later address query of that range ran a reclaim pass again. The
+  service thread took 80 ms a frame, 57 of them there, and frames took 110
+  ms on average.
+- The blockers between mesh draws are the occlusion counters: 188 of the 188
+  gaps with a blocker hold one.
+
+<p><img src="../../docs/zelda-evt/evt157.jpg" width="480" alt="EVT157"><br><em>Compact raw helpers: faster mesh shaders, no fault. Black rectangles over the hall: pool 73 buffers without GPU memory (the map was refused at 108 MiB free).</em></p>
+
+### EVT158 (12-11)
+
+**Change.** EVT158 changes no code. Zelda's profile and the card's
+`game.ini` set `gpu_map_headroom_mib = 64`, `gpu_map_small_headroom_mib =
+32` and `memory_backoff_ms = 2000`. GPU maps then keep 64 MiB for the game
+(32 for maps of 1 MiB or less). A service reclaim pass that finds under 1
+MiB is not run again for 2 s, so the map is refused at once.
+
+**Result**: the game ran out of memory entering the next scene (crash at
+frame 2102, no print):
+- GPU maps took the room between 64 and 128 MiB free. That is the room the
+  game's packing needs for its store. In EVT157, packing went from 262 to
+  562 MiB while at least 80 MiB stayed free.
+- In EVT158 it stopped at 145 MiB packed: 13 stages found no room for the
+  store, and the backoff turned packing off 25 times. Free memory reached 0,
+  the game's own maps failed, and five threads faulted on lazy memory that
+  could not be mapped.
+
+### EVT159 (12-11)
+
+**Change.** EVT159 goes back to 128 MiB and no backoff. It adds a narrower
+fix as a new switch, `gpu_map_buffer_headroom_mib = 64`:
+- A buffer whose 2 MiB window finds no room gets a GPU block over its own
+  256 KiB grains, while 64 MiB stay free. That is at most 256 such blocks,
+  shared by the small buffers around them.
+- Its window then runs no reclaim pass. The block goes into the window
+  index, so later queries of that buffer need no service call.
+- Pool 73's four buffers took 0.3 MiB in all. Their 2 MiB window would have
+  needed 2 MiB with 128 kept.
+
+**Result**: a GPU page fault at the first gameplay frame (no print):
+- The buffer blocks worked: 85 made (22 MiB), none refused.
+- Memory went down to 18 MiB free while the scene loaded. Pool 13's 2 MiB
+  for virtual pool 14 was then refused with 56 MiB free, because 128 MiB are
+  kept for the game.
+- Pool 14 holds the game's render targets. A 960x540 target stayed on the
+  pool's unmapped pages, queue 1 read there, the GPU channel failed and the
+  game stopped. EVT81 and EVT90 faulted in pool 14 the same way.
+
+### EVT160 (12-11)
+
+**Change.** EVT160 lets a virtual pool's pages keep 16 MiB for the game
+instead of 128, after the same reclaim pass. A buffer without room only
+draws wrong, but a render target without pages stops the GPU. A log line
+counts the runs that were mapped only thanks to the smaller headroom.
+
+**Result**: no GPU fault, and the game reached the temple's hall. It then
+ran out of memory (frame 2468):
+- Free memory went 153, 110, 24 and then 0 MiB. Packing stayed at 269 MiB,
+  where EVT157 went from 262 to 562 MiB at the same point.
+- When a GPU map is refused, the service runs a reclaim pass (at most every
+  250 ms), and each pass ends with a packing stage. EVT159 had taken that
+  pass away from buffer windows, to save the service's time. Those passes
+  were what kept EVT157 at 80 MiB or more.
+- Pool 73's window was refused with 52 MiB free, under the buffer blocks' 64
+  MiB, so the hall's buffers still read the stand-in block and the black
+  rectangle was still there.
+
+<p><img src="../../docs/zelda-evt/evt160.jpg" width="480" alt="EVT160"><br><em>Temple hall reached with no GPU fault; black rectangle still there (pool 73 refused at 52 MiB free), then out of memory: packing had lost the service's passes.</em></p>
+
+### EVT161 (12-11)
+
+**Change.** EVT161 runs the window's reclaim pass again before a buffer
+block is tried. A buffer that gets its block then answers later queries
+without a pass, which is where EVT157's service time went.
+
+**Result**: no crash, and memory held up (least free 56 MiB; packing reached
+717 MiB). But the game was slow: frames of 117 ms on average in the temple,
+the service taking 87 ms a frame.
+- Pool 73's buffers all got their blocks (0 reads of the stand-in block),
+  yet the black rectangle is still there. Pool 73 holds only buffers, so the
+  rectangle has another cause.
+- Each service call that ran a reclaim pass took 343-358 ms, almost all of
+  it the pass's packing stage (up to 300 ms) on the service thread. Every
+  game thread that called the service waited for it: frames of 350-880 ms.
+
+<p><img src="../../docs/zelda-evt/evt161.jpg" width="480" alt="EVT161"><br><em>Temple hall with no crash and memory holding up; the black rectangle stays even with pool 73's buffers on their own blocks; slow (117 ms frames: the service packed for 350 ms at a time).</em></p>
+
+### EVT162 (12-11)
+
+**Change.** EVT162 moves that packing stage to the supervisor. The service's
+pass still gives back zero pages (quick), then leaves what it still wants
+for the supervisor. The supervisor's next tick (within 100 ms) packs it, at
+most every 250 ms, like the service's passes did, reading at low priority on
+three cores. Packing keeps its pace, and the service answers the game
+meanwhile.
+
+**Result**: the service is free again (87 ms a frame on average in the
+window that holds the scene's load, where EVT161 took 117; 52 ms in a
+lighter scene, at 614 MHz). But packing got too slow, and the black
+rectangle stayed.
+- A stage at low priority packed 7-19 MiB where EVT161's packed 17-19: each
+  pause found only some 7 chunks ready. Free memory went down to 38 MiB, and
+  17911 buffer queries got no memory: smeared patches on the floor that
+  EVT161 did not have. A tester's run in Kokiri Forest also packed too
+  little ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)).
+- A second run ended out of memory at the hall's door: 66 MiB free went to
+  none in 4 s. Packing writes into memory of its own, and with none free it
+  had no page to write to, so it stopped for good.
+- Each block of the black rectangle has one corner at the exact centre of
+  the screen, where the Switch 1 draws a vertex that was left all zero. It
+  is already in the depth prepass: depth is wrong there, and the colour
+  pass, which draws only at equal depth, leaves it black.
+
+<p><img src="../../docs/zelda-evt/evt162.jpg" width="480" alt="EVT162"><br><em>Faster again (87 ms a frame with the load), but packing fell behind: smeared patches on the floor, buffers without memory; a second run ended out of memory. The black rectangle's corner is the exact centre of the screen: a zero vertex in the depth prepass.</em></p>
+
+## EVT163-167: whole picture, on battery
+
+2026-12-13.
+
+### EVT163 (12-13)
+
+**Change.** A study of upstream 0.1.4, its forks and this runtime found the
+likely cause of the black rectangle, and time spent for nothing. EVT163
+takes these in, each with its own line in the log:
+- The shader compiler (uam) made `x * -3` into `5x + 1`. Mesh shader
+  bc9d26e2, behind the white streaks, and its depth-only twin e6df2f14 both
+  number their vertices that way: some triangles would name vertices nobody
+  wrote. Fix by
+  [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX/commit/7749df3b493be0c4cd6a09cf1158491cd26d917b).
+- The same compiler left out the last block of some shaders that return
+  early, an endless loop on the GPU when drawn (43 in the pack, none seen in
+  the hall). Fix by
+  [nmorgowicz](https://github.com/nmorgowicz/Ounce2NX/commit/10db3ac1bfeb4ff52b1fe8b0212e97b827ad6c77)
+  and, on their own,
+  [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX/commit/96ed2e95316f6f9708768348a3f32314737e07aa).
+- A scan of the compiled shaders named 1139 with one of the two faults, and
+  all of them changed when compiled again. The 6 mesh, 1070 vertex and 42
+  pixel shaders are in the fix pack, and the one compute shader that never
+  ended. The other 20 compute shaders wait for a test of their own, as they
+  may do work they skip today. 6240 shaders the scan left out were compiled
+  again too: none changed.
+- The ground cover's colour draw ran 11 of its tasks and its depth draw 48,
+  of some 91 the game asks for: an indirect draw only ran those sure to fit.
+  Where only the depth was drawn, the colour pass left the picture black.
+  Both now run up to 256.
+- `gpu_mesh_cond`: a mesh draw the game's occlusion condition rejects
+  launches no mesh workgroups. Until now only the draw itself was skipped,
+  after its whole compute work: 9.4 ms in EVT156's timed frame, 4.9 ms in
+  EVT162's.
+- `gpu_mesh_cull` also checks depth-only mesh shaders whose header was not
+  read (the tester's idea), which will tell if e6df2f14 still has such
+  vertices. Shaders that never drop anything are checked less.
+- Command memory that ends past its pool is used up to the pool's end, not
+  refused whole. Refused, it made 30 to 48 command buffers a run lose their
+  draws. Fix by
+  [ad3333m](https://github.com/ad3333m/Ounce2NX/commit/16b96f3158c602ce0ab0befd54eb53b219cd1fc3).
+- Packed data may now go over the end of a 64 KiB page. Until now a chunk
+  packed to more than half a page wasted most of the rest: in EVT161's load,
+  120 MiB more packed took 106 MiB more store. 4 MiB of empty pages also
+  stay ready, so packing goes on with nothing free.
+- Packing reads longer before each pause, so each pause packs more. Below 96
+  MiB free it reads above the game's priority (the tester's idea), away from
+  the game's main core and only while it finds enough, and below 64 MiB it
+  does not wait to be asked. A request that came during a stage is no longer
+  lost, and memory for a render target waits for the packing it asked for.
+- Shader packs are read in one SD request a shader, not three, and the log
+  is written in larger pieces ([upstream
+  0.1.4](https://github.com/traumzip/Ounce2NX/commit/5afa1fe)).
+
+**Result**, on battery (GPU at 614 MHz): the big black rectangle is gone, no
+buffer query was refused (17911 in EVT162), and free memory never went under
+66 MiB. `gpu_mesh_cull` found nothing to drop in the whole run. A frame of
+the scene's load takes 8 % less time than in EVT162, but the temple hall
+still takes 76 ms a frame. This run drew textures at up to 512 pixels, not
+256: the settings app on the card was 0.1.2, which does not know 256 and
+saved 512. Three things were left, and each has its cause:
+- Black blocks with stepped edges in the hall, and holes in Link on the
+  Equipment page: each triangle of some draws covered its whole bounding
+  box. NVN's polygon state has four fields. The runtime keeps it as deko3d's
+  rasterizer state, which has more, and Zelda sets its four on a stack
+  object it never initialises. deko3d's "fill rectangle" bit was then
+  whatever the stack held: on in 25 of the 74 such states in past stall
+  reports, others in each run. The depth prepass drew those boxes too, so
+  the colour pass, which draws only at equal depth, left the picture behind
+  them.
+- Menu highlights as big squares: the texture diet read the alpha of grey
+  pictures as their green, and wrote 123 of the menu's textures back opaque.
+  The squares had been there since the first diet.
+- The pass that looked like a 10 ms shadow map is the graphics queue waiting
+  for the compute queue's fog.
+
+<p><img src="../../docs/zelda-evt/evt163.jpg" width="480" alt="EVT163"><br><em>On battery: the big black rectangle is gone, memory holds up. Dark slivers by the right staircase remain, and in some frames black blocks with stepped edges. 76 ms a frame.</em></p>
+
+<p><img src="../../docs/zelda-evt/evt163-menu.jpg" width="480" alt="EVT163, Equipment page"><br><em>The Equipment page: highlights as big squares (menu textures that lost their alpha), and holes in Link (triangles drawn as their bounding boxes).</em></p>
+
+### EVT164 (12-13)
+
+**Change.**
+
+- A polygon state is bound without the fields NVN does not have. The frame
+  pacing lines count the states that had the leftover bit. A triangle's box
+  has twice its area, so this should also save time.
+- The 13 files with the broken menu textures are built again and go in
+  `movies.pack`. The diet's reader is fixed, and checks itself with a known
+  block.
+- `compact_raw` (EVT157, until now only for mesh and task shaders) goes over
+  the vertex, pixel and compute shaders that read memory through raw
+  addresses: 2108 shaders, 527 MB of code down to 221 MB. The fog's compute
+  shader and the mist's pixel shader are among them.
+- A mesh draw that the game's condition rejects still runs one mesh
+  workgroup, as a dispatch of none is not known to be safe. That one now
+  only writes unused indices. It ran the whole shader before: 58 to 440 us a
+  draw, for 16 to 25 draws a frame.
+
+**Result**, on battery: the menus are right, and the temple hall stands
+whole, with no ghosting and no blocks. 5 to 6 % of the polygon states had
+the leftover bit. The hall takes 68 to 70 ms a frame, 76 in EVT163, and
+memory never went under 66 MiB free. Left: the whole screen goes black for
+an instant now and then, edges are jagged, and it is slow. The present probe
+reads 1 frame in 600, and saw no black one.
+
+<p><img src="../../docs/zelda-evt/evt164.jpg" width="480" alt="EVT164"><br><em>On battery: the hall is whole, with no blocks, streaks or ghosting. Edges are jagged, and the whole screen blinks black now and then (not in a still). 68 to 70 ms a frame.</em></p>
+
+<p><img src="../../docs/zelda-evt/evt164-menu.jpg" width="480" alt="EVT164, Equipment page"><br><em>The Equipment page is right: highlights with their shapes, and Link whole.</em></p>
+
+### EVT165 (12-13)
+
+**Change.**
+
+- The black-frame watch, `gpu_clear_known = probe` and `gpu_data_invalidate
+  = alternate`, see [engine switches](../../docs/engine-switches.md).
+  WhiteCoreWebUI saw black blinks in Kokiri Forest too, with the HUD still
+  on them, so the watch follows the 3D picture's stages, before the HUD.
+- The resize's parameters have a place of their own, outside the ring of
+  constants that each frame writes over.
+- Zelda's own anti-aliasing (SMAA) did nothing: its edge weights were all
+  zero in 54 readbacks. uam encoded an atomic on a bound image in the form
+  that takes the image's handle from a register, and nothing had written
+  that register. The three shaders that use one are built again.
+- The neural upscaler's stand-in resize, from 569x320 to 1280x720, now
+  follows edges and sharpens, in place of plain bilinear.
+- uam gave barrier 5 to every load once its six were taken, so a run of
+  loads waited for each result before the next load. Loads now share
+  barriers. Only scheduling bits change: 5273 shaders in the fix pack are
+  timed again, and a separate checker found no hazard in their 28 million
+  instructions. The mist's and the fog's shaders also look up each record's
+  address once, not once a load.
+
+**Result**, docked (GPU at 922 MHz), so not comparable with EVT164's run on
+battery: the player saw no blink, and none of the 638 gameplay frames
+watched was dark in any of the nine places. That does not prove the blink
+gone: the run was short, and the new resize was not in use. 0 of the 8256
+gameplay clears known to be false would have run. The least free memory was
+161 MiB. But a frame took 90 to 100 ms:
+- Docked, the game renders at 427x240 and picks another shader of its neural
+  upscaler, `d99fbeeb53d38847`. The stand-in knew only two, so the whole
+  network ran: 32 ms a frame.
+- Docked, the fog volumes are five times larger.
+- `gpu_data_invalidate` made no difference that can be told from the noise.
+
+<p><img src="../../docs/zelda-evt/evt165.jpg" width="480" alt="EVT165"><br><em>Docked: the hall is whole with clean edges, from 427x240, because the game's whole neural upscaler ran. No blink seen. 90 to 100 ms a frame.</em></p>
+
+### EVT166 (12-13)
+
+**Change.**
+
+- The light resize stands in for all 52 of the game's upscaler shaders (one
+  for each scale and preset). They have the same interface: one texture in,
+  one image out.
+- `game_mode = handheld`: see [engine
+  switches](../../docs/engine-switches.md).
+
+**Result**, on battery and handheld: the picture is right, the hall takes 51
+to 57 ms a frame (68 to 70 in EVT164) and most rooms 40 to 50. The player
+went through many of the temple's doors with no fault. Two things were left:
+- The warp with the ocarina ran out of memory, and the game closed. The
+  scene it goes to loads while the old one still stands, and needs some 250
+  to 300 MiB more; 158 were free, after minutes of standing still. In an
+  earlier run, with 187 MiB free, a scene change got down to 4.
+- The watch caught the black blink: 48 dark frames in 6256, always one at a
+  time, lit up to the tone map and dark from the resize's input on. Between
+  the two is the game's anti-aliasing (SMAA). Its last pass stores only the
+  pixels inside limits that it reads from its push constants. They are the
+  same every frame, so the runtime wrote them once for each round of its 2
+  MiB ring of constants. When the ring came round, new blocks went over them
+  while the GPU still had to read them.
+
+<p><img src="../../docs/zelda-evt/evt166.jpg" width="480" alt="EVT166"><br><em>On battery, handheld: the temple is whole and clean. The screen still blinks black now and then (not in a still). 40 to 57 ms a frame. The warp with the ocarina ran out of memory.</em></p>
+
+### EVT167 (12-13)
+
+**Change.** For the blink (no switch):
+- A block of constants is written again, and a queue's bindings are sent
+  again, once the ring has moved 128 KiB past them. The logs show the CPU at
+  most 1290 KiB ahead of the GPU. `tests/compute_ring.c` runs the ring with
+  a GPU that is behind: the old code goes wrong from 40 KiB on, at 60 as
+  often as the console did; the new code never, up to 1700.
+- The watch says whether SMAA's constants were still as sent.
+
+For speed (the shader pack only):
+- The mesh shaders write their vertices and indices straight into the
+  buffers (`o2n_meshbuild.py --direct-out`). They used to fill a copy in
+  shared memory, with a loop of atomics for every index, and copy it out at
+  the end: about half of a workgroup's time, by a model of its latency that
+  agrees with the one shader the console timed. Shared memory goes from some
+  5.6 KiB to 0.5 a workgroup, so more of them run at once. Mesh shaders took
+  12 ms of a hall frame in EVT166.
+- The 64-bit shifts in these shaders no longer branch.
+- The last 4 mesh shaders are in the pack. They have per-primitive outputs,
+  which the tools refused. WhiteCoreWebUI pointed them out.
+
+For memory:
+- `memory_pack = on`: cold chunks of the lazy heap are packed too. They had
+  been left out since EVT62 because of crashes that EVT64 found to come from
+  the per-core data of threads folded onto two cores. The menu freezes that
+  had also spoken against it are the next point.
+- A fault inside one of the SDK's preemption-free sections is served. The
+  kernel pins a thread at every fault taken there, and a pinned thread may
+  not map memory. The exception entry let it go and tried again, which
+  pinned it again, for good: the log of an early run counts 860694 rounds in
+  ten seconds. The memory now comes in outside the exception. WhiteCoreWebUI
+  found this and the way out of it.
+- No pause waits for good for a thread in such a section: the kernel lets
+  the caller go only once the section ends, and the section may be waiting
+  for a paused thread. A pass waits 0.5 ms and then leaves its pause out; a
+  chunk that comes back lets the thread run on after 20 ms.
+- A chunk is read-only while its bytes are checked before it is packed, and
+  a chunk that comes back holds the graphics service's thread for that
+  moment too, not only the game's threads. A write by that thread could get
+  lost in either place: a test on an emulated kernel
+  (`tests/section_fault_aarch64.c`) showed it within a hundred packs.
+- A pass leaves alone the buffers of an IPC request that the runtime answers
+  itself, also while it sends requests of its own from the same thread (by
+  robbcocco).
+- `memory_pack_steady = 768`: see [engine
+  switches](../../docs/engine-switches.md).
+- The log says what each burst of memory needed and what packing had won
+  before it ("memory burst").
+
+**Result.** On battery and handheld, 5537 frames:
+- **The black blink is gone**: 0 dark frames in 4461 of play. The menus are
+  right, and no primitive went astray.
+- The rooms of the temple take 40 to 50 ms a frame (20 to 24 fps), its
+  entrance hall 61. The heaviest mesh shader went from 8.4 to 2.9 ms in a
+  load frame, and all mesh shaders there from 24.7 to 17.2.
+- The warp with the ocarina still ran out of memory, now in its loading
+  screen. 539 MiB were free before it, but the game mapped some 570 more in
+  23 seconds while the old scene still stood. Packing won almost nothing in
+  that time: it takes only memory that was left alone for 5 seconds.
+- A few single frames keep the GPU busy for 0.2 to 0.8 s. Older runs had
+  them too.
+- A texture flickers now and then.
+
+<p><img src="../../docs/zelda-evt/evt167.jpg" width="480" alt="EVT167"><br><em>On battery, handheld: no black blink any more, in any of 4461 frames. 40 to 50 ms a frame in the rooms. The warp with the ocarina gets to its loading screen and runs out of memory there.</em></p>

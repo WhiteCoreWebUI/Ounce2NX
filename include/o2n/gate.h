@@ -125,6 +125,16 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* The same with each thread's place in the list, for the two below. */
+uint32_t o2n_gate_threads_at(uint32_t *out, uint8_t *at, uint32_t max);
+#define O2N_GATE_NO_PLACE 0xffu /* a thread that is not the game's */
+/* The TLS address of the thread at that place, 0 while it is not known (it
+   has made no SVC yet, or it has exited). */
+uint64_t o2n_gate_thread_tls(uint8_t at);
+/* Nonzero while it stands in one of the SDK's preemption-free sections: the
+   disable count at TLS + 0x100 (low half), and the flag at TLS + 0x102 the
+   kernel sets when it pins the thread (high half). */
+uint32_t o2n_gate_in_section(uint8_t at);
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 

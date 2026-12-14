@@ -102,6 +102,25 @@ static const char *check_regs(const uint8_t *d, uint64_t addr, char *buf, size_t
     return buf;
 }
 
+const char *o2n_commit_check_fault(uint64_t addr, bool section, bool *pinned, char *buf,
+                                   size_t bufsz)
+{
+    volatile uint16_t *t = (volatile uint16_t *)((uint8_t *)armGetTls() + 0x100);
+    if (section) {
+        t[0] = 1;
+    }
+    o2n_commit_test_regs(addr);
+    *pinned = false;
+    if (section) {
+        t[0] = 0;
+        *pinned = t[1] != 0;
+        if (*pinned) {
+            svcSynchronizePreemptionState();
+        }
+    }
+    return check_regs((const uint8_t *)(uintptr_t)addr, addr, buf, bufsz);
+}
+
 static bool query(uint64_t addr, MemoryInfo *mi)
 {
     u32 pi;

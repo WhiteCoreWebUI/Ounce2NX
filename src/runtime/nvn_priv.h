@@ -783,6 +783,10 @@ typedef struct {
        roughly (nvn_dk.c list_ents); replay ends the list past
        LIST_ENTS_MAX. Service thread. */
     uint32_t list_ents;
+    /* gpu_data_invalidate (nvn_dk.c shader_inval): the shader code uploads
+       (g_code_gen) this queue's last invalidation of the instruction cache
+       covers. Service thread. */
+    uint32_t code_gen;
 } NvnQueueHost;
 
 /* Swapchain images at most: as many as the game's window has textures

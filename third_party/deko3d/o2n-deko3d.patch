@@ -15,7 +15,7 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
-@@ -363,3 +369,52 @@
+@@ -363,3 +369,64 @@
  		cmd->fence = fence;
  	}
  }
@@ -67,4 +67,16 @@
 +		0x1100002);
 +	w << MakeIncreasingCmd(Subchannel3D, 0x0010/4, uint32_t(s >> 32), uint32_t(s), payload,
 +		0x1004);
++}
++
++// Ounce2NX: the shader data and constant caches alone: the 3D engine's
++// INVALIDATE_SHADER_CACHES_NO_WFI without its instruction bit.
++// dkCmdBufBarrier's DkInvalidateFlags_Shader sends 0x1011, which drops the
++// instruction cache as well.
++extern "C" void o2n_dkCmdBufInvalidateData(DkCmdBuf obj)
++{
++	DK_ENTRYPOINT(obj);
++	CmdBufWriter w{obj};
++	w.reserve(1);
++	w << MakeInlineCmd(Subchannel3D, 0x0da4/4, 0x1010);
 +}

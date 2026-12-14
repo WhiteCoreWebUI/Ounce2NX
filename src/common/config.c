@@ -1245,6 +1245,38 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else {
                 gi->mesh_task_args = (uint32_t)i2;
             }
+        } else if (strcmp(key, "gpu_black_watch") == 0) {
+            static const char *const k_bw[] = {"off", "on"};
+            int i2 = lookup(val, k_bw, 2);
+            if (i2 >= 0) {
+                gi->black_watch = (uint32_t)i2;
+            } else if (!gi->watch_bad_line) {
+                gi->watch_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_data_invalidate") == 0) {
+            static const char *const k_di[] = {"off", "on", "alternate"}; /* O2N_DATA_INVALIDATE_* */
+            int i2 = lookup(val, k_di, 3);
+            if (i2 >= 0) {
+                gi->data_invalidate = (uint32_t)i2;
+            } else if (!gi->data_invalidate_bad_line) {
+                gi->data_invalidate_bad_line = lineno;
+            }
+        } else if (strcmp(key, "game_mode") == 0) {
+            static const char *const k_gm[] = {"console", "handheld"};
+            int i2 = lookup(val, k_gm, 2);
+            if (i2 >= 0) {
+                gi->game_handheld = (uint32_t)i2;
+            } else if (!gi->game_mode_bad_line) {
+                gi->game_mode_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_clear_known") == 0) {
+            static const char *const k_ck[] = {"off", "probe", "on"}; /* O2N_CLEAR_KNOWN_* */
+            int i2 = lookup(val, k_ck, 3);
+            if (i2 >= 0) {
+                gi->clear_known = (uint32_t)i2;
+            } else if (!gi->watch_bad_line) {
+                gi->watch_bad_line = lineno;
+            }
         } else if (strcmp(key, "memory_reserve_mib") == 0) {
             if (parse_u64(val, &u) && u <= 256) {
                 gi->reserve_mib = (uint32_t)u;
@@ -1279,6 +1311,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->memory_pack_own = i2 == 2;
             } else if (!gi->memory_pack_bad_line) {
                 gi->memory_pack_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_steady") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->memory_pack_steady_mib = (uint32_t)u;
+            } else if (!gi->memory_pack_steady_bad_line) {
+                gi->memory_pack_steady_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_ordered_dither") == 0) {
             static const char *const k_di[] = {"keep", "flat"};

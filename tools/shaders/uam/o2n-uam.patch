@@ -160,7 +160,7 @@ index 337aedc..31757fa 100644
     typedef std::list<ValueDef *>::const_iterator DefCIterator;
  
 diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
-index 04717c8..13613eb 100644
+index 04717c8..7705bb9 100644
 --- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 +++ b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
 @@ -3291,6 +3291,20 @@ CodeEmitterGM107::emitSULDx()
@@ -184,7 +184,57 @@ index 04717c8..13613eb 100644
     switch (insn->dType) {
     case TYPE_S8:   type = 1; break;
     case TYPE_U16:  type = 2; break;
-@@ -4119,7 +4133,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+@@ -3315,13 +3329,19 @@ CodeEmitterGM107::emitSUREDx()
+ {
+    const TexInstruction *insn = this->insn->asTex();
+    uint8_t type = 0, subOp;
++   // Ounce2NX change: an image bound by number has its own encoding (SUATOM
++   // with bit 54 clear): the handle in bits 36-48, the type in bits 51-53. The
++   // register form has no immediate: with the load and store's bit 51 the
++   // atomic took its handle from a register nobody had set (Zelda's SMAA
++   // weights were never written).
++   const bool bound = insn->src(2).getFile() != FILE_GPR;
+ 
+    if (insn->subOp == NV50_IR_SUBOP_ATOM_CAS)
+-      emitInsn(0xeac00000);
++      emitInsn(bound ? 0xea800000 : 0xeac00000);
+    else
+-      emitInsn(0xea600000);
++      emitInsn(bound ? 0xea000000 : 0xea600000);
+ 
+-   if (insn->op == OP_SUREDB)
++   if (insn->op == OP_SUREDB && !bound)
+       emitField(0x34, 1, 1);
+    emitSUTarget();
+ 
+@@ -3345,13 +3365,16 @@ CodeEmitterGM107::emitSUREDx()
+       subOp = insn->subOp;
+    }
+ 
+-   emitField(0x24, 3, type);
++   emitField(bound ? 0x33 : 0x24, 3, type);
+    emitField(0x1d, 4, subOp);
+    emitGPR  (0x14, insn->src(1));
+    emitGPR  (0x08, insn->src(0));
+    emitGPR  (0x00, insn->def(0));
+ 
+-   emitSUHandle(2);
++   if (bound)
++      emitField(0x24, 13, insn->getSrc(2)->asImm()->reg.data.u32);
++   else
++      emitSUHandle(2);
+ }
+ 
+ /*******************************************************************************
+@@ -3878,6 +3901,7 @@ private:
+    };
+ 
+    bool insertBarriers(BasicBlock *);
++   bool o2nInsertBarriers(BasicBlock *); // Ounce2NX change
+ 
+    bool doesInsnWriteTo(const Instruction *insn, const Value *val) const;
+    Instruction *findFirstUse(const Instruction *) const;
+@@ -4119,7 +4143,13 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
     if (delay <= GM107_MIN_ISSUE_DELAY && (wr & rd) != 7) {
        // Barriers take one additional clock cycle to become active on top of
        // the clock consumed by the instruction producing it.
@@ -199,6 +249,139 @@ index 04717c8..13613eb 100644
           delay = 0x2;
        } else {
           int wt = getWtDepBar(next);
+@@ -4298,6 +4328,114 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+    return NULL;
+ }
+ 
++// Ounce2NX change: see insertBarriers.
++bool
++SchedDataCalculatorGM107::o2nInsertBarriers(BasicBlock *bb)
++{
++   const int NONE = 0x7fffffff;
++   // per barrier: whether something is in flight on it, and the serial of the
++   // first instruction that has to wait for it (NONE: none in this block)
++   bool used[6] = { false, false, false, false, false, false };
++   int first[6] = { NONE, NONE, NONE, NONE, NONE, NONE };
++   // how many are in flight on it: the width of the hardware's counters is not
++   // documented, so at CAP the next one waits for them first
++   const int CAP = 32;
++   int count[6] = { 0, 0, 0, 0, 0, 0 };
++   Instruction *insn, *next;
++
++   int n = 0;
++   for (insn = bb->getEntry(); insn != NULL; insn = insn->next)
++      insn->serial = n++;
++
++   for (insn = bb->getEntry(); insn != NULL; insn = next) {
++      next = insn->next;
++
++      for (int b = 0; b < 6; ++b) {
++         if (used[b] && insn->serial >= first[b]) {
++            emitWtDepBar(insn, b);
++            used[b] = false;
++            first[b] = NONE;
++            count[b] = 0;
++         }
++      }
++
++      const bool need_wr_bar = needWrDepBar(insn);
++      const bool need_rd_bar = needRdDepBar(insn);
++      const Instruction *usei = need_wr_bar ? findFirstUse(insn) : NULL;
++
++      if (need_wr_bar) {
++         const int use = usei ? usei->serial : NONE;
++         int id = -1;
++         if (use == NONE) {
++            // with the others no one in this block reads
++            for (int b = 0; b < 5; ++b)
++               if (used[b] && first[b] == NONE)
++                  id = b;
++         }
++         for (int b = 0; b < 5 && id < 0; ++b)
++            if (!used[b])
++               id = b;
++         if (id < 0) {
++            // the next first reader at or after this one's: what is already
++            // in flight there was issued earlier, so the wait gets no longer
++            for (int b = 0; b < 5; ++b)
++               if (first[b] >= use && (id < 0 || first[b] < first[id]))
++                  id = b;
++         }
++         if (id < 0) {
++            for (int b = 0; b < 5; ++b)
++               if (id < 0 || first[b] > first[id])
++                  id = b;
++         }
++         if (count[id] >= CAP) {
++            emitWtDepBar(insn, id);
++            first[id] = NONE;
++            count[id] = 0;
++         }
++         used[id] = true;
++         ++count[id];
++         first[id] = MIN2(first[id], use);
++         emitWrDepBar(insn, id);
++      }
++
++      if (need_rd_bar) {
++         const Instruction *defi = findFirstDef(insn);
++         if (usei && defi && usei->serial <= defi->serial)
++            continue;
++         // nothing in this block overwrites the sources: the next block waits
++         // on every barrier, so one is still needed
++         if (count[5] >= CAP) {
++            emitWtDepBar(insn, 5);
++            first[5] = NONE;
++            count[5] = 0;
++         }
++         used[5] = true;
++         ++count[5];
++         first[5] = MIN2(first[5], defi ? defi->serial : NONE);
++         emitRdDepBar(insn, 5);
++      }
++   }
++
++   // Remove unnecessary barrier waits.
++   BitSet alive_bars(6, 1);
++   for (insn = bb->getEntry(); insn != NULL; insn = insn->next) {
++      const int wr = getWrDepBar(insn), rd = getRdDepBar(insn), wt = getWtDepBar(insn);
++      for (int idx = 0; idx < 6; ++idx) {
++         if (!(wt & (1 << idx)))
++            continue;
++         if (!alive_bars.test(idx))
++            insn->sched &= ~(1 << (11 + idx));
++         else
++            alive_bars.clr(idx);
++      }
++      if (wr < 6)
++         alive_bars.set(wr);
++      if (rd < 6)
++         alive_bars.set(rd);
++   }
++   return true;
++}
++
+ // Dependency barriers:
+ // This pass is a bit ugly and could probably be improved by performing a
+ // better allocation.
+@@ -4307,6 +4445,17 @@ SchedDataCalculatorGM107::findFirstDef(const Instruction *bari) const
+ bool
+ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
+ {
++   // Ounce2NX change: a better allocation. Barriers are counters, so several
++   // instructions in flight may share one; a wait then waits for all of them.
++   // The old code (below) lost the barrier of every result first read in
++   // another block until the end of this one, then gave barrier 5 to both the
++   // write and the read side of everything else: a run of loads whose address
++   // registers are reused waited for each load's data before the next one.
++   // Here barrier 5 is for reads only (they end soon after issue), results
++   // not read in this block share one barrier, and a write that finds none
++   // free shares the one whose first reader comes next at or after its own.
++   if (!getenv("O2N_UAM_OLD_BARS"))
++      return o2nInsertBarriers(bb);
+    std::list<LiveBarUse> live_uses;
+    std::list<LiveBarDef> live_defs;
+    Instruction *insn, *next;
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 index 7ac4268..bf4d268 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp

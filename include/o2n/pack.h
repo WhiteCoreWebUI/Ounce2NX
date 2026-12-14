@@ -25,7 +25,8 @@
  * (one SVC apart) could another thread read zeros there.
  *
  * Chunks that come back are left out of later passes for a while (30 s,
- * doubling, and for good after the fifth time).
+ * doubling, and for good after the fifth time; at once for a chunk touched
+ * inside a preemption-free section of the SDK, o2n_pack_section_fault).
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -55,6 +56,11 @@ bool o2n_pack_own_init(void);
    its data again (or was restored meanwhile), not 0 if it could not be. */
 uint32_t o2n_pack_fault(uint64_t chunk);
 uint32_t o2n_pack_own_fault(uint64_t chunk);
+/* o2n_unpin_tramp (commit_asm.s): brings in the memory at far that a thread
+   touched inside a preemption-free section of the SDK, whose exceptions the
+   entry cannot serve (the thread is pinned in them). Outside the exception,
+   on the stack of the thread's slot. */
+void o2n_pack_section_fault(uint64_t far, uint32_t slot);
 /* Restores every packed chunk [addr, addr + size) touches. 0, or the first
    failure's result. Any thread. */
 uint32_t o2n_pack_restore_range(uint64_t addr, uint64_t size);
@@ -102,6 +108,9 @@ void o2n_pack_locks(uint32_t *lock, uint32_t *pausing, uint32_t *droppers);
 
 /* Diagnostics. */
 void o2n_pack_log(bool final);
+/* Bytes packed now of the lazy heap and of the game's own memory, and what
+   the store takes (no lock: they may be one chunk apart). */
+void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store);
 /* The crash log: what packing did to the chunk at addr (nothing outside the
    packable spaces). Safe in the exception handler: takes no lock. */
 void o2n_pack_crash_note(const char *name, uint64_t addr);

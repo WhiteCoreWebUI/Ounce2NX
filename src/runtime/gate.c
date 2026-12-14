@@ -127,6 +127,13 @@ const char *o2n_gate_svc_name(uint32_t n)
 static uint32_t g_threads[O2N_GATE_MAX_THREADS];
 static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS]; /* CreateThread's argument */
 static uint32_t g_threads_full; /* a game thread the list could not hold */
+/* Its TLS address, once it is known (o2n_gate_threads_at), and the threads that
+   made an SVC, each by the thread itself: a handle leads to the thread id, and
+   that to the TLS. The tid is written before the TLS and cleared after it. */
+static uint64_t g_thread_tls[O2N_GATE_MAX_THREADS];
+static struct {
+    uint64_t tls, tid;
+} g_tls_of[O2N_GATE_MAX_THREADS];
 
 /* The core a game thread was pinned to (a one-core mask, or CreateThread's
    core), by thread id, for cores 3 and up, which fold onto 0..2: svc
@@ -273,12 +280,107 @@ static void log_thread_census(uint32_t rc)
     O2N_ERR("  %u game threads listed (the runtime's own are not)", n);
 }
 
+/* The calling game thread, at each SVC: notes its TLS once (again if another
+   thread's exit left a hole before its place). Not while its disable count or
+   the kernel's pinned flag is set (TLS + 0x100 and 0x102): a pinned thread may
+   not call GetThreadId, and the SVC it comes here with then is
+   SynchronizePreemptionState, at the end of one of the SDK's sections (EVT166:
+   5362 times in a run). Its next SVC notes it. */
+static void thread_tls_note(void)
+{
+    const uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    const uint32_t start = (uint32_t)(tls >> 9) % O2N_GATE_MAX_THREADS;
+    for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
+        uint64_t v = __atomic_load_n(&g_tls_of[(start + k) % O2N_GATE_MAX_THREADS].tls,
+                                     __ATOMIC_RELAXED);
+        if (v == tls) {
+            return;
+        }
+        if (!v) {
+            break;
+        }
+    }
+    u64 tid = 0;
+    if (*(volatile uint32_t *)(uintptr_t)(tls + 0x100) ||
+        R_FAILED(svcGetThreadId(&tid, CUR_THREAD_HANDLE)) || !tid) {
+        return;
+    }
+    for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
+        const uint32_t i = (start + k) % O2N_GATE_MAX_THREADS;
+        uint64_t none = 0;
+        if (__atomic_compare_exchange_n(&g_tls_of[i].tid, &none, tid, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_tls_of[i].tls, tls, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+/* The calling thread exits: its TLS may be unmapped from here on. */
+static void thread_tls_drop(void)
+{
+    const uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_tls_of[i].tls, __ATOMIC_RELAXED) == tls) {
+            __atomic_store_n(&g_tls_of[i].tls, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&g_tls_of[i].tid, 0, __ATOMIC_RELEASE);
+        }
+    }
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        uint64_t v = tls;
+        __atomic_compare_exchange_n(&g_thread_tls[i], &v, 0, false, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_RELAXED);
+    }
+}
+
+static uint64_t thread_tls_find(uint32_t i, uint32_t handle)
+{
+    uint64_t tls = __atomic_load_n(&g_thread_tls[i], __ATOMIC_ACQUIRE);
+    u64 tid = 0;
+    if (tls || R_FAILED(svcGetThreadId(&tid, (Handle)handle)) || !tid) {
+        return tls;
+    }
+    for (uint32_t k = 0; k < O2N_GATE_MAX_THREADS; k++) {
+        if (__atomic_load_n(&g_tls_of[k].tid, __ATOMIC_ACQUIRE) != tid) {
+            continue;
+        }
+        tls = __atomic_load_n(&g_tls_of[k].tls, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_thread_tls[i], tls, __ATOMIC_SEQ_CST);
+        /* It may have exited since: thread_tls_drop clears the entry, then
+           what it finds in g_thread_tls. */
+        if (__atomic_load_n(&g_tls_of[k].tls, __ATOMIC_SEQ_CST) != tls) {
+            __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_SEQ_CST);
+            return 0;
+        }
+        return tls;
+    }
+    return 0;
+}
+
+uint64_t o2n_gate_thread_tls(uint8_t at)
+{
+    return at < O2N_GATE_MAX_THREADS ? __atomic_load_n(&g_thread_tls[at], __ATOMIC_ACQUIRE) : 0;
+}
+
+uint32_t o2n_gate_in_section(uint8_t at)
+{
+    const uint64_t tls = o2n_gate_thread_tls(at);
+    uint64_t v[2] __attribute__((aligned(16))) = {0, 0};
+    /* The safe reader: the thread may exit right now, and the kernel unmap
+       its TLS page. */
+    if (!tls || o2n_safe_copy(v, (const void *)(uintptr_t)(tls + 0x100), sizeof(v))) {
+        return 0;
+    }
+    return (v[0] & 0xffff) ? (uint32_t)v[0] : 0;
+}
+
 void o2n_gate_note_thread(uint32_t handle)
 {
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t z = 0;
         if (__atomic_compare_exchange_n(&g_threads[i], &z, handle, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_RELEASE);
             return;
         }
     }
@@ -295,6 +397,7 @@ static void forget_thread(uint32_t handle)
         if (__atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_thread_arg[i], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_RELEASE);
         }
     }
 }
@@ -311,6 +414,20 @@ uint32_t o2n_gate_threads(uint32_t *out, uint32_t max)
     return n;
 }
 
+uint32_t o2n_gate_threads_at(uint32_t *out, uint8_t *at, uint32_t max)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS && n < max; i++) {
+        uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        if (h) {
+            (void)thread_tls_find(i, h);
+            at[n] = (uint8_t)i;
+            out[n++] = h;
+        }
+    }
+    return n;
+}
+
 void o2n_gate_reset(void)
 {
     o2n_memset(&g_o2n_gate, 0, sizeof(g_o2n_gate));
@@ -320,6 +437,8 @@ void o2n_gate_reset(void)
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
     o2n_memset(g_thread_arg, 0, sizeof(g_thread_arg));
+    o2n_memset(g_thread_tls, 0, sizeof(g_thread_tls));
+    o2n_memset(g_tls_of, 0, sizeof(g_tls_of));
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
 
@@ -1033,11 +1152,20 @@ static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer
    read or write for a thread blocked in an SVC (IPC buffers, the mutex word
    of a condition variable wait), and what the gate mapped for an SVC the
    thread has not entered yet. */
+/* IPC buffers kept per SVC in flight (more: the pass is refused). */
+#define INFLIGHT_BUFS 8
+
 typedef struct {
     uint64_t owner; /* the thread's TLS address; 0: free */
     uint32_t ready; /* svc and r are written */
     uint32_t svc;
     uint64_t r[8];
+    /* The buffers of the game's IPC request, as it sent it: the runtime may
+       send requests of its own from the thread's TLS before it answers this
+       one (a RomFS file it opens at its first read), and the TLS then names
+       other memory. INFLIGHT_BUFS + 1: more than fit. */
+    uint32_t nbuf;
+    uint64_t buf[INFLIGHT_BUFS][2];
 } Inflight;
 
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
@@ -1056,6 +1184,7 @@ static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
                                         __ATOMIC_RELAXED)) {
             e->svc = n;
             o2n_memcpy(e->r, r, sizeof(e->r));
+            e->nbuf = 0;
             __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
             return e;
         }
@@ -1071,6 +1200,7 @@ static void inflight_release(Inflight *e)
         return;
     }
     __atomic_store_n(&e->ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->nbuf, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->owner, 0, __ATOMIC_RELEASE);
 }
 
@@ -1112,6 +1242,41 @@ static bool inflight_ipc(InflightWalk *w, uint64_t msg, uint64_t cap)
     }
     inflight_pointers(w, msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX);
     return true;
+}
+
+typedef struct {
+    Inflight *e;
+    uint32_t n;
+} InflightNote;
+
+static void inflight_note_range(void *ctx, uint64_t addr, uint64_t size)
+{
+    InflightNote *t = ctx;
+    if (t->n < INFLIGHT_BUFS) {
+        t->e->buf[t->n][0] = addr;
+        t->e->buf[t->n][1] = size;
+    }
+    t->n++;
+}
+
+/* The calling thread's SVC in flight: notes the buffers of the IPC request
+   at msg before the runtime may reuse the TLS for requests of its own. */
+static void inflight_note_ipc(const void *msg, size_t cap)
+{
+    uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        Inflight *e = &g_inflight[i];
+        if (__atomic_load_n(&e->owner, __ATOMIC_ACQUIRE) != tls) {
+            continue;
+        }
+        InflightNote t = {e, 0};
+        if (o2n_ipc_buffers(msg, cap, inflight_note_range, &t) < 0) {
+            t.n = INFLIGHT_BUFS + 1;
+        }
+        __atomic_store_n(&e->nbuf, t.n > INFLIGHT_BUFS ? INFLIGHT_BUFS + 1 : t.n,
+                         __ATOMIC_RELEASE);
+        return;
+    }
 }
 
 /* Memory a runtime thread is about to hand to the kernel (ldr:ro's image and
@@ -1186,6 +1351,13 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
         }
         uint32_t n = e->svc;
         const uint64_t *r = e->r;
+        uint32_t nbuf = __atomic_load_n(&e->nbuf, __ATOMIC_ACQUIRE);
+        if (nbuf > INFLIGHT_BUFS) {
+            w.ok = false;
+        }
+        for (uint32_t j = 0; j < nbuf && j < INFLIGHT_BUFS; j++) {
+            inflight_buffer(&w, e->buf[j][0], e->buf[j][1]);
+        }
         for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
             const LazyArg *a = &k_lazy_args[k];
             if (a->svc == n) {
@@ -1472,6 +1644,7 @@ static uint32_t runtime_send(void *ctx, uint32_t handle, void *msg, size_t cap)
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
                          uint64_t site, uint64_t game_fp)
 {
+    inflight_note_ipc(msg, cap);
     if (g_o2n_gate.lazy) {
         lazy_ipc(svc, msg, cap, svc == 0x22);
     }
@@ -1556,6 +1729,11 @@ void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp)
        counts as one without a slot and every reclaim pass is refused (one
        title exited 240 threads in a run and ran out of memory). */
     const bool track = g_o2n_gate.lazy && n != 0x0A && n != 0x28;
+    if (track) {
+        thread_tls_note();
+    } else if (n == 0x0A) {
+        thread_tls_drop();
+    }
     Inflight *e = track ? inflight_claim(n, in) : NULL;
     const bool timed = tls_base() == __atomic_load_n(&g_o2n_frame_tls, __ATOMIC_RELAXED);
     const uint64_t t0 = timed ? armGetSystemTick() : 0;

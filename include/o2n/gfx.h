@@ -219,6 +219,10 @@ void o2n_nvn_set_discard_pool(uint32_t slot);
 /* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*). Boot, before the game. */
 void o2n_nvn_set_barrier_l2(uint32_t mode);
 
+/* gpu_data_invalidate (o2n/config.h, O2N_DATA_INVALIDATE_*). Boot, before the
+   game. */
+void o2n_nvn_set_data_invalidate(uint32_t mode);
+
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);
 
@@ -270,6 +274,10 @@ void o2n_nvn_set_pool_share(uint32_t kib);
 void o2n_nvn_set_reserve(uint32_t mib);
 /* gpu_mesh_task_args, gpu_mesh_indexed (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_mesh_task_args(bool on);
+/* gpu_black_watch, gpu_clear_known (O2N_CLEAR_KNOWN_*) (o2n/config.h). Boot,
+   before the game. */
+void o2n_nvn_set_black_watch(bool on);
+void o2n_nvn_set_clear_known(uint32_t mode);
 /* gpu_mesh_cond (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_mesh_cond(bool on);
 void o2n_nvn_set_mesh_indexed(bool on);

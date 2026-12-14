@@ -1576,6 +1576,23 @@ void o2n_ipc_set_report_handheld(bool on)
     g_report_hh = on;
 }
 
+static bool g_game_handheld; /* game_mode = handheld */
+
+void o2n_ipc_set_game_handheld(bool on)
+{
+    g_game_handheld = on;
+}
+
+/* GetOperationMode (5, a u8) and GetPerformanceMode (6, a u32) of am's common
+   state: handheld and normal are both 0. The answer at p is the game's copy;
+   am_note has read the console's mode from it before. */
+static void game_mode_answer(const O2nIpcCall *c, uint8_t *p)
+{
+    for (uint32_t i = 0; i < (c->req.cmd == 5 ? 1u : 4u); i++) {
+        p[i] = 0;
+    }
+}
+
 int o2n_ipc_operation_mode(void)
 {
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
@@ -2801,6 +2818,13 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
         am_note(c, have_resp ? &resp : NULL);
+        if (g_game_handheld && have_resp && result == 0 && !c->local &&
+            c->iface == O2N_IF_AM_COMMON_STATE && c->req.cmif && !c->req.control &&
+            (c->req.cmd == 5 || c->req.cmd == 6) && resp.payload && resp.payload_size >= 4 &&
+            resp.payload >= (const uint8_t *)msg &&
+            resp.payload + 4 <= (const uint8_t *)msg + cap) {
+            game_mode_answer(c, (uint8_t *)msg + (resp.payload - (const uint8_t *)msg));
+        }
     }
     if (trace_mode == O2N_TRACE_OFF) {
         uint32_t a, b;
