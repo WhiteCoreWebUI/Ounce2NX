@@ -534,7 +534,11 @@ static struct ModelQueue g_mq[2];
 /* Each queue's two depth buffers, 256 bytes each: the first word stands for
    their whole content. State 0 (the targets) names the one that is bound. */
 static DkMemBlock g_depth;
-static uint64_t g_hidden, g_depth_copies;
+#define ML_SB 10u
+#define ML_STEP1 0x4C475431u
+#define ML_STEP2 0x4C475432u
+static uint64_t g_hidden, g_depth_copies, g_light1, g_light2;
+static bool g_second; /* a mesh draw's second step (gpu_mesh_light) */
 static uint64_t depth_at(const struct ModelQueue *g)
 {
     return g_depth->gpu + (uint64_t)(g - g_mq) * 512u + (g->state[0] & 1) * 256u;
@@ -659,7 +663,10 @@ static uint64_t binds(struct ModelQueue *g, uint32_t st, const NvnShader *s, uin
     uint64_t h = s->key;
     for (uint32_t k = 0; k < s->ncbuf; k++) {
         const DkBufExtents e = g->ubo[st][s->cbuf[k].binding];
-        const uint32_t n = e.size < 0xA00 ? e.size : 0xA00;
+        /* Past a compute bank 2's words its ring slot holds what was there a
+           round before. */
+        const uint32_t most = s->cbuf[k].slot == O2N_PACK_CBUF_C2 ? O2N_PACK_C2_END : 0xA00;
+        const uint32_t n = e.size < most ? e.size : most;
         touch(g, kind, e.addr, n, false);
         /* Of a compute bank 0, what c0_stage writes there: the workgroup
            counts and the storage buffer table. The rest of its ring slot
@@ -680,7 +687,7 @@ static uint64_t binds(struct ModelQueue *g, uint32_t st, const NvnShader *s, uin
             touch(g, A_ATOMIC, e.addr, 8, true);
             uint64_t v;
             memcpy(&v, mem_at(e.addr, 8), 8);
-            v += h & 0xFFFF;
+            v += g_second ? 0 : h & 0xFFFF;
             memcpy(mem_at(e.addr, 8), &v, 8);
             continue;
         }
@@ -792,11 +799,44 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
     const NvnShader *s = d->host;
     const NvnMeshInfo *mi = info(d);
     const DkBufExtents par = b[MESH_SB_PARAM], vtx = b[MESH_SB_VTX], idx = b[MESH_SB_IDX];
+    const uint32_t vbytes = (uint32_t)mi->max_v * mi->words * 4u;
+    uint32_t lw[3] = {0}; /* o2n_hidden.py light_step */
+    const DkBufExtents lr = b[ML_SB];
+    if (d->kind == SH_MESH) {
+        fetch(&g->cs, par.addr + 112, lw, 12);
+    }
+    g_second = lw[0] == ML_STEP2;
     const uint64_t h = binds(g, DkStage_Compute, s, A_COMPUTE);
+    if (g_second) {
+        /* Each note {workgroup, 0, its vertices' value}, and the inputs its
+           first step had. */
+        uint32_t head[8];
+        touch(g, A_COMPUTE, par.addr, 128, false);
+        touch(g, A_COMPUTE, lr.addr, 64, false);
+        touch(g, A_COMPUTE, lr.addr + lw[2] * 4ull, lw[1] * 4ull, false);
+        touch(g, A_COMPUTE, vtx.addr, vtx.size, true);
+        fetch(&g->cs, lr.addr, head, 32);
+        if (groups != head[0]) {
+            bad("a light step of %u workgroups, its header says %u", groups, head[0]);
+        }
+        for (uint32_t i = 0; i < head[3] && i < lw[1] / 8u; i++) {
+            uint64_t n[4];
+            fetch(&g->cs, lr.addr + lw[2] * 4ull + i * 32ull, n, 32);
+            if (n[2] != h || n[3] != s->key) {
+                bad("a light step does not have its first step's notes or inputs");
+                return;
+            }
+            put(vtx.addr, n[0] * vbytes, vtx.size, &n[1], 8);
+        }
+        g_light2++;
+        g_second = false;
+        return;
+    }
     touch(g, A_COMPUTE, par.addr, 64, d->kind == SH_TASK);
     fetch(&g->cs, par.addr, tp, 64);
     const uint32_t live = tp[3] < tp[2] ? tp[3] : tp[2];
     uint64_t seen = 0;
+    bool hides = false;
     if (d->kind == SH_MESH) { /* tools/shaders/o2n_hidden.py */
         uint32_t hw[12];
         fetch(&g->cs, par.addr + 64, hw, sizeof(hw));
@@ -814,6 +854,7 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
                 bad("a mesh draw reads a copy of the depth that is not its own");
             }
             g_hidden++;
+            hides = true;
         }
     }
     TRACE(g, "%s %s: %u workgroups, inputs %lx, %u live of first %u, most %u\n", k_mode[g_mode],
@@ -865,6 +906,20 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
         touch(g, A_COMPUTE, pay.addr, pay.size, false);
         touch(g, A_COMPUTE, map.addr, (uint64_t)live * 8u, false);
     }
+    uint32_t noted_n = 0;
+    if (lw[0]) {
+        uint32_t head[8];
+        if (lw[0] != ML_STEP1 || !hides || lw[2] * 4ull + lw[1] * 4ull > lr.size) {
+            bad("the light words of a mesh draw are wrong");
+        }
+        touch(g, A_COMPUTE, lr.addr, 64, true);
+        touch(g, A_COMPUTE, lr.addr + lw[2] * 4ull, lw[1] * 4ull, true);
+        fetch(&g->cs, lr.addr, head, 32);
+        if (head[0] != 1 || head[1] != 1 || head[2] != 1 || head[3] || head[4]) {
+            bad("the header of a light step is not new");
+        }
+        g_light1++;
+    }
     for (uint32_t gi = 0; gi < groups; gi++) {
         uint64_t tok = 0;
         if (gi < live) {
@@ -881,9 +936,18 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
             }
         }
         tok = mix(tok, seen);
-        put(vtx.addr, (uint64_t)gi * vper, vtx.size, &tok, 8);
+        const uint64_t nv[4] = {gi, tok, h, s->key}, not_yet = 0x0BAD0BAD0BAD0BADull;
+        const bool noted = lw[0] == ML_STEP1 && (tok & 1) && noted_n < lw[1] / 8u;
+        if (noted) {
+            put(lr.addr, lw[2] * 4ull + noted_n++ * 32ull, lr.size, nv, 32);
+        }
+        put(vtx.addr, (uint64_t)gi * vper, vtx.size, noted ? &not_yet : &tok, 8);
         tok = mix(tok, tp[7]);
         put(idx.addr, (uint64_t)gi * iper, idx.size, &tok, 8);
+    }
+    if (lw[0]) {
+        const uint32_t head[4] = {noted_n ? (noted_n + 31u) / 32u : 1u, 1, 1, noted_n};
+        put(lr.addr, 0, lr.size, head, 16);
     }
 }
 
@@ -2043,7 +2107,7 @@ static void give_up(uint32_t qi)
 typedef struct {
     uint64_t errors, nlog[2], waits[2], idle[2], mesh, batches, batched, most_pend, splits, spills,
         soft, launched[2], counted[2], over, harvested, go, ran[8], cs_rounds, ended[16], forgot,
-        given_up, hidden, copies;
+        given_up, hidden, copies, light1, light2;
 } Result_;
 
 static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list, FILE *out)
@@ -2068,6 +2132,7 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
         hidden[nhidden++] = (uint64_t)i << 32 | 0x1000u | 16;
     }
     o2n_nvn_set_mesh_hidden(O2N_MESH_HIDDEN_ON, hidden, nhidden);
+    o2n_nvn_set_mesh_light(true);
     for (uint32_t f = 0; f < frames; f++) {
         g_pass_on = f == 5; /* a timed frame: its first mesh draws run alone */
         for (uint32_t i = 0, n = 1 + rnd(&g_game, 2); i < n; i++) {
@@ -2130,6 +2195,8 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     res.given_up = g_given_up;
     res.hidden = g_hidden;
     res.copies = g_depth_copies;
+    res.light1 = g_light1;
+    res.light2 = g_light2;
     res.spills = g_spill_takes;
     res.soft = g_soft;
     res.cs_rounds = g_c0_ring_rounds;
@@ -2192,6 +2259,12 @@ int main(int argc, char **argv)
                (unsigned long)x->given_up);
         printf("  %lu mesh dispatches read %lu copies of the depth\n", (unsigned long)x->hidden,
                (unsigned long)x->copies);
+        printf("  %lu of them put off the light of seen vertices\n", (unsigned long)x->light1);
+        if (x->light1 != x->light2 || x->light1 < 5) {
+            printf("%lu light steps for %lu mesh dispatches\n", (unsigned long)x->light2,
+                   (unsigned long)x->light1);
+            fail = 1;
+        }
         if (x->copies < 5 || x->hidden <= x->copies) {
             printf("too few mesh draws left out hidden vertices\n");
             fail = 1;

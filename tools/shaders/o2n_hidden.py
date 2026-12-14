@@ -22,14 +22,28 @@ Either holds only for draws that test equal depth, write none and have no depth 
 runtime checks at each draw: it sets parameter word HIDDEN_AT only then (src/runtime/nvn_dk.c,
 gpu_mesh_hidden). With the word 0 all runs as before.
 
+The light in a step of its own (EVT178). The GPU runs 32 threads together, so one that is seen makes
+the 31 others wait for its light: of six shaders only one got cheaper in EVT177. With word LIGHT_AT set
+to LIGHT_1 a thread that is seen only notes what the second part needs of the first (its live values, 36
+to 53 words) in a buffer, and the workgroup counts them and raises the arguments of a second dispatch of
+the same shader. There, with the word at LIGHT_2, each thread takes one note and runs the second part
+for it, so that every thread has a seen one. A note that finds no room runs its second part at once.
+
 Parameter words from HIDDEN_AT: 0 HIDDEN_ON; 1, 2 the depth copy's GPU address; 3 its texels a row;
-4, 5 width and height; 6 to 11 the viewport transform, {scale, offset} of x, y and z.
+4, 5 width and height; 6 to 11 the viewport transform, {scale, offset} of x, y and z. From LIGHT_AT:
+0 the step; 1 the words for the notes; 2 the word they start at. The buffer (binding SB_LIGHT): 0 to 2
+the second dispatch's workgroups, 3 the threads seen, 4 the workgroups and 5 the notes it has room for
+(both for the log); the notes have 32 threads' side by side: word k of note n is
+(n / 32 * words + k) * 32 + n % 32 from their start.
 """
 import re
 
 HIDDEN_AT = 16
 HIDDEN_ON = 0x4C454146
 MAX_SIDE = 16  # a box of more pixels a side is taken as seen
+LIGHT_AT = 28
+LIGHT_1, LIGHT_2 = 0x4C475431, 0x4C475432
+SB_LIGHT = 10
 
 _STORE = re.compile(r"^o2n_mv\[(.+) \+ (\d+)u\] = (.+);$")
 _ASSIGN = re.compile(r"^([A-Za-z_]\w*)((?:\[[^\]]*\]|\.\w+)*) = (.+);$")
@@ -148,7 +162,83 @@ def no_returns(block):
     return out, False
 
 
-def skip_hidden(text, own, position=(0, 1, 2, 3)):
+_TYPE = re.compile(r"^((?:precise )?)(\w+) ([A-Za-z_]\w*)((?:\[[^\]]*\])?)(?: = (.+))?;$")
+_PACK = {"float": ("floatBitsToUint(%s)", "uintBitsToFloat(%s)"), "int": ("uint(%s)", "int(%s)"),
+         "uint": ("%s", "%s"), "bool": ("(%s ? 1u : 0u)", "%s != 0u")}
+
+
+def light_step(text, body_at, body_end, decls, a, b, names):
+    """The shader with its second part in o2n_light(), which main calls for this step's threads: those
+    seen that found no room for a note, or the notes' (module docstring). a, b: the two parts' lines."""
+    if re.search(r"\bbinding = %d, std430" % SB_LIGHT, text):
+        raise Refused("storage buffer %d is the shader's own" % SB_LIGHT)
+    word = lambda ls: set(_NAME.findall("\n".join(ls))) & names
+    sets = set()
+    for l in a:
+        m = re.match(r"^\s*([A-Za-z_]\w*)((?:\[[^\]]*\]|\.\w+)*) = ", l)
+        if m:
+            sets.add(m[1])
+    inb, ina = word(b), word(a)
+    for x in ("shared_memory", "o2n_np", "o2n_vb", "o2n_ib", "gl_", "o2n_index("):
+        if any(x in l for l in b):
+            raise Refused("the second part uses %s" % x)
+    live, local, light = [], [], []
+    for d in decls:
+        m = _TYPE.match(d)
+        if not m:
+            raise Refused("a declaration it does not know: %s" % d)
+        if m[3] in inb and m[3] in sets:
+            if m[2] not in _PACK or m[4]:
+                raise Refused("the second part takes a %s%s" % (m[2], m[4]))
+            live.append((m[3], m[2], d))
+        else:
+            if m[3] in inb:
+                light.append("    " + d)
+            if m[3] in ina or m[3] not in inb:
+                local.append("    " + d)
+    if any("o2n_vertex(" in l for l in b):
+        live.append(("o2n_vb", "uint", None))  # where its workgroup's vertices are
+    head = text[:body_at]
+    glob = ["// Ounce2NX (tools/shaders/o2n_hidden.py, light_step): what the second part takes from the first."]
+    glob += [d for _, _, d in live if d]
+    glob += ["bool o2n_lit = false;",
+             "layout (binding = %d, std430) buffer _o2n_lr { uint o2n_lr[]; };" % SB_LIGHT, "shared uint o2n_ln;", ""]
+    n = len(live)
+    at = "o2n_i / 32u * %du + o2n_mp[%du]" % (32 * n, LIGHT_AT + 2)
+    note = ["    uint o2n_r = %s + (o2n_i & 31u);" % at]
+    note += ["    o2n_lr[o2n_r + %du] = %s;" % (32 * k, _PACK[t][0] % v) for k, (v, t, _) in enumerate(live)]
+    take = ["    uint o2n_r = %s + (o2n_i & 31u);" % at]
+    take += ["    %s = %s;" % (v, _PACK[t][1] % ("o2n_lr[o2n_r + %du]" % (32 * k))) for k, (v, t, _) in enumerate(live)]
+    fns = ["void o2n_note(uint o2n_i)", "{"] + note + ["}", "", "void o2n_take(uint o2n_i)", "{"] + take + ["}", "",
+           "void o2n_light()", "{"] + light + b + ["}", "", "void o2n_mesh_body()", "{"] + local + a + ["}", ""]
+    tail = text[body_end:]
+    m = re.match(r"(.*?\nvoid main\(\)\n\{\n)(.*)(\n\}\n?)$", tail, re.S)
+    if not m or re.search(r"\breturn\b", m[2]):
+        raise Refused("a main it does not know")
+    words = {"on1": LIGHT_1, "on2": LIGHT_2, "at": LIGHT_AT, "size": LIGHT_AT + 1, "n": 32 * n}
+    main = ["    uint o2n_step = o2n_mp[%(at)du];" % words, "    if (o2n_step == 0x%(on2)Xu)" % words, "    {",
+            "        uint o2n_i = gl_WorkGroupID.x * 32u + gl_LocalInvocationID.x;",
+            "        uint o2n_room = o2n_mp[%(size)du] / %(n)du * 32u;" % words,
+            "        o2n_lit = o2n_i < min(o2n_lr[3], o2n_room);",
+            "        if (o2n_lit)", "        {", "            o2n_take(o2n_i);", "        }", "    }", "    else", "    {",
+            m[2],
+            "    if (o2n_step == 0x%(on1)Xu)" % words, "    {",
+            "        uint o2n_m = unpackUint2x32(ballotARB(o2n_lit)).x;",
+            "        uint o2n_c = uint(bitCount(o2n_m));",
+            "        uint o2n_room = o2n_mp[%(size)du] / %(n)du * 32u;" % words,
+            "        if (gl_LocalInvocationID.x == 0u)", "        {",
+            "            uint o2n_b = 0u;", "            if (o2n_c != 0u)", "            {",
+            "                o2n_b = atomicAdd(o2n_lr[3], o2n_c);",
+            "                atomicMax(o2n_lr[0], (min(o2n_b + o2n_c, o2n_room) + 31u) / 32u);",
+            "            }", "            atomicAdd(o2n_lr[4], 1u);", "            o2n_lr[5] = o2n_room;", "            o2n_ln = o2n_b;", "        }",
+            "        memoryBarrierShared();", "        barrier();",
+            "        uint o2n_i = o2n_ln + uint(bitCount(o2n_m & ((1u << gl_LocalInvocationID.x) - 1u)));",
+            "        if (o2n_lit && o2n_i < o2n_room)", "        {", "            o2n_note(o2n_i);", "            o2n_lit = false;",
+            "        }", "    }", "    }", "    if (o2n_lit)", "    {", "        o2n_light();", "    }"]
+    return head + "\n".join(glob + fns) + m[1] + "\n".join(main) + m[3], {"live words": n}
+
+
+def skip_hidden(text, own, position=(0, 1, 2, 3), light=False):
     """(the shader with its body cut in two, {facts}), or a Refused. text: a whole direct-output shader
     (o2n_mesh.wrap_direct); own: module docstring; position: the words of a vertex its clip position is in."""
     m = re.search(r"^void o2n_mesh_body\(\)\n?\s*\{\n(.*?)^\}\n", text, re.M | re.S)
@@ -390,6 +480,21 @@ def skip_hidden(text, own, position=(0, 1, 2, 3)):
         mid += ["        o2n_mv[o2n_o%d + %du] = o2n_see ? o2n_q%d[%d] : %s;" % (j, position[k], j, k, "0x3F800000u" if k == 3 else "0x40000000u")
                 for k in range(4)]
         mid.append("    }")
+    if light:
+        one = q + start + pre + a + mid + ["    o2n_lit = o2n_see;"]
+        for k, l in enumerate(one):
+            if l.startswith("    bool o2n_see = "):
+                break
+        else:
+            raise Refused("no line that says what is seen")
+        new = head + TEST + extra
+        out, more = light_step(new + text[m.end():], len(new), len(new), decls, one, b, names)
+        load = re.compile(r"\bLoad\w*\(|\bo2nGlobal\w*\(")
+        facts = {"vertices": nv, "loads before": len(load.findall("\n".join(pre + a))),
+                 "loads skipped": len(load.findall("\n".join(b))), "lines before": len(pre) + len(a),
+                 "lines skipped": len(b)}
+        facts.update(more)
+        return out, facts
     body = "\n".join(["    " + d for d in decls] + q + start + pre + a + mid + ["    if (o2n_see)", "    {"] + b + ["    }"])
     load = re.compile(r"\bLoad\w*\(|\bo2nGlobal\w*\(")
     facts = {"vertices": nv, "loads before": len(load.findall("\n".join(pre + a))), "loads skipped": len(load.findall("\n".join(b))),

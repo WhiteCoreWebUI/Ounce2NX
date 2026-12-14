@@ -162,6 +162,8 @@ class Hidden(unittest.TestCase):
         self.assertEqual(int(re.search(r'#define MH_ON (0x\w+)u',c)[1],16),oh.HIDDEN_ON)
         self.assertEqual(int(re.search(r'#define MH_WORDS (\d+)u',c)[1]),12)
         words=dict(re.findall(r'    w\[(\d)\] = (.+);\n',c[c.index('static bool mh_draw('):c.index('static void mh_window_log(')]))
+        for name,v in (('ML_AT',oh.LIGHT_AT),('ML_SB',oh.SB_LIGHT),('ML_STEP1',oh.LIGHT_1),('ML_STEP2',oh.LIGHT_2)):
+            self.assertEqual(int(re.search(r'#define %s (\w+?)u\b'%name,c)[1],0),v)
         self.assertEqual(words,{'0':'MH_ON','1':'(uint32_t)a','2':'(uint32_t)(a >> 32)','3':'d->pitch','4':'vw','5':'vh'})
 
     def test_zeldas_list_and_its_profile_name_the_same_shaders(self):

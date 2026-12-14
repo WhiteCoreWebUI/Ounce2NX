@@ -1630,6 +1630,16 @@ def ini_text(profile):
         info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
                         for i in range(0, len(mbkeys), 4))
         print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb, len(mbkeys)))
+    for at, v in read_key_lines(profile, "tex_bind_convert"):
+        if v not in ("on", "off"):
+            die("%s: tex_bind_convert must be on or off" % at)
+        info += "tex_bind_convert = %s\n" % v
+        print("game.ini: tex_bind_convert = %s" % v)
+    for at, v in read_key_lines(profile, "gpu_mesh_light"):
+        if v not in ("on", "off"):
+            die("%s: gpu_mesh_light must be on or off" % at)
+        info += "gpu_mesh_light = %s\n" % v
+        print("game.ini: gpu_mesh_light = %s" % v)
     mh, mhkeys = read_mesh_hidden(profile)
     if mh:
         info += "# Whether the listed mesh shaders leave out the light of vertices no pixel shows\n"

@@ -33,8 +33,8 @@ tested build is EVT177 (2026-12-14).
   is a steady 20 fps on battery, then 30.
 - **Memory:** since EVT173 the game drops the scenes it has left. A long run
   through two temples, with a warp by ocarina, ended with memory to spare.
-- **Does not work yet:** the Sacred Forest Meadow is slow, and leaves were
-  missing there (EVT177 has a fix, its picture is not confirmed yet). The Temple of
+- **Does not work yet:** the Sacred Forest Meadow is slow, and its picture
+  still has defects (EVT178 works on both, not tested yet). The Temple of
   Time stopped for up to 2.6 s at times (EVT175 has a fix, not tried there yet).
   A texture flickers now and then.
 - **By hand:** the desktop app does not make all of its files yet.
@@ -155,8 +155,9 @@ Nintendo. Game names belong to their owners.
   ([16b96f3](https://github.com/ad3333m/Ounce2NX/commit/16b96f3158c602ce0ab0befd54eb53b219cd1fc3))
 - [WhiteCoreWebUI](https://github.com/WhiteCoreWebUI): Zelda tests on
   another Switch 1 and findings used here: the check of depth-only mesh
-  shaders, the mesh shaders missing from the pack, and packing at a higher
-  priority when memory is short
+  shaders, the mesh shaders missing from the pack, packing at a higher
+  priority when memory is short, and the textures left in the Switch 2's
+  byte order when the game fills them without a flush (EVT178)
   ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)); and
   memory brought in for a thread that faults inside a preemption-free
   section, outside the exception, and packed memory moved to a file on the

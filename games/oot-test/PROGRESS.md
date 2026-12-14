@@ -2094,4 +2094,22 @@ for some 3,700 frames. The log has no GPU error and no failed memory request.
   go through the light.
 - The meadow is lighter than in EVT176 (83 ms), but part of that may be the view:
   the timed frames had fewer plants.
-- The log does not show whether the leaves are whole now.
+- The player says the leaves are about 90% better, with defects left, and that the
+  meadow is still very slow.
+
+### EVT178 (12-14)
+
+**Change.** For the meadow again: textures in the wrong byte order, and the light
+of the plants. The card gets a new fix pack, with the same six mesh shaders rebuilt.
+- The two consoles store textures in a slightly different byte order. The runtime
+  puts a texture right when the game sets it up or reports new data. The game also
+  fills some textures later and reports nothing: those stayed in the Switch 2's
+  order. Now they are put right when a draw binds them (`tex_bind_convert`).
+  [WhiteCoreWebUI](https://github.com/WhiteCoreWebUI) found this in the forest's
+  ground and told us in the fork's issue 1; the code here is our own.
+- The GPU runs 32 threads together, so one visible leaf made 31 others wait for its
+  light. The six shaders now only note the visible leaves, and a second dispatch
+  works out the light of those alone (`gpu_mesh_light`). On a PC the old and new
+  shaders gave the same vertices for every leaf that can show.
+
+**Result.** Not tested yet.

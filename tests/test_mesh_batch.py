@@ -59,6 +59,8 @@ def small(text):
     text=swap(text,'#define RING_SLICE (256u << 10)','#define RING_SLICE (12u << 10)')
     text=swap(text,'#define RING_SLICES 64','#define RING_SLICES 12')
     text=swap(text,'#define MB_TAIL (16u << 10)','#define MB_TAIL (4u << 10)')
+    text=swap(text,'#define ML_BYTES (6u << 20)','#define ML_BYTES (300u << 10)')
+    text=swap(text,'#define ML_DRAW (2u << 20)','#define ML_DRAW (100u << 10)')
     return swap(text,'#define MB_DRAWS_MAX 64u','#define MB_DRAWS_MAX 11u')
 
 
@@ -107,6 +109,17 @@ FAULTS={
         ('        shader_inval(q->cb, DkBarrier_Full, 0);\n        rcw_clear((uint32_t)(q - g_nvn.queues));\n        d->w','        d->w'),
     'the copy outlives its render target':
         ('    case OP_RENDER_TARGETS:\n    case OP_CLEAR_DS:\n    case OP_CLEAR_TEX:','    case OP_CLEAR_DS:\n    case OP_CLEAR_TEX:'),
+    'no wait between the mesh workgroups and their light step':
+        ('mb_wait(b->cb[MB_MESH], DkBarrier_Full, false);',''),
+    'a wait for idle only before the light step (the command front end reads its arguments)':
+        ('mb_wait(b->cb[MB_MESH], DkBarrier_Full, false);','mb_wait(b->cb[MB_MESH], DkBarrier_Primitives, false);'),
+    'no wait after the light step':
+        ('mb_wait(b->cb[MB_LIGHT], DkBarrier_Primitives, false);',''),
+    'no wait before the light step of a draw that runs alone':
+        ('            shader_inval(cb, DkBarrier_Full, 0);\n            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);',
+         '            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);'),
+    'the notes come round inside a batch':
+        ('    if (m->used + skip + size > ML_BYTES) {','    if (false) {'),
     'the mesh ring comes round inside a batch':
         ('            } else if (q->mesh_off + size > MESH_RING) {\n                mb_close(q, MB_WHY_ROOM);',
          '            } else if (q->mesh_off + size > MESH_RING) {\n                q->mesh_off = 0;'),

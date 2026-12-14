@@ -2,6 +2,7 @@
 
 usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
                         [--direct-task] [--fast] [--flat-raw] [--skip-hidden=<list>]
+                        [--light-step]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -32,6 +33,8 @@ lets several be on their way at once. These need a runtime whose table has the c
 --skip-hidden=<list>: the mesh shaders of the list ("<key> own" or "<key> tri" a line, # comments) leave
 out the attributes of vertices no pixel of the depth buffer shows, where the runtime's gpu_mesh_hidden
 asks for it (o2n_hidden.py, which tells the two forms apart). Needs --direct-out.
+--light-step: the shaders of --skip-hidden can also leave those attributes to a second dispatch, with only
+the vertices that are seen in it (o2n_hidden.py light_step), where the runtime's gpu_mesh_light asks for it.
 """
 import concurrent.futures as cf
 import json
@@ -59,7 +62,8 @@ def vs_meta(key):
     return {"key": key, "stage": "vs", "cbufs": [], "sbufs": [], "textures": [], "images": []}
 
 
-def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False, hidden=None):
+def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False, hidden=None,
+          light=False):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -85,7 +89,7 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
         pos = [n for n, (a, _c) in enumerate(i["vertex"]) if a is None]
         if len(pos) != 4 or i["threads"] != om.BLOCK or i["verts"] != 3:
             raise ValueError("--skip-hidden: not triangles of whole positions from %d threads" % om.BLOCK)
-        text, facts = oh.skip_hidden(text, hidden[k] == "own", tuple(pos))
+        text, facts = oh.skip_hidden(text, hidden[k] == "own", tuple(pos), light)
         print("%s: %d of %d loads only for vertices that may be seen" % (
             k, facts["loads skipped"], facts["loads skipped"] + facts["loads before"]))
     compile_one(uam, out, k, text, "comp", fast)
@@ -117,13 +121,13 @@ def hidden_list(path):
 
 
 def main():
-    names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw")
+    names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw", "--light-step")
     args = [a for a in sys.argv[1:] if a not in names and not a.startswith("--skip-hidden=")]
     hidden = {}
     for a in sys.argv[1:]:
         if a.startswith("--skip-hidden="):
             hidden.update(hidden_list(a.split("=", 1)[1]))
-    indexed, direct, direct_task, fast, flat = (a in sys.argv[1:] for a in names)
+    indexed, direct, direct_task, fast, flat, light = (a in sys.argv[1:] for a in names)
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
@@ -132,7 +136,7 @@ def main():
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat,
-                                     hidden)) for j in jobs]
+                                     hidden, light)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()

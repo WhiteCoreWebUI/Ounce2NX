@@ -15,7 +15,7 @@ with another build were last measured in that one.
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
-| Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 has a fix, its picture is not confirmed yet |
+| Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 brought most of them back, with defects left. EVT178 also corrects textures there, not tested yet |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
 | Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
@@ -45,8 +45,8 @@ play is smooth.
   compute effects and the GPU's idle time between two frames come next. EVT176
   shortens that time, not measured there yet.
 - Speed in the Sacred Forest Meadow: the light of the plants. EVT177 leaves out
-  that of hidden leaves, which helped one of six shaders. The light itself has
-  to get cheaper.
+  that of hidden leaves, which helped one of six shaders. EVT178 works out the
+  light of the visible leaves alone, in a step of its own, not tested yet.
 - Stops in the Temple of Time: the runtime wrote packed memory to the SD card
   the game reads from. EVT175 no longer does that in play.
 - Loading in play: new shaders, textures and memory blocks hold the graphics

@@ -7031,7 +7031,7 @@ static inline void list_ents(NvnQueueHost *q, uint32_t n)
  * shader back, with all bindings due, in the queue's own.
  * Service thread; one queue's submit is replayed at a time, and each list's
  * end closes the batch, so at most one is open (g_mb_cur). */
-enum { MB_PUSH, MB_TASK, MB_MESH, MB_CHECK, MB_BUFS };
+enum { MB_PUSH, MB_TASK, MB_MESH, MB_LIGHT, MB_CHECK, MB_BUFS };
 #define MB_DRAWS_MAX 64u /* mesh draws a batch; deko3d holds 128 compute jobs a queue */
 #define MB_PEND 128u     /* finished lists that wait for the open list's end */
 #define MB_PEND_BATCH (MB_BUFS + 1u)
@@ -7062,6 +7062,7 @@ typedef struct {
     uint32_t in_list[MB_BUFS]; /* the list (n_list) each buffer's command memory is of */
     uint32_t n_list;           /* lists begun on the queue */
     bool open, failed;
+    bool lights; /* it has light steps (gpu_mesh_light) */
     bool tasks, checks; /* the batch has task dispatches, primitive checks */
     bool blind;         /* a full wait among its draws forgot the counters reported since */
     bool code;          /* shader code was uploaded since the queue's last full invalidation */
@@ -7082,7 +7083,7 @@ static bool mb_steps(DkCmdBuf cb)
 {
     const MeshBatch *b = g_mb_cur;
     return b && (cb == b->cb[MB_PUSH] || cb == b->cb[MB_TASK] || cb == b->cb[MB_MESH] ||
-                 cb == b->cb[MB_CHECK]);
+                 cb == b->cb[MB_LIGHT] || cb == b->cb[MB_CHECK]);
 }
 
 static inline bool mb_open_on(const NvnQueueHost *q)
@@ -7676,6 +7677,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags, uint32_t game_cmd)
 static void bw_forget(void);
 static void mb_fini(const NvnQueueHost *q);
 static void mh_fini(const NvnQueueHost *q);
+static void ml_fini(const NvnQueueHost *q);
 static uint32_t queue_fini(uint32_t slot)
 {
     NvnQueueHost *q = &g_nvn.queues[slot - 1];
@@ -7708,6 +7710,7 @@ static uint32_t queue_fini(uint32_t slot)
     r->spilling = false;
     mb_fini(q);
     mh_fini(q);
+    ml_fini(q);
     if (q->mesh_mem) {
         dkMemBlockDestroy(q->mesh_mem);
         q->mesh_mem = NULL;
@@ -8369,17 +8372,6 @@ static void bind_sbuf(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkB
     }
     dkCmdBufBindStorageBuffers(cb, st, b, &e, 1);
     g_bc_calls++;
-}
-
-/* o2n-local: the texture behind a handle a command binds gets its Switch 2
-   tiled data converted if the game wrote it without a flush (nvn.c raw_use;
-   the terrain of Hyrule Field). */
-static void raw_use_handle(uint64_t handle)
-{
-    const NvnRegEntry *e = nvn_reg_find(false, (uint32_t)(handle & 0xFFFFFu));
-    if (e) {
-        o2n_nvn_raw_use(e->slot, g_presents_seen);
-    }
 }
 
 static void bind_tex(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkResHandle h,
@@ -11916,6 +11908,155 @@ static const char *const k_mb_alone[MB_ALONE_N] = {"batches off", "indirect", "n
                                                    "read back", "no room or no table"};
 static uint64_t g_mb_alone[MB_ALONE_N];
 
+/* gpu_mesh_light (o2n/config.h): whether it is on, and each queue's buffer:
+   ML_HEADS headers of ML_HEAD bytes (the second step's dispatch arguments and
+   what the log counts), then the notes of the vertices that are seen
+   (tools/shaders/o2n_hidden.py light_step). off: where the next draw's notes
+   go; used: the bytes taken since the GPU last waited for the steps that read
+   them. */
+static bool g_ml_on;
+#define ML_AT 28u /* o2n_hidden.py LIGHT_AT: its words in a draw's parameters */
+#define ML_WORDS 3u
+#define ML_STEP1 0x4C475431u /* o2n_hidden.py LIGHT_1, LIGHT_2 */
+#define ML_STEP2 0x4C475432u
+#define ML_SB 10u            /* o2n_hidden.py SB_LIGHT */
+#define ML_HEADS 256u
+#define ML_HEAD 0x100u
+#define ML_BYTES (6u << 20)
+#define ML_DRAW (2u << 20)   /* the most notes of one draw */
+#define ML_LEAST (32u << 10)
+#define ML_GROUP (32u * 56u * 4u) /* a workgroup's, 56 words a thread */
+typedef struct {
+    DkMemBlock mem;
+    uint32_t off, used, head;
+    bool failed;
+    uint64_t key[ML_HEADS]; /* the mesh shader of each header's draw */
+} MlBuf;
+static MlBuf g_ml[NVN_MAX_QUEUES];
+/* Since the last frame pacing summary: draws with their light in a step of
+   its own, and those that found no room for notes. */
+static uint64_t g_ml_draws, g_ml_room;
+
+void o2n_nvn_set_mesh_light(bool on)
+{
+    g_ml_on = on;
+}
+
+/* The light step of a draw of n mesh workgroups that leaves out hidden
+   vertices: w gets the first step's ML_WORDS parameter words, *lb what both
+   steps bind at ML_SB; its first bytes are the second one's dispatch
+   arguments. False: the mesh shader works the light out itself. Its header is
+   written by the CPU, as a parameter block is (mesh_params), in a slot whose
+   last draw was ML_HEADS draws ago. */
+static bool ml_take(NvnQueueHost *q, const NvnShader *ms, uint32_t n, uint32_t *w, DkBufExtents *lb)
+{
+    MlBuf *m = &g_ml[q - g_nvn.queues];
+    if (!g_ml_on || m->failed) {
+        return false;
+    }
+    if (!m->mem) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, ML_HEADS * ML_HEAD + ML_BYTES);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        m->mem = memblock_create(&mm);
+        if (!m->mem) {
+            m->failed = true;
+            O2N_ERR("NVN: no memory for the light steps of mesh draws: their light is not put off "
+                    "(gpu_mesh_light)");
+            return false;
+        }
+        memset(dkMemBlockGetCpuAddr(m->mem), 0, ML_HEADS * ML_HEAD);
+        O2N_INFO("NVN: gpu_mesh_light: queue %u: %u MiB for the vertices that are seen, first for "
+                 "mesh shader %016lx, at present %lu",
+                 (unsigned)(q - g_nvn.queues) + 1, ML_BYTES >> 20, (unsigned long)ms->key,
+                 (unsigned long)g_presents_seen);
+    }
+    const uint32_t size = n < ML_DRAW / ML_GROUP ? n * ML_GROUP : ML_DRAW;
+    const bool round = m->off + size > ML_BYTES; /* from its start; off may be its end */
+    const uint32_t skip = round ? ML_BYTES - m->off : 0u;
+    if (m->used + skip + size > ML_BYTES) {
+        g_ml_room++;
+        return false;
+    }
+    m->off = round ? 0u : m->off;
+    m->used += skip + size;
+    const uint32_t slot = m->head++ % ML_HEADS, at = slot * ML_HEAD;
+    const uint32_t head[8] = {1, 1, 1};
+    memcpy((uint8_t *)dkMemBlockGetCpuAddr(m->mem) + at, head, sizeof(head));
+    m->key[slot] = ms->key;
+    w[0] = ML_STEP1;
+    w[1] = size / 4u;
+    w[2] = (ML_HEADS * ML_HEAD - at + m->off) / 4u;
+    *lb = (DkBufExtents){dkMemBlockGetGpuAddr(m->mem) + at, w[2] * 4u + size};
+    m->off += size;
+    g_ml_draws++;
+    return true;
+}
+
+/* The second step's parameter block: the first's light words. */
+static DkGpuAddr ml_second(DkCmdBuf cb, const uint32_t *w)
+{
+    uint32_t p[ML_AT + ML_WORDS] = {0};
+    p[ML_AT] = ML_STEP2;
+    p[ML_AT + 1u] = w[1];
+    p[ML_AT + 2u] = w[2];
+    return mesh_params(cb, p, ML_AT + ML_WORDS);
+}
+
+static void ml_window_log(uint64_t frames)
+{
+    if (!frames || (!g_ml_draws && !g_ml_room)) {
+        return;
+    }
+    O2N_INFO("frame pacing: gpu_mesh_light: %lu mesh draws with their light in a step of its own, %lu "
+             "without room for one",
+             (unsigned long)g_ml_draws, (unsigned long)g_ml_room);
+    g_ml_draws = g_ml_room = 0;
+    /* What the headers hold of the last ML_HEADS draws, by mesh shader. */
+    static bool done[ML_HEADS];
+    for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
+        const MlBuf *m = &g_ml[qi];
+        if (!m->mem) {
+            continue;
+        }
+        const uint8_t *cpu = dkMemBlockGetCpuAddr(m->mem);
+        memset(done, 0, sizeof(done));
+        for (uint32_t i = 0; i < ML_HEADS; i++) {
+            uint64_t draws = 0, seen = 0, groups = 0, over = 0;
+            for (uint32_t k = i; !done[i] && m->key[i] && k < ML_HEADS; k++) {
+                uint32_t h[8];
+                if (m->key[k] != m->key[i]) {
+                    continue;
+                }
+                done[k] = k != i;
+                memcpy(h, cpu + k * ML_HEAD, sizeof(h));
+                if (h[4] && h[3] <= h[4] * 32u) {
+                    draws++;
+                    seen += h[3];
+                    groups += h[4];
+                    over += h[3] > h[5] ? h[3] - h[5] : 0u;
+                }
+            }
+            if (draws) {
+                O2N_INFO("frame pacing:   mesh %016lx: in its last %lu draws %lu of %lu threads (%lu%%) "
+                         "had a vertex that is seen, %lu past the room for notes",
+                         (unsigned long)m->key[i], (unsigned long)draws, (unsigned long)seen,
+                         (unsigned long)groups * 32u, (unsigned long)(seen * 100u / (groups * 32u)),
+                         (unsigned long)over);
+            }
+        }
+    }
+}
+
+static void ml_fini(const NvnQueueHost *q)
+{
+    MlBuf *m = &g_ml[q - g_nvn.queues];
+    if (m->mem) {
+        dkMemBlockDestroy(m->mem);
+    }
+    memset(m, 0, sizeof(*m));
+}
+
 static void mb_fini(const NvnQueueHost *q)
 {
     MeshBatch *b = &g_mb[q - g_nvn.queues];
@@ -11987,7 +12128,8 @@ static bool mb_open(NvnQueueHost *q)
     rcw_clear(qi);
     q->mesh_off = 0;
     b->open = true;
-    b->tasks = b->checks = b->blind = false;
+    b->tasks = b->checks = b->blind = b->lights = false;
+    g_ml[qi].used = 0; /* the notes of the draws before are read */
     b->draws = 0;
     b->code = q->code_gen != g_code_gen;
     b->code_gen = g_code_gen;
@@ -12025,9 +12167,18 @@ static void mb_close(NvnQueueHost *q, uint32_t why)
         tt_mark(b->cb[MB_TASK], b->slot, 1);
         mb_pend(b, dkCmdBufFinishList(b->cb[MB_TASK]));
     }
-    mb_wait(b->cb[MB_MESH], DkBarrier_Primitives, false);
-    tt_mark(b->cb[MB_MESH], b->slot, 3);
-    mb_pend(b, dkCmdBufFinishList(b->cb[MB_MESH]));
+    if (b->lights) {
+        /* The mesh workgroups wrote the light steps' arguments, too. */
+        mb_wait(b->cb[MB_MESH], DkBarrier_Full, false);
+        mb_pend(b, dkCmdBufFinishList(b->cb[MB_MESH]));
+        mb_wait(b->cb[MB_LIGHT], DkBarrier_Primitives, false);
+        tt_mark(b->cb[MB_LIGHT], b->slot, 3);
+        mb_pend(b, dkCmdBufFinishList(b->cb[MB_LIGHT]));
+    } else {
+        mb_wait(b->cb[MB_MESH], DkBarrier_Primitives, false);
+        tt_mark(b->cb[MB_MESH], b->slot, 3);
+        mb_pend(b, dkCmdBufFinishList(b->cb[MB_MESH]));
+    }
     if (b->checks) {
         mb_wait(b->cb[MB_CHECK], DkBarrier_Primitives, false);
         tt_mark(b->cb[MB_CHECK], b->slot, 4);
@@ -12448,7 +12599,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         const DkGpuAddr tb = out + osz;
         DkCmdBuf mc = mb_buf(q, MB_MESH);
         /* The parameter blocks (o2n_mesh.py; mesh_draw has the same). */
-        uint32_t w[MH_AT + MH_WORDS] = {ts ? 0u : r->first + done, pv, ts ? n : cap, ts ? 0u : n};
+        uint32_t w[ML_AT + ML_WORDS] = {ts ? 0u : r->first + done, pv, ts ? n : cap, ts ? 0u : n};
         w[7] = indexed ? 1u : 0u;
         w[13] = tpw;
         w[14] = tn;
@@ -12459,7 +12610,9 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         if (hidden) {
             memcpy(&w[MH_AT], hidden, MH_WORDS * 4u);
         }
-        const DkGpuAddr par = mesh_params(mc, w, MH_AT + MH_WORDS);
+        DkBufExtents blight;
+        const bool light = hidden && ml_take(q, ms, n, &w[ML_AT], &blight);
+        const DkGpuAddr par = mesh_params(mc, w, ML_AT + ML_WORDS);
         DkBufExtents bpar = {par, MESH_PAR}, bvtx = {out, n * vper}, bidx = {out + vsz, n * iper};
         DkBufExtents bpay = {tb, tn * tpw * 4u}, bmap = {tb + psz, n * 8u};
         const uint32_t td = tt_take();
@@ -12481,7 +12634,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         }
         uint32_t ents = ts ? 2u * LIST_ENTS_DISPATCH + LIST_ENTS_INDIRECT + LIST_ENTS_DRAW_INDIRECT
                            : LIST_ENTS_DISPATCH;
-        list_ents(q, ents);
+        list_ents(q, ents + (light ? LIST_ENTS_INDIRECT : 0u));
         if (ts) {
             DkCmdBuf pc = mb_buf(q, MB_PUSH), tc = mb_buf(q, MB_TASK);
             uint32_t tw[16] = {r->first + done, 1u, gate ? 0u : tn, tn, tn};
@@ -12538,9 +12691,28 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         if (ts) {
             DkBufExtents tb2[2] = {bpay, bmap};
             dkCmdBufBindStorageBuffers(mc, DkStage_Compute, MESH_SB_TPAY, tb2, 2);
+        }
+        if (light) {
+            dkCmdBufBindStorageBuffers(mc, DkStage_Compute, ML_SB, &blight, 1);
+        }
+        if (ts) {
             dkCmdBufDispatchComputeIndirect(mc, par + 16);
         } else {
             dkCmdBufDispatchCompute(mc, n, 1, 1);
+        }
+        if (light) {
+            /* gpu_mesh_light: the same shader for the vertices it noted. */
+            DkCmdBuf lc = mb_buf(q, MB_LIGHT);
+            const DkBufExtents bl = {ml_second(lc, &w[ML_AT]), MESH_PAR};
+            dkCmdBufBindShaders(lc, DkStageFlag_Compute, &msh, 1);
+            c0_cs_groups(ms, groups);
+            (void)emit_shader(lc, rs, ms, NVN_STAGE_TESS_EVALUATION, false, qi, &raw, &raw_tried);
+            dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_PARAM, &bl, 1);
+            dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_VTX, &bvtx, 1);
+            dkCmdBufBindStorageBuffers(lc, DkStage_Compute, MESH_SB_IDX, &bidx, 1);
+            dkCmdBufBindStorageBuffers(lc, DkStage_Compute, ML_SB, &blight, 1);
+            dkCmdBufDispatchComputeIndirect(lc, blight.addr);
+            b->lights = true;
         }
         if (g_mesh_cull &&
             mesh_cull(mb_buf(q, MB_CHECK), p, ms, par, ts != NULL, n, bvtx, bidx, indexed)) {
@@ -12837,8 +13009,11 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         if (r->ind) {
             ents += LIST_ENTS_DISPATCH;
         }
+        if (hidden) {
+            ents += LIST_ENTS_INDIRECT; /* its light step */
+        }
         list_ents(q, ents);
-        uint32_t w[MH_AT + MH_WORDS] = {gpu_n ? 0u : r->first + done, pv, cap, n};
+        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv, cap, n};
         if (hidden) {
             memcpy(&w[MH_AT], hidden, MH_WORDS * 4u);
         }
@@ -12855,7 +13030,11 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             w[8] = 0u;
             w[9] = 1u;
         }
-        DkGpuAddr par = mesh_params(cb, w, MH_AT + MH_WORDS);
+        DkBufExtents blight;
+        g_ml[qi].used = 0; /* the wait after the steps before (below, mb_close) */
+        const bool light = hidden && ml_take(q, ms, n, &w[ML_AT], &blight);
+        DkGpuAddr par = mesh_params(cb, w, ML_AT + ML_WORDS);
+        DkBufExtents blpar = {light ? ml_second(cb, &w[ML_AT]) : 0, MESH_PAR};
         uint32_t vsz = (n * vper + 0xFFu) & ~0xFFu;
         /* The outputs and the task shader's payloads and map are one piece
            of the ring. Taken apart, the outputs could end the ring and the
@@ -13031,10 +13210,21 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             DkBufExtents tb2[2] = {bpay, bmap};
             dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_TPAY, tb2, 2);
         }
+        if (light) {
+            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, ML_SB, &blight, 1);
+        }
         if (gpu_n) {
             dkCmdBufDispatchComputeIndirect(cb, par + 16);
         } else {
             dkCmdBufDispatchCompute(cb, n, 1, 1);
+        }
+        if (light) {
+            /* gpu_mesh_light: the same shader for the vertices it noted, as
+               many workgroups as it wrote into the header: a full barrier, as
+               the command front end reads that. */
+            shader_inval(cb, DkBarrier_Full, 0);
+            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);
+            dkCmdBufDispatchComputeIndirect(cb, blight.addr);
         }
         /* The draw reads the mesh workgroups' vertices and indices from its
            vertex shader, and its indirect arguments were written by meshfix
@@ -21874,6 +22064,29 @@ static __attribute__((noinline)) void rec_extras(NvnQueueHost *q, uint32_t rx, u
     }
 }
 
+/* tex_bind_convert: a command binds the texture of handle h. Data the game left
+   in it in the Switch 2's order is converted now, before the GPU gets the
+   command; what the GPU's caches hold of it goes. An image binding is a write
+   by the GPU: its texture is no candidate any more. */
+static inline void raw_bind(NvnQueueHost *q, uint64_t h, bool image)
+{
+    if (!g_nvn_raw_bind) {
+        return;
+    }
+    uint32_t id = (uint32_t)(h & 0xFFFFFu);
+    const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+    NvnTexHost *t = e ? nvn_tex_host(e->slot) : NULL;
+    uint8_t raw = t ? __atomic_load_n(&t->raw, __ATOMIC_RELAXED) : NVN_RAW_NO;
+    if (raw == NVN_RAW_NO || raw == NVN_RAW_INIT) {
+        return;
+    }
+    if (image) {
+        o2n_nvn_raw_image(e->slot, t);
+    } else if (raw == NVN_RAW_WAITS && o2n_nvn_raw_bound(e->slot, t, g_presents_seen)) {
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
+}
+
 /* Inlined into the walk's loop (replay_list): the prologue and the call
    come once a list, not once a record. */
 static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t op,
@@ -22231,11 +22444,11 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_TEXTURE:
     case OP_IMAGE: {
         const RecHandle *r = pl;
+        raw_bind(q, r->handle, op == OP_IMAGE);
         if (r->stage < NVN_STAGES) {
             if (op == OP_TEXTURE && r->slot < 32) {
                 rs->tex[r->stage][r->slot] = r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_TEX + 8 * r->slot);
-                raw_use_handle(r->handle); /* o2n-local */
             } else if (op == OP_IMAGE && r->slot < 8) {
                 rs->img[r->stage][r->slot] = r->handle;
                 c2_touch(rs, r->stage, O2N_PACK_C2_IMG + 8 * r->slot);
@@ -22249,8 +22462,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecHandle *r = pl;
         if (r->stage < NVN_STAGES && r->slot < O2N_PACK_C2_SEP_SLOTS) {
             if (op == OP_SEP_TEXTURE) {
+                raw_bind(q, r->handle, false);
                 rs->septex[r->stage][r->slot] = (uint32_t)r->handle;
-                raw_use_handle(r->handle); /* o2n-local */
                 c2_touch(rs, r->stage, O2N_PACK_C2_SEPTEX + 8 * r->slot);
             } else {
                 rs->sepsamp[r->stage][r->slot] = (uint32_t)r->handle;
@@ -27447,6 +27660,7 @@ static void fp_window_log(void)
     }
     mb_window_log(n);
     mh_window_log(n);
+    ml_window_log(n);
     if (g_vpw.frames) {
         O2N_INFO("frame pacing: scene size (each frame's viewport with the most draws on render "
                  "targets with colour and depth, at least 320 wide) in %u frames: smallest %ux%u, largest %ux%u, last %ux%u",

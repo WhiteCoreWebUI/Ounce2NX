@@ -1760,6 +1760,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "shader keys (%u at most)",
              O2N_GAME_INFO_NAME, gi->mesh_batch_bad_line, O2N_MESH_BATCH_TASKS_MAX);
     }
+    if (gi->tex_bind_bad_line) {
+        FAIL("%s line %u: tex_bind_convert must be on or off", O2N_GAME_INFO_NAME,
+             gi->tex_bind_bad_line);
+    }
+    if (gi->mesh_light_bad_line) {
+        FAIL("%s line %u: gpu_mesh_light must be on or off", O2N_GAME_INFO_NAME,
+             gi->mesh_light_bad_line);
+    }
     if (gi->mesh_hidden_bad_line) {
         FAIL("%s line %u: gpu_mesh_hidden must be off, on or alternate, gpu_mesh_hidden_shaders "
              "16-digit shader keys (%u at most)",
@@ -2572,7 +2580,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->mesh_batch == O2N_MESH_BATCH_ON ? "on" : "alternate", gi->mesh_batch_ntasks,
                  gi->mesh_task_args ? "" : "; task-fed ones run alone without gpu_mesh_task_args");
     }
+    o2n_nvn_raw_on(gi->tex_bind);
+    if (gi->tex_bind) {
+        O2N_INFO("%s: textures the game writes and never flushes are converted when a command "
+                 "binds them (tex_bind_convert on)", O2N_GAME_INFO_NAME);
+    }
     o2n_nvn_set_mesh_hidden(gi->mesh_hidden, gi->mesh_hidden_keys, gi->mesh_hidden_n);
+    o2n_nvn_set_mesh_light(gi->mesh_light);
+    if (gi->mesh_light) {
+        O2N_INFO("%s: those mesh shaders work out the light of seen vertices in a dispatch of its own "
+                 "(gpu_mesh_light on)", O2N_GAME_INFO_NAME);
+    }
     if (gi->mesh_hidden != O2N_MESH_HIDDEN_OFF) {
         O2N_INFO("%s: %u mesh shaders leave out the light of vertices that no pixel shows, in draws "
                  "that test for equal depth%s (gpu_mesh_hidden %s)",

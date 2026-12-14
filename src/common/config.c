@@ -1343,6 +1343,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 !gi->mesh_batch_bad_line) {
                 gi->mesh_batch_bad_line = lineno;
             }
+        } else if (strcmp(key, "tex_bind_convert") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->tex_bind = val[1] == 'n';
+            } else if (!gi->tex_bind_bad_line) {
+                gi->tex_bind_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_mesh_hidden") == 0) {
             static const char *const k_mh[] = {"off", "on", "alternate"}; /* O2N_MESH_HIDDEN_* */
             int i2 = lookup(val, k_mh, 3);
@@ -1350,6 +1356,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mesh_hidden = (uint32_t)i2;
             } else if (!gi->mesh_hidden_bad_line) {
                 gi->mesh_hidden_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_light") == 0) {
+            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
+                gi->mesh_light = val[1] == 'n';
+            } else if (!gi->mesh_light_bad_line) {
+                gi->mesh_light_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_mesh_hidden_shaders") == 0) {
             if (!o2n_bisect_add_keys(val, gi->mesh_hidden_keys, &gi->mesh_hidden_n,

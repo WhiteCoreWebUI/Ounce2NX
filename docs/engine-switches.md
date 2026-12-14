@@ -61,6 +61,8 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 | `gpu_mesh_batch_tasks` | shader keys, 32 at most | The task shaders that launch at most one mesh workgroup a thread. Their batched draws take that much of the mesh ring, others half of it. The log names a listed one that launches more. |
 | `gpu_mesh_hidden` | `off`, `on`, `alternate` | The listed mesh shaders work out light and texture coordinates only for vertices of triangles that may show a pixel, in draws that test for equal depth and write none. The runtime copies the depth buffer once for them; a hidden vertex goes outside the screen. Needs a pack with those shaders built by `o2n_meshbuild.py --skip-hidden=<list>`; others ignore it. The log counts the draws and the copies (EVT177). |
 | `gpu_mesh_hidden_shaders` | shader keys, 32 at most | The mesh shaders `gpu_mesh_hidden` is for. |
+| `gpu_mesh_light` | `off`, `on` | With `gpu_mesh_hidden`: its mesh shaders only note the vertices that are seen, and a second dispatch works out the light of those alone. The GPU runs 32 threads together, so in one step each group waits for its slowest. Needs a fix pack built with `o2n_meshbuild.py --light-step` (EVT178); **never turn it on with an older one**. |
+| `tex_bind_convert` | `off`, `on` | Textures the game writes itself after setting them up, and never reports with a flush, are put in the Switch 1's byte order when a command binds them. Without it their picture comes out in stripes (found by WhiteCoreWebUI in this port's forest, EVT178). |
 | `gpu_mesh_cull` | `off`, `on` | A small shader after each mesh dispatch drops primitives with a vertex at an all-zero or not finite position. The log counts them for each mesh shader. |
 
 ## Draws, clears and caches

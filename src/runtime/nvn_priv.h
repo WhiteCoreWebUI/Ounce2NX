@@ -506,7 +506,11 @@ typedef struct {
     uint32_t pool;
     uint32_t width, height;
     bool buffer;      /* NVN_TARGET_BUFFER: a deko3d buffer image (TIC 1D buffer) */
-    uint8_t raw;      /* a candidate for Switch 2 tiled CPU data (nvn.c raw_*) */
+    /* Switch 2 tiled CPU data (nvn.c raw_*): NVN_RAW_*, the candidate's place
+       in the list, and the last present at which raw_bound looked at it. */
+    uint8_t raw;
+    uint32_t raw_i;
+    uint32_t raw_seen;
     uint8_t tbuf_bpp; /* a texel buffer's bytes per texel (0: unknown) */
     /* ReadTexels on the CPU (nvn.c bl_cpu_read): 0 not checked yet, 1 read
        on the CPU with blocks of 1 << bl_tile_h GOBs, 2 GPU copies only;
@@ -1184,11 +1188,19 @@ void o2n_nvn_block_size(uint32_t format, uint32_t *bw, uint32_t *bh);
    arrived in CPU-inaccessible texture storage after nvnTextureInitialize
    (nvn.c). */
 void o2n_nvn_nocpu_sweep(void);
-/* o2n-local. Service thread, in the replay, when a command binds a texture:
-   Switch 2 tiled data the game wrote into its CPU-visible storage after
-   nvnTextureInitialize without a flush is converted, at most once a present
-   (nvn.c raw_use). */
-void o2n_nvn_raw_use(uint32_t slot, uint64_t present);
+#define NVN_RAW_NO 0u
+#define NVN_RAW_WAITS 1u /* a candidate: nothing converted it whole yet */
+#define NVN_RAW_INIT 2u  /* a candidate converted at its init */
+#define NVN_RAW_ALIAS 3u /* over a candidate's storage, which converts it */
+/* tex_bind_convert (nvn.c raw_bound). o2n_nvn_raw_on: boot, before the game.
+   o2n_nvn_raw_bound: service thread, a command of present n binds texture
+   slot (t its record); whether bytes were exchanged, which the GPU's caches
+   may hold as they were. o2n_nvn_raw_image: a command binds it as an image,
+   so the GPU writes it. */
+extern bool g_nvn_raw_bind;
+void o2n_nvn_raw_on(bool on);
+bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
+void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
 /* Service thread, pool_block of a finalized pool after its GPU blocks are
    gone: its converted ranges go back to the Switch 2's order (nvn.c). */
 void o2n_nvn_nocpu_pool_gone(uint32_t slot);

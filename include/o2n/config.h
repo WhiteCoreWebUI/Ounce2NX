@@ -688,6 +688,12 @@ typedef struct {
     uint32_t mesh_batch_ntasks;
     uint64_t mesh_batch_tasks[O2N_MESH_BATCH_TASKS_MAX];
     uint32_t mesh_batch_bad_line;
+    /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
+       texture after nvnTextureInitialize and never flushes is put in the X1's
+       order when a command binds the texture (nvn.c raw_bound). An invalid
+       value sets tex_bind_bad_line; the boot fails. */
+    bool tex_bind;
+    uint32_t tex_bind_bad_line;
     /* gpu_mesh_hidden = off | on | alternate (off, EVT177): the mesh shaders
        of gpu_mesh_hidden_shaders = <key> ... (more lines add to it,
        O2N_MESH_HIDDEN_MAX at most) work out their attributes only for
@@ -706,6 +712,15 @@ typedef struct {
     uint32_t mesh_hidden_n;
     uint64_t mesh_hidden_keys[O2N_MESH_HIDDEN_MAX];
     uint32_t mesh_hidden_bad_line;
+    /* gpu_mesh_light = off | on (off, EVT178): with gpu_mesh_hidden, its mesh
+       shaders only note the vertices that are seen and work out their light
+       in a second dispatch that has no others in it: the GPU runs 32 threads
+       together, and in one step each group waits for its slowest. Needs a pack
+       whose shaders were built with o2n_meshbuild.py --light-step too: on an
+       older one the second dispatch would run the whole shader again. An
+       invalid value sets mesh_light_bad_line; the boot fails. */
+    bool mesh_light;
+    uint32_t mesh_light_bad_line;
     /* game_mode = console | handheld (console, EVT166): what am's
        GetOperationMode and GetPerformanceMode answer the game. handheld:
        always handheld, also when docked, so the game keeps its lighter
