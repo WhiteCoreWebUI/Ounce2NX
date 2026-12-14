@@ -1789,6 +1789,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "off, memory_oom_wait seconds, 0 to 120",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
+    if (gi->memory_budget_bad_line) {
+        FAIL("%s line %u: memory_game_budget_mib must be MiB, 0 or 512 to 16384",
+             O2N_GAME_INFO_NAME, gi->memory_budget_bad_line);
+    }
     if (gi->shader_swap_bad_line) {
         FAIL("%s line %u: shader_swap must be '[@<option>] <key> <key> [note]' (an option "
              "declared above, two different keys of 16 hex digits, at most %u lines)",
@@ -2855,6 +2859,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             g_o2n_commit.oom_tries =
                 oom_wait_s * (uint32_t)(1000000000ull / O2N_COMMIT_OOM_WAIT_NS);
             g_o2n_commit.oom_aside = oom_wait_s || card_mib;
+            g_o2n_gate.own_budget = (uint64_t)gi->memory_budget_mib << 20;
+            O2N_INFO("%s: memory_game_budget_mib %u%s", O2N_GAME_INFO_NAME, gi->memory_budget_mib,
+                     gi->memory_budget_mib ? "" : " (the game is told all that looks free)");
             O2N_INFO("%s: memory_pack_card %u MiB, memory_pack_burst %s, memory_oom_wait %u s (%s)",
                      O2N_GAME_INFO_NAME, card_mib, gi->memory_pack_burst ? "on" : "off",
                      oom_wait_s,

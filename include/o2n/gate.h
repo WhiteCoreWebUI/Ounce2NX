@@ -97,6 +97,7 @@ typedef struct {
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
     uint64_t lazy_used22; /* UsedNonSystemMemorySize likewise */
+    uint64_t own_budget;  /* memory_game_budget_mib in bytes (o2n/membudget.h); 0: none */
 
     int svc_trace; /* O2nTraceMode */
     int ipc_trace; /* O2nTraceMode */
@@ -202,6 +203,8 @@ typedef struct {
     uint64_t oom_failed;   /* maps that still failed after those waits */
     uint32_t first_rc;     /* result of the first failed map */
     uint32_t pending;      /* a map failed and no map has succeeded since */
+    uint64_t told;         /* answers the budget lowered (o2n/membudget.h) */
+    uint64_t told_none;    /* those that said nothing is free */
 } O2nGatePhys;
 extern O2nGatePhys g_o2n_gate_phys;
 /* A status line about them (supervisor), when something changed since the

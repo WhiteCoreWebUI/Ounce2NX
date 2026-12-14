@@ -6,9 +6,9 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT171** (`0.1.121-evt171`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt171-12-14). Rows marked
-EVT167 were last measured in that build.
+Latest tested build: **EVT172** (`0.1.122-evt172`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt172-12-14). Rows marked
+with another build were last measured in that one.
 
 | What | State |
 |---|---|
@@ -18,8 +18,10 @@ EVT167 were last measured in that build.
 | Picture in play | Whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
-| Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps |
-| The slowest place so far, on battery | 64 to 85 ms a frame, mostly mesh draws |
+| Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
+| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws |
+| Most of the play, on the charger (GPU at 922 MHz) | 35 ms a frame at best, 28 fps |
+| Long play through several scenes | **Closes** when no memory is left (EVT172). EVT173 has a fix, not tested yet |
 | Doors between rooms | Work |
 | Warp with the ocarina | **Crashes** in its loading screen, with no memory free |
 | Single slow frames | The two with a save picture took 115 and 123 ms in EVT169 (0.2 to 0.8 s before). More saves have to confirm it |
@@ -35,13 +37,14 @@ play is smooth.
 
 ## What is left
 
-- Speed: in EVT171 the GPU is the limit, idle for only 1 to 5 ms a frame. The
-  mesh shaders mostly wait for memory. EVT172 makes them wait less. After that
-  come the pixel shaders of the colour pass.
+- Memory: the game kept the scenes it had left, as it was told that gigabytes
+  were free. EVT173 tells it of a budget (`memory_game_budget_mib = 2048`).
 - Memory for the warp: the next scene loads while the old one still stands.
   Packing memory to a file on the SD card is too slow for it, and the warp has
   to work right after the game starts. So less has to be in use: some 1.45 GiB
   lie in the GPU's memory pools, which cannot be packed.
+- Speed: the GPU is the limit. EVT172 made most of the heavy mesh shaders
+  cheaper. The pixel shaders of the colour pass come next.
 - The texture that flickers.
 
 ## How it runs on a Switch 1
@@ -98,6 +101,8 @@ The profile's keys, each with its reason, are in
 - `memory_pack_card = 1024`: needs 1 GiB free on the SD card, for
   `/switch/ounce2nx/memory-pack.bin`. With less, the file gets smaller, and
   below 64 MiB there is none.
+- `memory_game_budget_mib = 2048`: the game drops old scenes before the memory
+  is gone.
 - `game_mode = handheld`: the game's docked settings are too heavy.
 - `diagnostics = off`: with it on, the game stops at boot.
 

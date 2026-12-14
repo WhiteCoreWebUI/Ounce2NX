@@ -1523,6 +1523,9 @@ def ini_text(profile):
                            "MiB of a file on the SD card for packed memory, 0 for none"),
                           ("memory_oom_wait", 120,
                            "Seconds a thread waits for memory, 0 for 2 in the exception"),
+                          ("memory_game_budget_mib", 16384,
+                           "MiB the game may map itself before it is told none is free, "
+                           "0 for no budget"),
                           ("memory_backoff_ms", 60000,
                            "How long reclaim packing or service passes that found nothing stay off"),
                           ("gpu_map_headroom_mib", 1024,

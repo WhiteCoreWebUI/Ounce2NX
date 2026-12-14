@@ -822,6 +822,13 @@ typedef struct {
     uint32_t memory_pack_burst;
     uint32_t memory_oom_wait_s;
     uint32_t memory_warp_bad_line;
+    /* memory_game_budget_mib = <MiB>, 0 or 512..16384 (0, EVT173): the free
+       memory the game is told of is at most this less what it maps itself
+       (o2n/membudget.h), so that it drops what it no longer uses before the
+       real memory is gone. An invalid line sets memory_budget_bad_line; the
+       boot refuses. */
+    uint32_t memory_budget_mib;
+    uint32_t memory_budget_bad_line;
     /* gpu_max_anisotropy = [@<option>] 1 | 2 | 4 | 8 | 16: the most
        anisotropic filtering a sampler gets; 0 (no line): what the game asks
        for. A line with an option (declared above) holds only while that

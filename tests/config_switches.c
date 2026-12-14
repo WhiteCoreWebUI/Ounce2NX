@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "o2n/config.h"
+#include "o2n/membudget.h"
 
 static int g_fail;
 
@@ -66,7 +67,36 @@ int main(int argc, char **argv)
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
     CHECK(!gi->memory_warp_bad_line);
+    CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
     free(gi);
+
+    gi = load(dir, "memory_game_budget_mib = 512\n"
+                   "memory_game_budget_mib = 2048\n");
+    CHECK(gi->memory_budget_mib == 2048 && !gi->memory_budget_bad_line);
+    free(gi);
+    gi = load(dir, "memory_game_budget_mib = 2048\n"
+                   "memory_game_budget_mib = 511\n"); /* line 2 */
+    CHECK(gi->memory_budget_mib == 2048 && gi->memory_budget_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_game_budget_mib = 16385\n"); /* line 1 */
+    CHECK(!gi->memory_budget_mib && gi->memory_budget_bad_line == 1);
+    free(gi);
+    {
+        /* o2n/membudget.h */
+        const uint64_t M = 1ull << 20, total = 9938 * M;
+        CHECK(o2n_budget_used(total, 7000 * M, 1900 * M, 0) == 7000 * M);
+        /* while the game sizes its heaps */
+        CHECK(o2n_budget_used(total, 7000 * M, 0, 2048 * M) == 7000 * M);
+        CHECK(o2n_budget_used(total, 7000 * M, 255 * M, 2048 * M) == 7000 * M);
+        CHECK(total - o2n_budget_used(total, 7000 * M, 256 * M, 2048 * M) == 1792 * M);
+        CHECK(total - o2n_budget_used(total, 7000 * M, 1952 * M, 2048 * M) == 96 * M);
+        /* at and over the budget: none, and never more used than the total */
+        CHECK(o2n_budget_used(total, 7000 * M, 2048 * M, 2048 * M) == total);
+        CHECK(o2n_budget_used(total, 7000 * M, 2900 * M, 2048 * M) == total);
+        /* less is free than the budget leaves */
+        CHECK(o2n_budget_used(total, total - 50 * M, 1900 * M, 2048 * M) == total - 50 * M);
+        CHECK(o2n_budget_used(total, total + M, 1900 * M, 2048 * M) == total + M);
+    }
 
     gi = load(dir, "memory_pack_card = 1024\n"
                    "memory_pack_card = 64\n"

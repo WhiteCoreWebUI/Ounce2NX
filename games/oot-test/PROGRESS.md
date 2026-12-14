@@ -34,7 +34,7 @@ How to read it:
 | [EVT135-154](#evt135-154-flicker-black-blocks-and-white-streaks) | Flicker, black blocks, white streaks | White streaks gone (EVT153), copies in order (EVT141) |
 | [EVT155-162](#evt155-162-mesh-speed-and-memory) | Mesh speed, GPU memory | Faster mesh draws; memory that holds up |
 | [EVT163-167](#evt163-167-whole-picture-on-battery) | Whole picture, on battery | **Playable rooms at 20 to 24 fps on battery**, no black blink |
-| [EVT168](#evt168-long-frames-and-the-warp) | Long frames, the warp, cheaper frames | Not tested yet |
+| [EVT168-173](#evt168-long-frames-and-the-warp) | Long frames, speed, the warp and memory | 24 to 28 fps in most of the play on battery (EVT171); memory still runs out after some scenes (EVT172) |
 
 ## EVT1-51: boot and memory
 
@@ -1880,5 +1880,42 @@ The warp with the ocarina:
   [traumzip/Ounce2NX#60](https://github.com/traumzip/Ounce2NX/pull/60) takes the
   look-up out of the shaders. We keep the check, because some of this game's
   address ranges have holes.
+
+**Result.** Tested on 2026-12-14 in two runs, handheld: one on battery (GPU at
+614 MHz), one on the charger (922 MHz). Both ended with the game closed.
+
+Speed:
+- The mesh draws got cheaper, about as the model said. Per vertex, and at the
+  same clock, eleven mesh shaders compare like this: four take 0.41 to 0.69 of
+  EVT171's time and three 0.75 to 0.84. bc9d26e2 takes 1.06, and three with few
+  draws, in other scenes, 1.12 to 2.10.
+- On the charger the GPU worked for 28 to 31 ms a frame. The best long stretch
+  took 35.4 ms a frame, 28 fps.
+- On battery the frames took 45 to 86 ms. The run went through heavier places
+  than EVT171's, and for a good part of it little memory was free. So it does
+  not say whether a frame got faster as a whole.
+
+Why it closed, both times: no memory was left.
+- The memory the game maps itself grew with every scene, from 1.6 GiB after the
+  save had loaded to 2.6 GiB on battery and 3.0 GiB on the charger. Packing
+  could not keep up. On the charger a buffer then got no GPU memory. On battery
+  a draw read a shadow map whose memory the game had already replaced.
+- The game does drop what it no longer needs, but only while less than 128 MiB
+  of its memory is free. It works that out from the totals the system reports,
+  and those are ours: what was packed or given back looked free again. So the
+  game always saw room left, and kept every scene it had been through.
+
+### EVT173 (12-14)
+
+**Change.** Memory: the game is told of a budget it can keep to.
+- Once the game maps memory itself, the free memory it is told of is at most
+  2048 MiB less what it has mapped (`memory_game_budget_mib`). It should then
+  drop old scenes from about 1920 MiB on. One scene needs some 1640.
+- Nothing is refused. Should one scene need more than the budget, the game is
+  told that nothing is free, and goes on as before.
+- The log counts how often the game was told of less.
+
+Scenes the game dropped have to load again when the player returns. This should
+also help the warp, as it does not depend on what was packed before.
 
 **Result.** Not tested yet.
