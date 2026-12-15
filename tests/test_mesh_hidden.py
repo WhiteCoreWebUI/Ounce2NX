@@ -118,18 +118,23 @@ class Hidden(unittest.TestCase):
     def test_a_triangle_with_a_pixel_is_never_left_out(self):
         """The shader's own text compiled as C++ and run on random triangles (tests/mesh_hidden.cpp)."""
         shared=oh.SHARED%{'pos':256,'idx':126,'verts':64}
-        text=(oh.TEST+shared).replace('shared ','static ').replace('.xy ','.xy() ')
+        text=(oh.TEST+shared).replace('shared ','static ')
+        text=re.sub(r'\.xy\b','.xy()',text)
         text=re.sub(r'(?<![\w.])(\d+\.\d+|\d+e-?\d+)(?![\w.])',lambda m: m[1]+'f' if '.' in m[1] else 'float(%s)'%m[1],text)
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory)/'hidden_test.inc').write_text(text,encoding='utf-8')
             for name,change in (('as it is',None),('a pixel too few',('o2n_hi.xy() - 0.4f','o2n_hi.xy() - 1.4f')),
                                 ('a depth range too narrow',('float o2n_pad = float(8e-6) + 0.5f *','float o2n_pad = -0.3f *')),
-                                ('rows of the width',('* o2n_pitch +','* o2n_mp[20] +'))):
+                                ('rows of the width',('* o2n_pitch +','* o2n_mp[20] +')),
+                                ('a fourth vertex off the plane forgotten',('o2n_off += abs(','o2n_off += 0.0f * abs(')),
+                                ('the plane leans the other way',('+ o2n_gy * float(o2n_y)','- o2n_gy * float(o2n_y)')),
+                                ('the box alone',('if (o2n_sn < 3u || o2n_sn > 4u || !(abs(o2n_det)','if (true || !(abs(o2n_det)')),
+                                ('a line taken the wrong way round',('o2n_side(c, o2n_s2.xy(), o2n_s0.xy())','o2n_side(c, o2n_s0.xy(), o2n_s2.xy())'))):
                 if change:
                     self.assertEqual(text.count(change[0]),1,change[0])
                     (Path(directory)/'hidden_test.inc').write_text(text.replace(*change),encoding='utf-8')
                 binary=Path(directory)/'mesh_hidden'
-                subprocess.run(['c++','-O1','-Wall','-Wno-unused-function','-Wno-unused-variable','-Werror','-ffp-contract=off','-I',directory,
+                subprocess.run(['c++','-O1','-Wall','-Wno-unused-function','-Wno-unused-variable','-Wno-parentheses','-Werror','-ffp-contract=off','-I',directory,
                                 str(ROOT/'tests/mesh_hidden.cpp'),'-o',str(binary)],check=True)
                 result=subprocess.run([str(binary)],capture_output=True,text=True)
                 if change:

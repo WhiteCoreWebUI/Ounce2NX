@@ -27,6 +27,7 @@ struct uvec4 {
 };
 struct vec4 {
     float x, y, z, w;
+    vec4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
 };
 struct vec3 {
     float x, y, z;
@@ -46,6 +47,15 @@ static vec3 min(vec3 a, vec3 b) { return vec3(std::fmin(a.x, b.x), std::fmin(a.y
 static vec3 max(vec3 a, vec3 b) { return vec3(std::fmax(a.x, b.x), std::fmax(a.y, b.y), std::fmax(a.z, b.z)); }
 static float abs(float a) { return std::fabs(a); }
 static float clamp(float a, float l, float h) { return std::fmin(std::fmax(a, l), h); }
+static vec2 operator-(vec2 a, vec2 b) { return vec2(a.x - b.x, a.y - b.y); }
+static vec2 operator+(vec2 a, vec2 b) { return vec2(a.x + b.x, a.y + b.y); }
+static vec3 operator-(vec3 a, vec3 b) { return vec3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static vec4 operator-(vec4 a, vec4 b) { return vec4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+static vec4 abs(vec4 a) { return vec4(abs(a.x), abs(a.y), abs(a.z), abs(a.w)); }
+static vec4 clamp(vec4 a, float l, float h)
+{
+    return vec4(clamp(a.x, l, h), clamp(a.y, l, h), clamp(a.z, l, h), clamp(a.w, l, h));
+}
 static float uintBitsToFloat(uint u) { float f; memcpy(&f, &u, 4); return f; }
 static uint bits(float f) { uint u; memcpy(&u, &f, 4); return u; }
 static vec4 uintBitsToFloat(uvec4 v)
@@ -114,14 +124,32 @@ static bool seen_own(const Tri &t)
     o2n_lo = vec3(1e9f);
     o2n_hi = vec3(-1e9f);
     o2n_bad = false;
+    o2n_sn = 0;
     for (int i = 0; i < 3; i++) {
         o2n_box(bits(t.c[i][0]), bits(t.c[i][1]), bits(t.c[i][2]), bits(t.c[i][3]));
     }
     return o2n_seen();
 }
 
+/* A thread with the four vertices of two triangles that share an edge, in any order: a leaf's blade. */
+static bool seen_quad(const Tri &t, const float *d)
+{
+    const float *v[4] = {t.c[0], t.c[1], t.c[2], d};
+    o2n_lo = vec3(1e9f);
+    o2n_hi = vec3(-1e9f);
+    o2n_bad = false;
+    o2n_sn = 0;
+    const int first = rand() % 4, step = rand() % 2 ? 1 : 3;
+    for (int i = 0; i < 4; i++) {
+        const float *c = v[(first + i * step) % 4];
+        o2n_box(bits(c[0]), bits(c[1]), bits(c[2]), bits(c[3]));
+    }
+    return o2n_seen();
+}
+
 int main()
 {
+    uint quads = 0, qkept = 0;
     uint shown = 0, kept = 0, hidden = 0, none = 0, groups = 0, out = 0, verts = 0;
     srand(11);
     for (uint round = 0; round < 3000; round++) {
@@ -194,6 +222,23 @@ int main()
                     printf("round %u: a triangle with a pixel is left out (own %d, all %d)\n", round, own, all);
                 }
             }
+            /* The triangle and a neighbour of it that shares two of its vertices. */
+            const float *d = v[rand() % nv];
+            Tri n2 = {};
+            memcpy(n2.c[0], tri[t].c[1], 16);
+            memcpy(n2.c[1], tri[t].c[2], 16);
+            memcpy(n2.c[2], d, 16);
+            draw(n2);
+            bool shows4 = shows;
+            for (const auto &p : n2.px) {
+                shows4 = shows4 || g_depth[p.first] == p.second;
+            }
+            const bool quad = seen_quad(tri[t], d);
+            if (shows4 && !quad && g_errors++ < 5) {
+                printf("round %u: two triangles with a pixel are left out\n", round);
+            }
+            quads += shows4;
+            qkept += quad;
             shown += shows;
             kept += own;
             hidden += !own;
@@ -207,6 +252,13 @@ int main()
     }
     printf("%u triangles show a pixel, %u are tested as seen, %u left out (%u cover none); of %u vertices %u left out\n",
            shown, kept, hidden, none, verts, out);
+    printf("%u pairs of triangles show a pixel, %u are tested as seen\n", quads, qkept);
+    /* The plane and the shape itself count, not the box alone, which keeps more. Triangles of 16 pixels or more a
+       side, slivers and those that reach behind the eye are always kept. */
+    if (kept > shown * 3) {
+        printf("too many are kept\n");
+        g_errors++;
+    }
     if (shown < 5000 || hidden < 5000 || out < verts / 20) {
         printf("too few of a kind\n");
         g_errors++;

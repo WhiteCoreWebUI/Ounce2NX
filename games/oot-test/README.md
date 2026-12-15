@@ -6,8 +6,8 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT177** (`0.1.127-evt177`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt177-12-14). Rows marked
+Latest tested build: **EVT178** (`0.1.128-evt178`, 2026-12-14):
+[what it changes and what came out](PROGRESS.md#evt178-12-14). Rows marked
 with another build were last measured in that one.
 
 | What | State |
@@ -15,11 +15,11 @@ with another build were last measured in that one.
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
-| Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 brought most of them back, with defects left. EVT178 also corrects textures there, not tested yet |
+| Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 brought most of them back, with defects left. EVT178 also corrects textures there; nobody has looked at that closely yet |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
 | Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
-| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws. The Sacred Forest Meadow: 93 to 126 ms (EVT176), 98 in one stretch of EVT177 |
+| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws. The Sacred Forest Meadow: 93 to 126 ms (EVT176), 98 in one stretch of EVT177; on the charger 70 to 74 (EVT178) |
 | Spirit Temple, on the charger (GPU at 922 MHz) | 35 to 45 ms a frame, 22 to 28 fps |
 | Temple of Time, on the charger | 57 ms a frame on average, with stops of 0.4 to 2.6 s (EVT174). EVT175 has a fix, but has not been there yet |
 | Long play through several scenes | Works: 14,280 frames with at least 102 MiB free (EVT174), 8400 before that (EVT173) |
@@ -34,6 +34,9 @@ Colossus and the Spirit Temple. A tester plays in Kokiri Forest on another
 console
 ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)).
 
+Set `fps_limit` to 60 in the settings app. With 30, its default, the runtime sleeps in
+light places and can miss 30 fps near the limit (EVT179).
+
 The target is a steady 20 fps on battery, then 30. Longer loading is fine if
 play is smooth.
 
@@ -45,8 +48,10 @@ play is smooth.
   compute effects and the GPU's idle time between two frames come next. EVT176
   shortens that time, not measured there yet.
 - Speed in the Sacred Forest Meadow: the light of the plants. EVT177 leaves out
-  that of hidden leaves, which helped one of six shaders. EVT178 works out the
-  light of the visible leaves alone, in a step of its own, not tested yet.
+  that of hidden leaves, which helped one of six shaders. EVT178's separate step
+  for the visible ones brought no clear gain. EVT179 makes the shaders themselves
+  lighter; only its program has run so far, with EVT178's shaders. 30 fps there needs more than that: without its
+  plants the meadow still takes some 28 ms on the charger.
 - Stops in the Temple of Time: the runtime wrote packed memory to the SD card
   the game reads from. EVT175 no longer does that in play.
 - Loading in play: new shaders, textures and memory blocks hold the graphics

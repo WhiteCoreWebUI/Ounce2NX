@@ -1358,8 +1358,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mesh_hidden_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_mesh_light") == 0) {
-            if (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) {
-                gi->mesh_light = val[1] == 'n';
+            static const char *const k_ml[] = {"off", "on", "alternate"}; /* O2N_MESH_LIGHT_* */
+            int i2 = lookup(val, k_ml, 3);
+            if (i2 >= 0) {
+                gi->mesh_light = (uint32_t)i2;
             } else if (!gi->mesh_light_bad_line) {
                 gi->mesh_light_bad_line = lineno;
             }

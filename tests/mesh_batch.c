@@ -2132,7 +2132,7 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
         hidden[nhidden++] = (uint64_t)i << 32 | 0x1000u | 16;
     }
     o2n_nvn_set_mesh_hidden(O2N_MESH_HIDDEN_ON, hidden, nhidden);
-    o2n_nvn_set_mesh_light(true);
+    o2n_nvn_set_mesh_light(O2N_MESH_LIGHT_ON);
     for (uint32_t f = 0; f < frames; f++) {
         g_pass_on = f == 5; /* a timed frame: its first mesh draws run alone */
         for (uint32_t i = 0, n = 1 + rnd(&g_game, 2); i < n; i++) {

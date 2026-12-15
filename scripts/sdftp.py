@@ -1636,8 +1636,8 @@ def ini_text(profile):
         info += "tex_bind_convert = %s\n" % v
         print("game.ini: tex_bind_convert = %s" % v)
     for at, v in read_key_lines(profile, "gpu_mesh_light"):
-        if v not in ("on", "off"):
-            die("%s: gpu_mesh_light must be on or off" % at)
+        if v not in ("on", "off", "alternate"):
+            die("%s: gpu_mesh_light must be off, on or alternate" % at)
         info += "gpu_mesh_light = %s\n" % v
         print("game.ini: gpu_mesh_light = %s" % v)
     mh, mhkeys = read_mesh_hidden(profile)

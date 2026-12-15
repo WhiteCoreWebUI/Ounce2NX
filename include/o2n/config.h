@@ -712,14 +712,18 @@ typedef struct {
     uint32_t mesh_hidden_n;
     uint64_t mesh_hidden_keys[O2N_MESH_HIDDEN_MAX];
     uint32_t mesh_hidden_bad_line;
-    /* gpu_mesh_light = off | on (off, EVT178): with gpu_mesh_hidden, its mesh
+    /* gpu_mesh_light = off | on | alternate (off, EVT178): with gpu_mesh_hidden, its mesh
        shaders only note the vertices that are seen and work out their light
        in a second dispatch that has no others in it: the GPU runs 32 threads
        together, and in one step each group waits for its slowest. Needs a pack
        whose shaders were built with o2n_meshbuild.py --light-step too: on an
-       older one the second dispatch would run the whole shader again. An
+       older one the second dispatch would run the whole shader again.
+       alternate switches with every frame pacing summary (EVT179). An
        invalid value sets mesh_light_bad_line; the boot fails. */
-    bool mesh_light;
+#define O2N_MESH_LIGHT_OFF 0u
+#define O2N_MESH_LIGHT_ON 1u
+#define O2N_MESH_LIGHT_ALTERNATE 2u
+    uint32_t mesh_light;
     uint32_t mesh_light_bad_line;
     /* game_mode = console | handheld (console, EVT166): what am's
        GetOperationMode and GetPerformanceMode answer the game. handheld:

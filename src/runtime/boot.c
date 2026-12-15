@@ -1765,7 +1765,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->tex_bind_bad_line);
     }
     if (gi->mesh_light_bad_line) {
-        FAIL("%s line %u: gpu_mesh_light must be on or off", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_mesh_light must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->mesh_light_bad_line);
     }
     if (gi->mesh_hidden_bad_line) {
@@ -2587,9 +2587,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_nvn_set_mesh_hidden(gi->mesh_hidden, gi->mesh_hidden_keys, gi->mesh_hidden_n);
     o2n_nvn_set_mesh_light(gi->mesh_light);
-    if (gi->mesh_light) {
+    if (gi->mesh_light != O2N_MESH_LIGHT_OFF) {
         O2N_INFO("%s: those mesh shaders work out the light of seen vertices in a dispatch of its own "
-                 "(gpu_mesh_light on)", O2N_GAME_INFO_NAME);
+                 "(gpu_mesh_light %s)", O2N_GAME_INFO_NAME,
+                 gi->mesh_light == O2N_MESH_LIGHT_ON ? "on" : "alternate");
     }
     if (gi->mesh_hidden != O2N_MESH_HIDDEN_OFF) {
         O2N_INFO("%s: %u mesh shaders leave out the light of vertices that no pixel shows, in draws "

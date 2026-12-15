@@ -2,7 +2,7 @@
 
 usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
                         [--direct-task] [--fast] [--flat-raw] [--skip-hidden=<list>]
-                        [--light-step]
+                        [--light-step] [--one-probe=<list>] [--maxregs=<list>]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -35,6 +35,13 @@ out the attributes of vertices no pixel of the depth buffer shows, where the run
 asks for it (o2n_hidden.py, which tells the two forms apart). Needs --direct-out.
 --light-step: the shaders of --skip-hidden can also leave those attributes to a second dispatch, with only
 the vertices that are seen in it (o2n_hidden.py light_step), where the runtime's gpu_mesh_light asks for it.
+
+--one-probe=<list>: the mesh shaders of the list ("<key> <seed>; <seed>..." a line, # comments) take their
+light from one probe of the eight around a leaf (o2n_probe.py); the seeds are expressions of the shader's.
+
+--maxregs=<list>: the compute shaders of the list ("<key> <n>" a line) get at most n registers; what does
+not fit goes to the GPU's local memory. A partition of the Maxwell GPU holds 512 registers a thread's lane: a
+shader of 255 has two warps there, one of 64 eight, and while one waits for memory another can run.
 """
 import concurrent.futures as cf
 import json
@@ -45,14 +52,16 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_hidden as oh  # noqa: E402
 import o2n_mesh as om  # noqa: E402
+import o2n_probe as op  # noqa: E402
 
 
-def compile_one(uam, out, name, text, stage, fast=False):
+def compile_one(uam, out, name, text, stage, fast=False, regs=0):
     g = os.path.join(out, "glsl", name + ".glsl")
     open(g, "w").write(text)
     r = subprocess.run([uam] + (["--o2n-fast"] if fast else []) +
                        ["-s", stage, "-o", os.path.join(out, "dksh", name + ".dksh"), g],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True,
+                       env=dict(os.environ, O2N_UAM_MAXREG=str(regs)) if regs else None)
     if r.returncode != 0:
         raise ValueError("uam (%s): %s" % (stage, (r.stdout + r.stderr).strip().replace("\n", " | ")[:400]))
 
@@ -63,7 +72,7 @@ def vs_meta(key):
 
 
 def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False, hidden=None,
-          light=False):
+          light=False, probe=None, regs=None):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -78,13 +87,19 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
     if any(b.get("binding", 0) >= own for b in meta.get("sbufs", [])):
         raise ValueError("a storage buffer of the game's at binding %d or above" % own)
     if task:
-        compile_one(uam, out, k, om.wrap_task(src, i, direct_task, fast, flat), "comp", fast)
+        compile_one(uam, out, k, om.wrap_task(src, i, direct_task, fast, flat), "comp", fast, (regs or {}).get(k, 0))
         meta["stage"] = "cs"
         meta["task"] = True
         json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
         return
     vk = om.vs_key(k)
     text = om.wrap_compute(src, i, direct, fast, flat)
+    if probe and k in probe:
+        try:
+            text, facts = op.one_probe(text, probe[k])
+        except op.Refused as e:
+            raise ValueError("--one-probe: %s" % e)
+        print("%s: %d probe blocks, %d reads left out" % (k, facts["probe blocks"], facts["reads left out"]))
     if hidden and k in hidden:
         pos = [n for n, (a, _c) in enumerate(i["vertex"]) if a is None]
         if len(pos) != 4 or i["threads"] != om.BLOCK or i["verts"] != 3:
@@ -92,7 +107,7 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
         text, facts = oh.skip_hidden(text, hidden[k] == "own", tuple(pos), light)
         print("%s: %d of %d loads only for vertices that may be seen" % (
             k, facts["loads skipped"], facts["loads skipped"] + facts["loads before"]))
-    compile_one(uam, out, k, text, "comp", fast)
+    compile_one(uam, out, k, text, "comp", fast, (regs or {}).get(k, 0))
     compile_one(uam, out, vk, om.vertex_shader(i), "vert")
     if indexed and i["verts"] == 3 and not i["primitive"]:
         ik = om.vsi_key(k)
@@ -120,13 +135,33 @@ def hidden_list(path):
     return res
 
 
+def key_list(path, value):
+    """{key: value(the rest of the line)} of a list of shaders."""
+    res = {}
+    with open(path) as f:
+        lines = f.readlines()
+    for n, l in enumerate(lines, 1):
+        w = l.split("#")[0].split(None, 1)
+        if not w:
+            continue
+        if len(w) != 2 or len(w[0]) != 16:
+            raise SystemExit("%s line %d: a shader key and its value" % (path, n))
+        res[w[0].lower()] = value(w[1].strip())
+    return res
+
+
 def main():
     names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw", "--light-step")
-    args = [a for a in sys.argv[1:] if a not in names and not a.startswith("--skip-hidden=")]
-    hidden = {}
+    args = [a for a in sys.argv[1:] if a not in names and
+            not a.startswith(("--skip-hidden=", "--one-probe=", "--maxregs="))]
+    hidden, probe, regs = {}, {}, {}
     for a in sys.argv[1:]:
         if a.startswith("--skip-hidden="):
             hidden.update(hidden_list(a.split("=", 1)[1]))
+        elif a.startswith("--one-probe="):
+            probe.update(key_list(a.split("=", 1)[1], lambda v: [x.strip() for x in v.split(";")]))
+        elif a.startswith("--maxregs="):
+            regs.update(key_list(a.split("=", 1)[1], int))
     indexed, direct, direct_task, fast, flat, light = (a in sys.argv[1:] for a in names)
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
@@ -136,7 +171,7 @@ def main():
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat,
-                                     hidden, light)) for j in jobs]
+                                     hidden, light, probe, regs)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()

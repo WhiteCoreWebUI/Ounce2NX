@@ -1,0 +1,11 @@
+# The plants' mesh shaders that take their light from one probe of eight (tools/shaders/o2n_probe.py,
+# o2n_meshbuild.py --one-probe), each with what picks the probe: the x and z of the plant's root, or the
+# number the shader itself makes of them. The wind moves neither.
+fed302d791a4ba43 floatBitsToInt(temp_339); floatBitsToInt(temp_337)
+edeefae4c37b0257 floatBitsToInt(temp_365); floatBitsToInt(temp_367)
+604134a5262ff670 floatBitsToInt(temp_352); floatBitsToInt(temp_353)
+73dc0b90c4082e43 floatBitsToInt(temp_302); floatBitsToInt(temp_304)
+4c7d6be5a7717c8d floatBitsToInt(temp_368); floatBitsToInt(temp_370)
+eb021183bf9b0092 temp_438
+bc9d26e29a45e6b6 temp_375
+3439aaa071d868ae floatBitsToInt(temp_287)

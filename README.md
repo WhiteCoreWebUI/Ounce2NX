@@ -22,7 +22,7 @@ Other games are untested.
 ## Zelda: Ocarina of Time (this fork)
 
 This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest
-tested build is EVT177 (2026-12-14).
+tested build is EVT178 (2026-12-14).
 
 <img src="docs/zelda-evt/evt167.jpg" width="480" alt="EVT167: the Spirit Temple on a Switch 1, on battery">
 
@@ -34,7 +34,7 @@ tested build is EVT177 (2026-12-14).
 - **Memory:** since EVT173 the game drops the scenes it has left. A long run
   through two temples, with a warp by ocarina, ended with memory to spare.
 - **Does not work yet:** the Sacred Forest Meadow is slow, and its picture
-  still has defects (EVT178 works on both, not tested yet). The Temple of
+  still has defects (EVT179 works on the speed, not measured yet). The Temple of
   Time stopped for up to 2.6 s at times (EVT175 has a fix, not tried there yet).
   A texture flickers now and then.
 - **By hand:** the desktop app does not make all of its files yet.

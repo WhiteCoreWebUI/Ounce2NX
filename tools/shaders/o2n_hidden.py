@@ -13,6 +13,11 @@ at the pass's start). When no texel lies in the box's depth range, or no pixel's
 thread's vertices go to one point outside the clip volume and the rest of the body (the light, the other
 attributes) is skipped. Otherwise it runs as before: the same values at the same places.
 
+The box alone took far too many for seen (EVT178: about half of every plant's, 5,600 leaves for 52 pixels in
+one shader). Since EVT179 a texel counts only when its depth is also that of the plane through the thread's
+first three vertices at its centre (a fourth vertex off that plane widens the test by as much as it is off) and
+its centre lies in one of the triangles its vertices can make. Slivers and more than four vertices keep the box.
+
 Two forms. own: each thread outputs whole primitives of its own vertices, which the caller must know
 (the translated index stores show it), and tests one box. Otherwise the workgroup's positions and
 indices also go to shared memory, the threads test the triangles, and a vertex is hidden when all the
@@ -505,6 +510,9 @@ def skip_hidden(text, own, position=(0, 1, 2, 3), light=False):
 TEST = """// Ounce2NX (tools/shaders/o2n_hidden.py): whether a pixel of the depth buffer is this thread's.
 vec3 o2n_lo = vec3(1e9), o2n_hi = vec3(-1e9);
 bool o2n_bad = false;
+// The last four vertices, the newest first, and how many there were.
+vec3 o2n_s0 = vec3(0.0), o2n_s1 = vec3(0.0), o2n_s2 = vec3(0.0), o2n_s3 = vec3(0.0);
+uint o2n_sn = 0u;
 
 void o2n_box(uint x, uint y, uint z, uint w)
 {
@@ -519,6 +527,40 @@ void o2n_box(uint x, uint y, uint z, uint w)
     }
     o2n_lo = min(o2n_lo, o2n_s);
     o2n_hi = max(o2n_hi, o2n_s);
+    o2n_s3 = o2n_s2;
+    o2n_s2 = o2n_s1;
+    o2n_s1 = o2n_s0;
+    o2n_s0 = o2n_s;
+    o2n_sn++;
+}
+
+// On which sides of a line a pixel's centre is, a tenth of a pixel wider: 1 and 2, or both.
+uint o2n_side(vec2 c, vec2 a, vec2 b)
+{
+    vec2 e = b - a;
+    float d = e.x * (c.y - a.y) - e.y * (c.x - a.x), m = 0.15 * (abs(e.x) + abs(e.y)) + 1e-6;
+    return (d >= -m ? 1u : 0u) | (d <= m ? 2u : 0u);
+}
+
+bool o2n_inside(vec2 c)
+{
+    if (o2n_sn < 3u || o2n_sn > 4u)
+    {
+        return true;
+    }
+    uint s01 = o2n_side(c, o2n_s0.xy, o2n_s1.xy), s12 = o2n_side(c, o2n_s1.xy, o2n_s2.xy), s20 = o2n_side(c, o2n_s2.xy, o2n_s0.xy);
+    if ((s01 & s12 & s20) != 0u)
+    {
+        return true;
+    }
+    if (o2n_sn == 3u)
+    {
+        return false;
+    }
+    uint s03 = o2n_side(c, o2n_s0.xy, o2n_s3.xy), s13 = o2n_side(c, o2n_s1.xy, o2n_s3.xy), s23 = o2n_side(c, o2n_s2.xy, o2n_s3.xy);
+    // The same line the other way round: the sides change places.
+    uint s30 = (s03 & 1u) << 1 | s03 >> 1, s32 = (s23 & 1u) << 1 | s23 >> 1, s31 = (s13 & 1u) << 1 | s13 >> 1;
+    return (s01 & s13 & s30) != 0u || (s12 & s23 & s31) != 0u || (s20 & s03 & s32) != 0u;
 }
 
 bool o2n_seen()
@@ -540,6 +582,23 @@ bool o2n_seen()
     }
     float o2n_pad = 8e-6 + 0.5 * (o2n_hi.z - o2n_lo.z);
     float o2n_z0 = clamp(o2n_lo.z, 0.0, 1.0) - o2n_pad, o2n_z1 = clamp(o2n_hi.z, 0.0, 1.0) + o2n_pad;
+    // The plane's depth at (0.5, 0.5), what it gains a pixel, and how far off it a texel may be.
+    vec3 o2n_e1 = o2n_s1 - o2n_s0, o2n_e2 = o2n_s2 - o2n_s0;
+    float o2n_det = o2n_e1.x * o2n_e2.y - o2n_e1.y * o2n_e2.x;
+    float o2n_gx = (o2n_e1.z * o2n_e2.y - o2n_e2.z * o2n_e1.y) / o2n_det, o2n_gy = (o2n_e2.z * o2n_e1.x - o2n_e1.z * o2n_e2.x) / o2n_det;
+    float o2n_c = o2n_s0.z + o2n_gx * (0.5 - o2n_s0.x) + o2n_gy * (0.5 - o2n_s0.y);
+    float o2n_off = 8e-6 + 0.15 * (abs(o2n_gx) + abs(o2n_gy)) + 0.02 * (o2n_hi.z - o2n_lo.z);
+    if (o2n_sn > 3u)
+    {
+        o2n_off += abs(o2n_s0.z + o2n_gx * (o2n_s3.x - o2n_s0.x) + o2n_gy * (o2n_s3.y - o2n_s0.y) - o2n_s3.z);
+    }
+    if (o2n_sn < 3u || o2n_sn > 4u || !(abs(o2n_det) > 1e-2) || !(abs(o2n_c) + o2n_off < 1e3))
+    {
+        o2n_gx = 0.0;
+        o2n_gy = 0.0;
+        o2n_c = 0.0;
+        o2n_off = 2.0;
+    }
     uint o2n_base0 = o2n_mp[%(lo)du], o2n_pitch = o2n_mp[%(pitch)du];
     for (int o2n_y = o2n_p0.y; o2n_y <= o2n_p1.y; o2n_y++)
     {
@@ -548,12 +607,20 @@ bool o2n_seen()
             uint o2n_a = o2n_base0 + (uint(o2n_y) * o2n_pitch + uint(o2n_x)) * 4u;
             uvec4 o2n_d = o2nGlobalLoad4(uvec2(o2n_a, o2n_mp[%(hi)du] + (o2n_a < o2n_base0 ? 1u : 0u)));
             vec4 o2n_f = uintBitsToFloat(o2n_d);
-            if ((o2n_f.x >= o2n_z0 && o2n_f.x <= o2n_z1 && o2n_x >= o2n_p0.x) ||
-                (o2n_f.y >= o2n_z0 && o2n_f.y <= o2n_z1 && o2n_x + 1 >= o2n_p0.x && o2n_x + 1 <= o2n_p1.x) ||
-                (o2n_f.z >= o2n_z0 && o2n_f.z <= o2n_z1 && o2n_x + 2 >= o2n_p0.x && o2n_x + 2 <= o2n_p1.x) ||
-                (o2n_f.w >= o2n_z0 && o2n_f.w <= o2n_z1 && o2n_x + 3 <= o2n_p1.x))
+            float o2n_q = o2n_c + o2n_gy * float(o2n_y) + o2n_gx * float(o2n_x);
+            vec4 o2n_v = abs(o2n_f - clamp(vec4(o2n_q, o2n_q + o2n_gx, o2n_q + 2.0 * o2n_gx, o2n_q + 3.0 * o2n_gx), 0.0, 1.0));
+            vec2 o2n_m = vec2(float(o2n_x) + 0.5, float(o2n_y) + 0.5);
+            bool o2n_h0 = o2n_f.x >= o2n_z0 && o2n_f.x <= o2n_z1 && o2n_x >= o2n_p0.x && o2n_v.x <= o2n_off;
+            bool o2n_h1 = o2n_f.y >= o2n_z0 && o2n_f.y <= o2n_z1 && o2n_x + 1 >= o2n_p0.x && o2n_x + 1 <= o2n_p1.x && o2n_v.y <= o2n_off;
+            bool o2n_h2 = o2n_f.z >= o2n_z0 && o2n_f.z <= o2n_z1 && o2n_x + 2 >= o2n_p0.x && o2n_x + 2 <= o2n_p1.x && o2n_v.z <= o2n_off;
+            bool o2n_h3 = o2n_f.w >= o2n_z0 && o2n_f.w <= o2n_z1 && o2n_x + 3 <= o2n_p1.x && o2n_v.w <= o2n_off;
+            if (o2n_h0 || o2n_h1 || o2n_h2 || o2n_h3)
             {
-                return true;
+                if (o2n_h0 && o2n_inside(o2n_m) || o2n_h1 && o2n_inside(o2n_m + vec2(1.0, 0.0)) ||
+                    o2n_h2 && o2n_inside(o2n_m + vec2(2.0, 0.0)) || o2n_h3 && o2n_inside(o2n_m + vec2(3.0, 0.0)))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -576,6 +643,7 @@ void o2n_tris(uint lid, uint np)
         o2n_lo = vec3(1e9);
         o2n_hi = vec3(-1e9);
         o2n_bad = false;
+        o2n_sn = 0u;
         o2n_box(o2n_sp[a * 4u], o2n_sp[a * 4u + 1u], o2n_sp[a * 4u + 2u], o2n_sp[a * 4u + 3u]);
         o2n_box(o2n_sp[b * 4u], o2n_sp[b * 4u + 1u], o2n_sp[b * 4u + 2u], o2n_sp[b * 4u + 3u]);
         o2n_box(o2n_sp[c * 4u], o2n_sp[c * 4u + 1u], o2n_sp[c * 4u + 2u], o2n_sp[c * 4u + 3u]);

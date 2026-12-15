@@ -240,8 +240,8 @@ void o2n_nvn_raw_on(bool on);
 /* gpu_mesh_hidden (o2n/config.h, O2N_MESH_HIDDEN_*), and the n mesh shaders of
    gpu_mesh_hidden_shaders. Boot, before the game. */
 void o2n_nvn_set_mesh_hidden(uint32_t mode, const uint64_t *keys, uint32_t n);
-/* gpu_mesh_light (o2n/config.h). Boot, before the game. */
-void o2n_nvn_set_mesh_light(bool on);
+/* gpu_mesh_light (o2n/config.h, O2N_MESH_LIGHT_*). Boot, before the game. */
+void o2n_nvn_set_mesh_light(uint32_t mode);
 
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);

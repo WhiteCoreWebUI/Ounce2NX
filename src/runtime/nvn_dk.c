@@ -11908,12 +11908,14 @@ static const char *const k_mb_alone[MB_ALONE_N] = {"batches off", "indirect", "n
                                                    "read back", "no room or no table"};
 static uint64_t g_mb_alone[MB_ALONE_N];
 
-/* gpu_mesh_light (o2n/config.h): whether it is on, and each queue's buffer:
+/* gpu_mesh_light (o2n/config.h): the mode, whether it is on now (alternate
+   switches it in fp_window_log), and each queue's buffer:
    ML_HEADS headers of ML_HEAD bytes (the second step's dispatch arguments and
    what the log counts), then the notes of the vertices that are seen
    (tools/shaders/o2n_hidden.py light_step). off: where the next draw's notes
    go; used: the bytes taken since the GPU last waited for the steps that read
    them. */
+static uint32_t g_ml_mode;
 static bool g_ml_on;
 #define ML_AT 28u /* o2n_hidden.py LIGHT_AT: its words in a draw's parameters */
 #define ML_WORDS 3u
@@ -11937,9 +11939,10 @@ static MlBuf g_ml[NVN_MAX_QUEUES];
    its own, and those that found no room for notes. */
 static uint64_t g_ml_draws, g_ml_room;
 
-void o2n_nvn_set_mesh_light(bool on)
+void o2n_nvn_set_mesh_light(uint32_t mode)
 {
-    g_ml_on = on;
+    g_ml_mode = mode;
+    g_ml_on = mode != O2N_MESH_LIGHT_OFF;
 }
 
 /* The light step of a draw of n mesh workgroups that leaves out hidden
@@ -12005,11 +12008,12 @@ static DkGpuAddr ml_second(DkCmdBuf cb, const uint32_t *w)
 
 static void ml_window_log(uint64_t frames)
 {
-    if (!frames || (!g_ml_draws && !g_ml_room)) {
+    if (!frames || (!g_ml_draws && !g_ml_room && g_ml_mode != O2N_MESH_LIGHT_ALTERNATE)) {
         return;
     }
-    O2N_INFO("frame pacing: gpu_mesh_light: %lu mesh draws with their light in a step of its own, %lu "
-             "without room for one",
+    O2N_INFO("frame pacing: gpu_mesh_light %s%s: %lu mesh draws with their light in a step of its "
+             "own, %lu without room for one",
+             g_ml_mode == O2N_MESH_LIGHT_ALTERNATE ? "alternate, now " : "", g_ml_on ? "on" : "off",
              (unsigned long)g_ml_draws, (unsigned long)g_ml_room);
     g_ml_draws = g_ml_room = 0;
     /* What the headers hold of the last ML_HEADS draws, by mesh shader. */
@@ -28042,6 +28046,9 @@ static void fp_window_log(void)
 #define ALT_FLIP() ((windows & ((1u << alt++) - 1u)) == 0)
     if (g_mesh_batch_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
         g_mesh_batch = !g_mesh_batch;
+    }
+    if (g_ml_mode == O2N_MESH_LIGHT_ALTERNATE && ALT_FLIP()) {
+        g_ml_on = !g_ml_on;
     }
     if (g_mh_mode == O2N_MESH_HIDDEN_ALTERNATE && ALT_FLIP()) {
         g_mh_on = !g_mh_on;
