@@ -302,7 +302,8 @@ enum {
     O2N_COMPUTE_WAIT_OFF = 0,
     O2N_COMPUTE_WAIT_ON = 1,
     O2N_COMPUTE_WAIT_ALTERNATE = 2,
-    O2N_COMPUTE_WAIT_DRAWS = 3
+    O2N_COMPUTE_WAIT_DRAWS = 3,
+    O2N_COMPUTE_WAIT_FOG = 4
 };
 enum {
     O2N_COND_WAIT_OFF = 0,
@@ -514,8 +515,12 @@ typedef struct {
        gpu_barrier_l2. draws waits only before draws, mesh draws, event
        signals and fences; dispatches still overlap (EVT135: on, about 80
        waits a frame between dispatches, took Zelda's frames from about 50
-       to 110 ms). An invalid line sets compute_wait_bad_line; the boot
-       refuses. */
+       to 110 ms). fog (o2n-local) is draws, and also waits before the
+       fog's dispatches (its shadow maps, light, mask, cells and sums,
+       which read what the one before wrote): overlapped, whole thread
+       groups of them read old cells, screen-aligned fog blocks that come
+       and go from frame to frame. An invalid line sets
+       compute_wait_bad_line; the boot refuses. */
     uint32_t compute_wait;
     uint32_t compute_wait_bad_line;
     /* gpu_cond_wait = off | on | needed | stores (O2N_COND_WAIT_*): whether

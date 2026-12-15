@@ -155,6 +155,51 @@ bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out)
     return layout_make(t, t->cut, out);
 }
 
+bool o2n_nvn_alias_layout(const NvnTexHost *h, uint32_t format, DkImageLayout *out,
+                          uint32_t *why)
+{
+    const uint32_t bw = format_block_w(h->format), bh = format_block_h(h->format);
+    *why = h->cut ? 1
+           : h->target != NVN_TARGET_2D && h->target != NVN_TARGET_2D_ARRAY &&
+                   h->target != NVN_TARGET_3D
+               ? 2
+           : (h->tflags & (NVN_TEX_LINEAR | NVN_TEX_LINEAR_RENDER_TARGET))   ? 3
+           : format_block_w(format) != 1 || format_block_h(format) != 1      ? 4
+                                                                              : 0;
+    if (*why) {
+        return false;
+    }
+    NvnTex t;
+    memset(&t, 0, sizeof(t));
+    t.target = h->target;
+    t.format = format;
+    t.flags = h->tflags;
+    t.width = (int32_t)((h->width + bw - 1) / bw);
+    t.height = (int32_t)((h->height + bh - 1) / bh);
+    /* A 3D texture keeps its depth: its blocks are one slice deep. */
+    t.depth = (h->target == NVN_TARGET_2D_ARRAY || h->target == NVN_TARGET_3D) && h->layers
+                  ? (int32_t)h->layers
+                  : 1;
+    t.samples = 1;
+    /* Levels past the alias's own 1x1 level are left out: the levels it
+       has are as large in blocks as the texture's (a block row stays a
+       row), so they lie where the texture's do. */
+    uint32_t side = (uint32_t)(t.width > t.height ? t.width : t.height), most = 1;
+    while (side > 1) {
+        side >>= 1;
+        most++;
+    }
+    t.levels = (int32_t)(h->levels < most ? h->levels : most);
+    memcpy(t.layout, h->tlayout, sizeof(t.layout));
+    t.has_layout = h->thas_layout;
+    *why = 5;
+    if (!layout_make(&t, 0, out)) {
+        return false;
+    }
+    *why = 0;
+    return true;
+}
+
 static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
 {
     const O2nNvnFormat *f = o2n_nvn_format(t->format);

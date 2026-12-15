@@ -15,7 +15,7 @@
  		m_ctrlChunkFree = m_ctrlChunkCur;
  		m_ctrlChunkCur = nullptr;
  	}
-@@ -363,3 +369,64 @@
+@@ -363,3 +369,80 @@
  		cmd->fence = fence;
  	}
  }
@@ -79,4 +79,20 @@
 +	CmdBufWriter w{obj};
 +	w.reserve(1);
 +	w << MakeInlineCmd(Subchannel3D, 0x0da4/4, 0x1010);
++}
++
++// Ounce2NX: a colour target's array mode and base layer (RenderTarget[id]
++// words 6 and 8; NV9097 SET_COLOR_TARGET_THIRD_DIMENSION and _LAYER).
++// dkCmdBufBindRenderTargets writes the first seven words and leaves the base
++// layer as it was. array_mode 0 leaves that word; on Maxwell it holds only
++// the count (NVB197 THIRD_DIMENSION 27:0, the volume bit is in MEMORY).
++extern "C" void o2n_dkCmdBufSetTargetLayer(DkCmdBuf obj, uint32_t id, uint32_t array_mode,
++	uint32_t base_layer)
++{
++	DK_ENTRYPOINT(obj);
++	CmdBufWriter w{obj};
++	w.reserve(4);
++	if (array_mode)
++		w << MakeIncreasingCmd(Subchannel3D, 0x200 + id*0x10 + 6, array_mode);
++	w << MakeIncreasingCmd(Subchannel3D, 0x200 + id*0x10 + 8, base_layer);
 +}

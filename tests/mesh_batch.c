@@ -346,6 +346,12 @@ void o2n_dkCmdBufInvalidateData(DkCmdBuf cb)
     emit(cb, C_INVAL, 16);
 }
 
+/* o2n-local (nvn_dk.c rtl_zero): no 3D target slices here. */
+static void rtl_zero(DkCmdBuf cb)
+{
+    (void)cb;
+}
+
 void dkCmdBufBindShaders(DkCmdBuf cb, uint32_t mask, const DkShader *const *sh, uint32_t n)
 {
     Cmd *c = emit(cb, C_SHADERS, mask == DkStageFlag_Compute ? 0 : 64);

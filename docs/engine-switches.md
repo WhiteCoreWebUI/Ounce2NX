@@ -40,7 +40,7 @@ these waits costs time.
 
 | Key | Values | What it does |
 |---|---|---|
-| `gpu_compute_wait` | `off`, `on`, `alternate`, `draws` | A draw, dispatch, event signal or fence waits for the compute work before it when no barrier of the game's did. `draws` leaves dispatches out: `on` took Zelda's frames from about 50 to 110 ms (EVT135). |
+| `gpu_compute_wait` | `off`, `on`, `alternate`, `draws`, `fog` | A draw, dispatch, event signal or fence waits for the compute work before it when no barrier of the game's did. `draws` leaves dispatches out: `on` took Zelda's frames from about 50 to 110 ms (EVT135). `fog` (o2n-local): `draws`, and also a wait before each of the fog's dispatches (shadow maps, light, mask, cells, sums), which read what the one before wrote; overlapped, whole thread groups read old cells: blocks of fog on the screen that come and go. |
 | `gpu_cond_wait` | `off`, `on`, `needed`, `stores` | The first draw or clear under a condition of the game's (conditional rendering) waits for the work before it, so the counters it compares have landed. `needed`: only when they may have been written since the last full wait. `stores`: also after draws whose shaders store to memory. |
 | `gpu_copy_sync` | `off`, `on` | Each run of copies on the copy engine is fenced against the 3D engine. Without it, a copy can land late, under a draw that reads it (EVT141). |
 | `gpu_barrier_l2` | `off`, `on`, `alternate` | Whether a game barrier that invalidates texture or shader caches also flushes the GPU's L2 cache. |

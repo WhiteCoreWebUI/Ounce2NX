@@ -1252,6 +1252,9 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
    past the end of older code may have cached what was there before.
    Service thread. */
 void o2n_dkCmdBufInvalidateData(DkCmdBuf obj);
+void o2n_dkCmdBufSetTargetLayer(DkCmdBuf obj, uint32_t id, uint32_t array_mode,
+                                uint32_t base_layer);
+static void rtl_zero(DkCmdBuf cb); /* o2n-local: 3D target slices */
 static uint32_t g_data_inval_mode; /* O2N_DATA_INVALIDATE_* */
 static bool g_data_inval;
 static uint64_t g_inval_data, g_inval_full; /* since the last frame pacing summary */
@@ -6240,6 +6243,9 @@ static uint32_t tex_init(NvnCall *c)
     memcpy(h->swizzle, t->swizzle, 4);
     h->has_swizzle = t->has_swizzle;
     h->dsmode = t->dsmode;
+    h->tflags = t->flags; /* o2n-local: block_alias */
+    memcpy(h->tlayout, t->layout, sizeof(h->tlayout));
+    h->thas_layout = t->has_layout;
     h->samples = (uint8_t)(t->samples > 1 ? (t->samples > 16 ? 16 : t->samples) : 1);
     h->target = (uint8_t)t->target;
     {
@@ -7348,6 +7354,7 @@ static void ring_submit(NvnQueueHost *q)
     }
     r->list_rec[r->seq % PROG_N] = q->records;
     r->seq++;
+    rtl_zero(q->cb); /* o2n-local: no base layer left to the next list */
     DkCmdList list = dkCmdBufFinishList(q->cb);
     gpu_error_poll(q, g_ring_rec_lo[q - g_nvn.queues]);
     g_ring_rec_lo[q - g_nvn.queues] = q->records;
@@ -7802,6 +7809,86 @@ static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
     return false;
 }
 
+/* o2n-local. A render target, clear or copy view of a block-compressed
+   texture in a format of one texel a block with the same bytes: the game
+   compresses the texture on the GPU (a 64x64 BC texture written as a 16x16
+   target of 8-byte texels; Ocarina of Time does so for a water splash, and
+   view_fits refused it, so the texture kept what was in its memory). NVN
+   lays both out alike: in block-linear memory a block is an element either
+   way, and the tile height follows the rows of blocks. Here the view gets
+   an image of that layout at the texture's address (o2n_nvn_alias_layout,
+   o2n_nvn_image_alias). Images made, kept by texture, generation and format
+   in BA_N entries, the oldest made again first; a command takes an image's
+   address when it is recorded, so a later one may reuse the entry. */
+#define BA_N 32u
+static struct {
+    uint32_t slot, gen, format;
+    DkImage img;
+} g_ba[BA_N];
+static uint32_t g_ba_next;
+static uint64_t g_ba_made, g_ba_used, g_ba_failed;
+
+static const DkImage *block_alias(uint32_t slot, const NvnTexHost *h, const NvnView *view)
+{
+    if (!(view->set & NVN_VIEW_FORMAT) || !h->ok || h->fini || h->buffer) {
+        return NULL;
+    }
+    const O2nNvnFormat *tf = o2n_nvn_format(h->format), *vf = o2n_nvn_format(view->format);
+    uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
+    uint32_t b = tf && tf->image ? o2n_dk_format_block(tf->image, &bw, &bh) : 0;
+    uint32_t vb = vf && vf->image ? o2n_dk_format_block(vf->image, &vbw, &vbh) : 0;
+    if (!b || b != vb || vbw != 1 || vbh != 1 || (bw == 1 && bh == 1)) {
+        return NULL;
+    }
+    const uint64_t use = ++g_ba_used;
+    for (uint32_t i = 0; i < BA_N; i++) {
+        if (g_ba[i].slot == slot && g_ba[i].gen == h->gen && g_ba[i].format == view->format) {
+            if (!(use & (use - 1))) {
+                O2N_INFO("NVN: GPU-compressed texture writes through a block alias (o2n-local): "
+                         "%lu so far, texture %u (%ux%u format 0x%x as 0x%x), present %lu",
+                         (unsigned long)use, slot, h->width, h->height, h->format,
+                         view->format, (unsigned long)g_presents_seen);
+            }
+            return &g_ba[i].img;
+        }
+    }
+    DkImageLayout l;
+    const uint32_t i = g_ba_next++ % BA_N;
+    g_ba[i].slot = 0;
+    const uint32_t err0 = g_dk_errors;
+    uint32_t why = 0;
+    if (o2n_nvn_alias_layout(h, view->format, &l, &why)) {
+        why = !o2n_nvn_image_alias(&g_ba[i].img, &l, &h->img) ? 6
+              : g_dk_errors != err0                           ? 7
+                                                              : 0;
+    }
+    if (why) {
+        static const char *const k_why[] = {"", "levels left out", "not a 2D texture",
+                                            "pitch linear", "the view's format has blocks",
+                                            "no layout for it", "no image at its address",
+                                            "a deko3d error"};
+        if (g_ba_failed++ < 8) {
+            O2N_ERR("NVN: texture %u (%ux%u format 0x%x, target %u, flags 0x%x, %u levels, "
+                    "cut %u) gets no block alias for format 0x%x (o2n-local): %s; the view is "
+                    "skipped",
+                    slot, h->width, h->height, h->format, h->target, h->tflags, h->levels,
+                    h->cut, view->format, k_why[why]);
+        }
+        return NULL;
+    }
+    g_ba[i].slot = slot;
+    g_ba[i].gen = h->gen;
+    g_ba[i].format = view->format;
+    if (g_ba_made++ < 16) {
+        O2N_INFO("NVN: texture %u (%ux%u format 0x%x, %u levels, pool %u +0x%lx) gets a block "
+                 "alias in format 0x%x for the GPU to write it compressed (o2n-local), present "
+                 "%lu",
+                 slot, h->width, h->height, h->format, h->levels, h->pool,
+                 (unsigned long)h->poff, view->format, (unsigned long)g_presents_seen);
+    }
+    return &g_ba[i].img;
+}
+
 static bool target_view(const RecTarget *t, DkImageView *v)
 {
     if (!t->tex) {
@@ -7834,11 +7921,30 @@ static bool target_view(const RecTarget *t, DkImageView *v)
                  "commands (on the console a command holds the texture's address)",
                  t->tex, h->width, h->height, h->format);
     }
-    if (t->view.set && !view_fits(t->tex, h, &t->view)) {
+    const DkImage *alias = t->view.set ? block_alias(t->tex, h, &t->view) : NULL;
+    if (!alias && t->view.set && !view_fits(t->tex, h, &t->view)) {
         return false;
     }
     if (!o2n_nvn_view(t->tex, t->view.set ? &t->view : NULL, v)) {
         return false;
+    }
+    if (alias) {
+        /* The view's format, levels and layers as asked, over the alias
+           (block_alias); a level past the alias's own is skipped. */
+        v->pImage = alias;
+        if ((t->view.set & NVN_VIEW_LEVELS) && h->levels) {
+            uint32_t bw = 1, bh = 1;
+            o2n_nvn_block_size(h->format, &bw, &bh);
+            const uint32_t aw = (h->width + bw - 1) / bw, ah = (h->height + bh - 1) / bh;
+            uint32_t side = aw > ah ? aw : ah, most = 1;
+            while (side > 1) {
+                side >>= 1;
+                most++;
+            }
+            if (t->view.base_level >= most) {
+                return false;
+            }
+        }
     }
     /* A 3D texture as a target or copy side is the whole volume, as 3D: for
        a 3D image deko3d's release build moves a target view's start by
@@ -8009,7 +8115,7 @@ static void compute_order_cs(NvnQueueHost *q, uint64_t key)
    dispatches, before event signals and fences, each by the queue's compute
    overlap mode (0, 1, other). */
 static uint32_t g_cw_mode;
-static bool g_cw_on, g_cw_dispatch;
+static bool g_cw_on, g_cw_dispatch, g_cw_fog;
 static uint64_t g_cw_added[3][3];
 enum { CW_DRAW, CW_DISPATCH, CW_SIGNAL };
 
@@ -8022,7 +8128,8 @@ void o2n_nvn_set_compute_wait(uint32_t mode)
 {
     g_cw_mode = mode;
     g_cw_on = mode != O2N_COMPUTE_WAIT_OFF;
-    g_cw_dispatch = mode != O2N_COMPUTE_WAIT_DRAWS;
+    g_cw_dispatch = mode != O2N_COMPUTE_WAIT_DRAWS && mode != O2N_COMPUTE_WAIT_FOG;
+    g_cw_fog = mode == O2N_COMPUTE_WAIT_FOG;
 }
 
 /* Before a draw, dispatch, event signal or fence on q: compute work since
@@ -15363,6 +15470,30 @@ static const struct {
     {0xf01717f643536e86ull, QE_FOG_CELLS},  {0xf2e5a4e0899b3013ull, QE_FOG_CELLS},
     {0x5b2bb0924ecc403bull, QE_FOG_SUM},    {0xb78bb1280606e796ull, QE_FOG_SUM},
 };
+/* o2n-local, gpu_compute_wait = fog: before a dispatch of the fog's (its
+   shadow maps, light, mask, cells, sums: each reads what the ones before it
+   wrote, with no barrier of the game's that waits between them), the
+   compute work before it is waited for, as compute_wait does. deko3d lets
+   them overlap: whole thread groups read cells not yet written, blocks of
+   old fog on the screen that come and go (Kokiri Forest, the desert). */
+static void cw_fog(NvnQueueHost *q, const NvnShader *cs)
+{
+    if (!g_cw_fog || !g_cw_on || !cs || !q->cs_open) {
+        return;
+    }
+    for (uint32_t i = 0; i < sizeof(k_qt_key) / sizeof(k_qt_key[0]); i++) {
+        if (k_qt_key[i].key == cs->key) {
+            if (k_qt_key[i].effect >= QE_FOG_SHADOW && k_qt_key[i].effect <= QE_FOG_SUM) {
+                q->cs_open = false;
+                shader_inval(q->cb, DkBarrier_Primitives, DkInvalidateFlags_Image);
+                ds_wait(q, false);
+                g_cw_added[CW_DISPATCH][q->cs_overlap < 2 ? q->cs_overlap : 2]++;
+            }
+            return;
+        }
+    }
+}
+
 typedef struct {
     O2nQtLabel cs;  /* the dispatches since the last mark (n of them) */
     uint32_t draws; /* the draws since the last mark */
@@ -17708,6 +17839,92 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
     return n;
 }
 
+/* o2n-local. A slice of a 3D colour target: deko3d binds a 3D target as its
+   whole volume and leaves the target's base layer as it was (o2n-deko3d.patch
+   o2n_dkCmdBufSetTargetLayer), so every slice drew into slice 0 (the water
+   splash Ocarina of Time compresses on the GPU slice by slice, texture 588,
+   and other volumes). rtl_apply sets the slice of each 3D target (its
+   layer word);
+   rtl_zero puts a base layer set here back to 0, before any other bind on
+   that command buffer and at the end of each of the queue's lists, since a
+   bind leaves it. Per command buffer: the targets whose base layer is set. */
+static struct {
+    DkCmdBuf cb;
+    uint8_t mask;
+} g_rtl[NVN_MAX_QUEUES];
+static uint64_t g_rtl_binds;
+
+static uint8_t *rtl_mask(DkCmdBuf cb, bool add)
+{
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        if (g_rtl[i].cb == cb) {
+            return &g_rtl[i].mask;
+        }
+    }
+    if (!add) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        if (!g_rtl[i].mask) {
+            g_rtl[i].cb = cb;
+            return &g_rtl[i].mask;
+        }
+    }
+    return NULL;
+}
+
+static void rtl_zero(DkCmdBuf cb)
+{
+    uint8_t *m = cb ? rtl_mask(cb, false) : NULL;
+    if (!m || !*m) {
+        return;
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        if (*m & (1u << i)) {
+            o2n_dkCmdBufSetTargetLayer(cb, i, 0, 0);
+        }
+    }
+    *m = 0;
+}
+
+static uint32_t view_slice(const RecTarget *t);
+
+static void rtl_apply(DkCmdBuf cb, const RecRenderTargets *r, uint32_t n)
+{
+    rtl_zero(cb);
+    for (uint32_t i = 0; i < n && i < 8; i++) {
+        const uint32_t z = view_slice(&r->color[i]);
+        const NvnTexHost *h = z ? nvn_tex_host(r->color[i].tex) : NULL;
+        if (!h) {
+            continue;
+        }
+        const uint32_t lv = (r->color[i].view.set & NVN_VIEW_LEVELS) ? r->color[i].view.base_level
+                                                                     : 0;
+        uint32_t d = h->layers >> lv;
+        d = d ? d : 1;
+        if (z >= d) {
+            continue;
+        }
+        uint8_t *m = rtl_mask(cb, true);
+        if (!m) {
+            ONCE("NVN: no room to note a 3D target's slice (o2n-local); it draws into slice 0");
+            return;
+        }
+        /* Only the layer (NVB197_SET_COLOR_TARGET_LAYER): deko3d binds a 3D
+           target with its depth (THIRD_DIMENSION, 27:0) and the volume bit
+           in MEMORY (16). 0x10008 in THIRD_DIMENSION faulted the channel
+           (6a1e7d0f, at the Continue screen). */
+        o2n_dkCmdBufSetTargetLayer(cb, i, 0, z);
+        *m |= (uint8_t)(1u << i);
+        const uint64_t k = ++g_rtl_binds;
+        if (k <= 8 || !(k & (k - 1))) {
+            O2N_INFO("NVN: 3D target %u (texture %u, %ux%ux%u format 0x%x) bound at slice %u "
+                     "(o2n-local base layer; %lu such binds)",
+                     i, r->color[i].tex, h->width, h->height, d, h->format, z, (unsigned long)k);
+        }
+    }
+}
+
 /* The GPU memory block and offset of a GPU address in a game pool (a whole
    pool block or a window). Service thread only. */
 static bool gpu_block(uint64_t gpu, uint64_t size, DkMemBlock *mb, uint32_t *off)
@@ -19202,6 +19419,7 @@ static bool clear_slices(NvnQueueHost *q, const DkImageView *v, uint32_t fmt, ui
                 }
                 dkCmdBufBarrier(cb, DkBarrier_Full, 0);
             }
+            rtl_zero(cb);
             dkCmdBufBindRenderTargets(cb, &pv, 1, NULL);
             dkCmdBufSetScissors(cb, 0, &sc, 1);
             dkCmdBufClearColor(cb, 0, mask & 0xF, rgba);
@@ -19336,6 +19554,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
                      ch, first, nsl);
     } else {
         const DkImageView *pv = &v;
+        rtl_zero(cb);
         dkCmdBufBindRenderTargets(cb, &pv, 1, NULL);
         DkScissor sc = {(uint32_t)r->r.x, (uint32_t)r->r.y, (uint32_t)r->r.width,
                         (uint32_t)r->r.height};
@@ -19368,6 +19587,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         bool has_depth;
         uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        rtl_apply(cb, &back, n);
     }
     /* No scissor set yet: deko3d's initial one, 0 to 0xFFFF (its queue
        setup also makes clears follow the scissor). */
@@ -19583,6 +19803,7 @@ static bool drawfix_pre(NvnQueueHost *q, DkCmdBuf cb, NvnReplayState *rs, const 
         bool has_depth;
         uint32_t n = rt_views(&t, cv, pc, &dv, &has_depth);
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        rtl_apply(cb, &t, n);
     }
     if ((g_drawfix & 64) && rs->have_rt) {
         const NvnTexHost *th = nvn_tex_host(rs->last_rt.color[0].tex);
@@ -19612,6 +19833,7 @@ static bool drawfix_pre(NvnQueueHost *q, DkCmdBuf cb, NvnReplayState *rs, const 
             DkImageView v;
             dkImageViewDefaults(&v, &g_fx_rt);
             const DkImageView *pv = &v;
+            rtl_zero(cb);
             dkCmdBufBindRenderTargets(cb, &pv, 1, NULL);
         }
     }
@@ -19694,6 +19916,7 @@ static void drawfix_post(DkCmdBuf cb, NvnReplayState *rs, const RecDrawIdx *r)
         bool has_depth;
         uint32_t n = rt_views(&rs->last_rt, cv, pc, &dv, &has_depth);
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        rtl_apply(cb, &rs->last_rt, n);
     }
     if (g_drawfix & 16) {
         rast_bind(cb, rs);
@@ -22260,6 +22483,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         bw_bind(q);
         lc_restore(q);
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
+        rtl_apply(cb, r, n); /* o2n-local: 3D slices */
         if (has_depth) {
             depth_seen_note(q, r->depth.tex);
             wlog_tex(q, W_DEPTH, r->depth.tex, &r->depth.view, NULL);
@@ -22267,11 +22491,6 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         for (uint32_t i = 0; i < n; i++) {
             color_seen_note(q, r->color[i].tex, &r->color[i].view);
             wlog_tex(q, W_COLOR, r->color[i].tex, &r->color[i].view, NULL);
-            if (view_slice(&r->color[i])) {
-                ONCE("NVN: texture %u, a 3D texture, is a render target at slice %u: deko3d has "
-                     "no slice select, so its draws go to the first slice",
-                     r->color[i].tex, view_slice(&r->color[i]));
-            }
         }
         rs->last_rt = *r; /* put back after a texture clear */
         rs->have_rt = 1;
@@ -22773,6 +22992,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (g_fog_percent && cs) {
             fog_fill(q, cs);
         }
+        cw_fog(q, cs); /* o2n-local: gpu_compute_wait = fog */
         compute_wait(q, CW_DISPATCH);
         if (cs && nn_upscale_key(cs->key) && nn_up(q, rs, cs)) {
             q->draws++;
@@ -23143,6 +23363,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             g_bisect_left_out++;
             break;
         }
+        cw_fog(q, cs); /* o2n-local: gpu_compute_wait = fog */
         compute_wait(q, CW_DISPATCH);
         if (g_pass_on && cs) {
             mrb_disp(cb, (uint32_t)(q - g_nvn.queues), cs->key, r->addr);
@@ -25565,6 +25786,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         }
     } else {
         ONCE("NVN: a presented window texture has no image; presenting dark grey instead");
+        rtl_zero(q->cb);
         dkCmdBufBindRenderTargets(q->cb, (const DkImageView *[]){&dv}, 1, NULL);
         float grey[4] = {0.1f, 0.1f, 0.1f, 1.0f};
         dkCmdBufClearColor(q->cb, 0, DkColorMask_RGBA, grey);
@@ -27124,6 +27346,7 @@ static void fp_pass_log(uint64_t n)
                       X10(g_cw_added[2][2] * 10 / n), g_cw_on ? "on" : "off", (unsigned long)n,
                       g_cw_mode == O2N_COMPUTE_WAIT_ON      ? "on"
                       : g_cw_mode == O2N_COMPUTE_WAIT_DRAWS ? "draws"
+                      : g_cw_mode == O2N_COMPUTE_WAIT_FOG   ? "fog"
                                                             : "alternate");
     }
     O2N_INFO_LONG("frame pacing: conditional rendering: conditions set %lu.%lu a frame, waits "

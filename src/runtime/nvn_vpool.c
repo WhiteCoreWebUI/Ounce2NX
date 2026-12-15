@@ -890,6 +890,15 @@ static bool carrier_place(DkImage *img, uint64_t gpu, uint8_t kind)
     return dkImageGetGpuAddr(img) == gpu;
 }
 
+bool o2n_nvn_image_alias(DkImage *img, const DkImageLayout *l, const DkImage *of)
+{
+    uint8_t kind = 0;
+    if (!carrier_image(img, l, &kind)) {
+        return false;
+    }
+    return carrier_place(img, dkImageGetGpuAddr(of), ((const uint8_t *)of)[LAYOUT_KIND]);
+}
+
 bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t off)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];

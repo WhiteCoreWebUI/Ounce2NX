@@ -1689,7 +1689,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->trails_bad_line);
     }
     if (gi->compute_wait_bad_line) {
-        FAIL("%s line %u: gpu_compute_wait must be off, on, alternate or draws", O2N_GAME_INFO_NAME,
+        FAIL("%s line %u: gpu_compute_wait must be off, on, alternate, draws or fog", O2N_GAME_INFO_NAME,
              gi->compute_wait_bad_line);
     }
     if (gi->cond_wait_bad_line) {
@@ -2483,10 +2483,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "(gpu_compute_wait %s)",
                  O2N_GAME_INFO_NAME,
                  gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws, signals and fences"
-                                                           : "draws and dispatches",
+                 : gi->compute_wait == O2N_COMPUTE_WAIT_FOG
+                     ? "draws, signals, fences and the fog's dispatches"
+                     : "draws and dispatches",
                  gi->compute_wait == O2N_COMPUTE_WAIT_ALTERNATE ? ", in turns (alternate)" : "",
                  gi->compute_wait == O2N_COMPUTE_WAIT_ON      ? "on"
                  : gi->compute_wait == O2N_COMPUTE_WAIT_DRAWS ? "draws"
+                 : gi->compute_wait == O2N_COMPUTE_WAIT_FOG   ? "fog"
                                                               : "alternate");
     }
     o2n_nvn_set_cond_wait(gi->cond_wait);

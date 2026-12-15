@@ -541,6 +541,11 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    /* o2n-local (nvn_dk.c block_alias): the builder's flags and packaged
+       layout bytes, so an image of the same storage with one texel a block
+       can be laid out like this one. */
+    uint32_t tflags;
+    uint8_t tlayout[2], thas_layout;
 } NvnTexHost;
 
 typedef struct {
@@ -1024,6 +1029,9 @@ void o2n_nvn_vpool_destroy(uint32_t slot);
 /* A texture's image at offset off of virtual pool slot; false if it cannot
    be made. */
 bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t off);
+/* o2n-local. img: an image of layout l at the GPU address and page kind of
+   the image of (nvn_dk.c block_alias). */
+bool o2n_nvn_image_alias(DkImage *img, const DkImageLayout *l, const DkImage *of);
 /* Boot self-test verdicts (nvn_selftest.c): 0 not run, 1 works, 2 failed
    (the mechanism stays off), 3 being tested. */
 extern uint8_t g_nvn_gb_test;   /* give-back (o2n/giveback.h), runs mapped at first use */
@@ -1173,6 +1181,12 @@ bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out);
 /* The image of a texture with levels left out (NvnTex cut): its chain from
    level cut on, laid out as those levels lie in the whole chain. */
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out);
+/* o2n-local. The layout of texture h's storage seen in format, a format of
+   one texel a block with the bytes of a block of h's own (block-compressed)
+   format: a texel a block, the same tile height, levels and layers, so it
+   lies over the same bytes (nvn_dk.c block_alias). */
+bool o2n_nvn_alias_layout(const NvnTexHost *h, uint32_t format, DkImageLayout *out,
+                          uint32_t *why);
 /* The Texture size setting (o2n_nvn_set_texture_size): 0 for full detail. */
 uint32_t o2n_nvn_texture_size(void);
 /* The boot self-test of textures with levels left out (nvn_selftest.c
