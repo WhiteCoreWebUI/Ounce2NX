@@ -46,6 +46,13 @@ __attribute__((format(printf, 1, 2))) static void note(const char *f, ...)
 /* nvn.c */
 static O2nSpin g_raw_lock = O2N_SPIN_INIT, g_nocpu_lock = O2N_SPIN_INIT;
 static uint32_t g_raw_n;
+/* o2n-local: the candidates' list and bind hashes (raw_summary's last line). */
+#define RAW_MAX 32768u
+#define RAW_GOBS 262144u
+#define O2N_RAWGOB_RUN 64u
+static uint32_t g_raw_peak, g_raw_cap;
+static uint64_t g_raw_evict[3];
+static uint64_t g_raw_gob_used[RAW_GOBS / O2N_RAWGOB_RUN / 64u];
 static uint64_t g_raw_made, g_raw_done, g_raw_bytes, g_raw_gone, g_raw_full, g_raw_split,
     g_raw_alias, g_raw_copies, g_raw_logged, g_raw_init_logged;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,

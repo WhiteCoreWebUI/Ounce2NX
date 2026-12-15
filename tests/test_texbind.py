@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-FIRST = '#define RAW_MAX 4096u\n'
+FIRST = '#define RAW_MIN 4096u\n'
 LAST = '/* A GPU buffer copy into a candidate\'s storage'
 
 # Each of these mistakes must fail the model.
@@ -41,6 +41,19 @@ class TexBind(unittest.TestCase):
         r = self.run_model(self.source())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-3000:])
         self.assertIn('texbind passed', r.stdout)
+        print(r.stdout.strip())
+
+    def test_a_list_that_grows_from_16_keeps_every_candidate(self):
+        # o2n-local: the candidates' list doubles from the service thread
+        # (o2n_nvn_raw_want / _take, the model's tick); from 16 it grows while
+        # it holds candidates, and the index (raw_ix_*) follows every move of
+        # raw_remove.
+        text = self.source()
+        self.assertEqual(text.count('#define RAW_MIN 4096u'), 1)
+        r = self.run_model(text.replace('#define RAW_MIN 4096u', '#define RAW_MIN 16u'))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-3000:])
+        self.assertIn('texbind passed', r.stdout)
+        self.assertNotIn('grown 0 times', r.stdout)
         print(r.stdout.strip())
 
     def test_planted_mistakes_are_seen(self):

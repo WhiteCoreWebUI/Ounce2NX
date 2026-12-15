@@ -1555,6 +1555,11 @@ void o2n_nvn_nocpu_sweep(void);
 extern bool g_nvn_raw_bind;
 void o2n_nvn_raw_on(bool on);
 bool o2n_nvn_raw_bound(uint32_t slot, NvnTexHost *t, uint64_t n);
+/* o2n-local (nvn.c): the candidates' list grows from the service thread
+   (malloc cannot run on the game threads that add to it). */
+uint32_t o2n_nvn_raw_want(void);
+void *o2n_nvn_raw_take(void *block, uint32_t cap);
+uint32_t o2n_nvn_raw_entry_size(void);
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t);
 /* Service thread, pool_block of a finalized pool after its GPU blocks are
    gone: its converted ranges go back to the Switch 2's order (nvn.c). */

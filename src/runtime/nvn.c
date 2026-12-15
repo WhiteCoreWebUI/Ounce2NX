@@ -1822,11 +1822,21 @@ static void pkg_copy(uint64_t dst, size_t n)
  * converted goes into the table by CPU address too when its candidate ends
  * (raw_remove), as a flush's does. */
 
-#define RAW_MAX 4096u
+/* o2n-local: the candidates grow from RAW_MIN, doubling, up to RAW_MAX (4096
+   fixed before): a run over Hyrule Field to Lake Hylia held 4096 at once and
+   dropped 1895 more, which then reached the GPU unconverted (ASTC's magenta
+   on the lakeside laboratory, trenches in the ground). */
+#define RAW_MIN 4096u
+#define RAW_MAX 32768u
+/* The candidates by pool and storage start (raw_ix_*): linear probing over
+   twice RAW_MAX slots, each the candidate's index + 1 (0: free). */
+#define RAW_IX_SIZE 65536u
 #define RAW_LOG_FIRST 8u
 #define RAW_LOG_MORE 32u /* lines for rarer events (raw_init, raw_flush) */
 #define RAW_BIND_WHOLE 4u
-#define RAW_GOBS 65536u       /* hashes: 32 MiB of textures converted at a bind */
+/* o2n-local: 128 MiB (32 before; the Lake Hylia run converted 48 and 59
+   textures found no room, staying unconverted). */
+#define RAW_GOBS 262144u      /* hashes: 128 MiB of textures converted at a bind */
 #define RAW_BIND_SAMPLES 16u /* raw_bind_sample */
 
 /* What converted storage reads as (raw_mark, raw_holds). */
@@ -1890,8 +1900,17 @@ static uint64_t g_raw_gob_used[RAW_GOBS / O2N_RAWGOB_RUN / 64u];
 static uint64_t g_raw_bind_n, g_raw_bind_gobs, g_raw_bind_more, g_raw_bind_full, g_raw_bind_busy,
     g_raw_bind_again, g_raw_bind_img, g_raw_bind_now, g_raw_bind_then, g_raw_bind_ns;
 
-static RawTex g_raw[RAW_MAX];
-static uint32_t g_raw_n;
+/* o2n-local: the first RAW_MIN in the image; o2n_nvn_raw_tick moves them to
+   a bigger block from the service thread (malloc cannot run on a game
+   thread, where raw_add runs: libnx's reent is read from the thread's TLS;
+   45c53131 stopped there at its first growth). */
+static RawTex g_raw_first[RAW_MIN];
+static RawTex *g_raw = g_raw_first; /* g_raw_cap entries, under g_raw_lock */
+static uint32_t g_raw_n, g_raw_cap = RAW_MIN, g_raw_peak;
+static uint32_t g_raw_ix[RAW_IX_SIZE];
+/* Candidates dropped with the list at RAW_MAX, by what they were: converted
+   at a bind, converted at init, not converted yet (the harmful kind). */
+static uint64_t g_raw_evict[3];
 static O2nSpin g_raw_lock = O2N_SPIN_INIT;
 /* Candidates by their pool's slot (0: a slot out of range), so that a flush
    of a pool with none walks nothing: a game may hold thousands of
@@ -2141,6 +2160,122 @@ static uint64_t raw_covered(const uint8_t *s, uint64_t room, bool *by_flush)
     return covered;
 }
 
+/* o2n-local: the index of the candidates by (pool slot, storage start).
+   Lock held. */
+static uint32_t raw_ix_home(uint32_t pool_slot, uint64_t base)
+{
+    uint64_t k = (base >> 7) * 0x9E3779B97F4A7C15ull ^ (uint64_t)pool_slot * 0xC2B2AE3D27D4EB4Full;
+    return (uint32_t)(k >> 40) & (RAW_IX_SIZE - 1u);
+}
+
+/* The candidate at (pool_slot, base), or -1. The table is never more than
+   half full (RAW_MAX of RAW_IX_SIZE), so a probe ends at a free slot; the
+   bound keeps a damaged table from looping. */
+static int32_t raw_ix_find(uint32_t pool_slot, uint64_t base)
+{
+    uint32_t s = raw_ix_home(pool_slot, base);
+    for (uint32_t k = 0; k < RAW_IX_SIZE; k++, s = (s + 1u) & (RAW_IX_SIZE - 1u)) {
+        uint32_t v = g_raw_ix[s];
+        if (!v) {
+            return -1;
+        }
+        if (v <= g_raw_n && g_raw[v - 1].pool_slot == pool_slot && g_raw[v - 1].base == base) {
+            return (int32_t)(v - 1);
+        }
+    }
+    return -1;
+}
+
+static void raw_ix_put(uint32_t i)
+{
+    uint32_t s = raw_ix_home(g_raw[i].pool_slot, g_raw[i].base);
+    while (g_raw_ix[s]) {
+        s = (s + 1u) & (RAW_IX_SIZE - 1u);
+    }
+    g_raw_ix[s] = i + 1u;
+}
+
+/* The slot that holds candidate i, or RAW_IX_SIZE (not there: never so
+   unless the table is damaged). */
+static uint32_t raw_ix_slot(uint32_t i)
+{
+    uint32_t s = raw_ix_home(g_raw[i].pool_slot, g_raw[i].base);
+    for (uint32_t k = 0; k < RAW_IX_SIZE && g_raw_ix[s]; k++, s = (s + 1u) & (RAW_IX_SIZE - 1u)) {
+        if (g_raw_ix[s] == i + 1u) {
+            return s;
+        }
+    }
+    return RAW_IX_SIZE;
+}
+
+/* Takes candidate i out (backward shift, no tombstones). */
+static void raw_ix_del(uint32_t i)
+{
+    uint32_t hole = raw_ix_slot(i);
+    if (hole == RAW_IX_SIZE) {
+        return;
+    }
+    g_raw_ix[hole] = 0;
+    for (uint32_t s = (hole + 1u) & (RAW_IX_SIZE - 1u); g_raw_ix[s];
+         s = (s + 1u) & (RAW_IX_SIZE - 1u)) {
+        const RawTex *e = &g_raw[g_raw_ix[s] - 1u];
+        uint32_t home = raw_ix_home(e->pool_slot, e->base);
+        /* Moves back when its home is not inside (hole, s]. */
+        if (((s - home) & (RAW_IX_SIZE - 1u)) >= ((s - hole) & (RAW_IX_SIZE - 1u))) {
+            g_raw_ix[hole] = g_raw_ix[s];
+            g_raw_ix[s] = 0;
+            hole = s;
+        }
+    }
+}
+
+/* The candidate texture slot names, or -1: by its host's index first. */
+static int32_t raw_find_slot(uint32_t slot)
+{
+    const NvnTexHost *h = nvn_tex_host(slot);
+    if (h && h->raw_i < g_raw_n && g_raw[h->raw_i].slot == slot) {
+        return (int32_t)h->raw_i;
+    }
+    for (uint32_t i = 0; i < g_raw_n; i++) {
+        if (g_raw[i].slot == slot) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+/* Room for one more candidate. The list grows on the service thread
+   (o2n_nvn_raw_tick) ahead of need; full (at RAW_MAX, or before the service
+   thread came round) one goes, the least harmful first: converted at a bind
+   (only later rewrites go unseen), then converted at init, an unconverted
+   one last. Lock held; any thread (no allocation here). */
+static void raw_remove(uint32_t i);
+static void raw_room(void)
+{
+    if (g_raw_n < g_raw_cap || !g_raw_n) {
+        return;
+    }
+    static uint32_t at;
+    int32_t pick[2] = {-1, -1};
+    for (uint32_t k = 0; k < g_raw_n; k++) {
+        uint32_t i = (at + k) % g_raw_n;
+        const RawTex *e = &g_raw[i];
+        if (e->bound && e->hi > e->lo && pick[0] < 0) {
+            pick[0] = (int32_t)i;
+            break;
+        }
+        if (e->at_init && pick[1] < 0) {
+            pick[1] = (int32_t)i;
+        }
+    }
+    uint32_t cls = pick[0] >= 0 ? 0u : pick[1] >= 0 ? 1u : 2u;
+    uint32_t i = cls == 0 ? (uint32_t)pick[0] : cls == 1 ? (uint32_t)pick[1] : at % g_raw_n;
+    g_raw_full++;
+    g_raw_evict[cls]++;
+    at = i + 1u;
+    raw_remove(i);
+}
+
 /* Removes candidate i. Lock held. */
 static void raw_remove(uint32_t i)
 {
@@ -2158,9 +2293,17 @@ static void raw_remove(uint32_t i)
         }
     }
     __atomic_fetch_sub(&g_raw_in_pool[raw_pool_ix(g_raw[i].pool_slot)], 1, __ATOMIC_RELAXED);
-    g_raw[i] = g_raw[--g_raw_n];
-    if (i < g_raw_n && (h = nvn_tex_host(g_raw[i].slot)) != NULL) {
-        h->raw_i = i;
+    raw_ix_del(i);
+    uint32_t last = --g_raw_n;
+    if (i < last) {
+        uint32_t at = raw_ix_slot(last);
+        if (at < RAW_IX_SIZE) {
+            g_raw_ix[at] = i + 1u;
+        }
+        g_raw[i] = g_raw[last];
+        if ((h = nvn_tex_host(g_raw[i].slot)) != NULL) {
+            h->raw_i = i;
+        }
     }
 }
 
@@ -2191,7 +2334,7 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
     }
     uint64_t off = (uint64_t)t->off;
     o2n_spin_lock(&g_raw_lock);
-    for (uint32_t i = 0; i < g_raw_n; i++) {
+    for (int32_t i = g_raw_n ? raw_ix_find(p->slot, off) : -1; i >= 0; i = -1) {
         /* A second texture over the same storage: the first one converts it.
            Unless the first was converted at its init and the game has written
            other data there since, or the second reaches further: then the
@@ -2211,17 +2354,10 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
             return false;
         }
     }
-    if (g_raw_n == RAW_MAX) {
-        /* One converted at its init goes first: it only waits for the game to
-           flush other data over it. */
-        static uint32_t at;
-        uint32_t k = 0;
-        while (k < RAW_MAX && !g_raw[(at + k) % RAW_MAX].at_init) {
-            k++;
-        }
-        g_raw_full++;
-        raw_remove(k < RAW_MAX ? (at + k) % RAW_MAX : 0);
-        at = (at + k + 1) % RAW_MAX;
+    raw_room();
+    if (g_raw_n == g_raw_cap) {
+        o2n_spin_unlock(&g_raw_lock);
+        return false;
     }
     g_raw[g_raw_n++] = (RawTex){.slot = t->slot,
                                 .pool_slot = p->slot,
@@ -2233,6 +2369,10 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
     __atomic_fetch_add(&g_raw_in_pool[raw_pool_ix(p->slot)], 1, __ATOMIC_RELAXED);
     g_raw_made++;
     h->raw_i = g_raw_n - 1;
+    raw_ix_put(g_raw_n - 1);
+    if (g_raw_n > g_raw_peak) {
+        g_raw_peak = g_raw_n;
+    }
     h->raw_seen = 0;
     __atomic_store_n(&h->raw, NVN_RAW_WAITS, __ATOMIC_RELAXED);
     o2n_spin_unlock(&g_raw_lock);
@@ -2266,10 +2406,8 @@ static void raw_init(const NvnTex *t, uint64_t skip)
     uint64_t covered = 0;
     RawMark mark;
     o2n_spin_lock(&g_raw_lock);
-    RawTex *e = NULL;
-    for (uint32_t i = 0; i < g_raw_n && !e; i++) {
-        e = g_raw[i].slot == t->slot ? &g_raw[i] : NULL;
-    }
+    int32_t ei = raw_find_slot(t->slot);
+    RawTex *e = ei >= 0 ? &g_raw[ei] : NULL;
     if (!e) {
         o2n_spin_unlock(&g_raw_lock);
         return;
@@ -2350,10 +2488,11 @@ static void raw_drop_locked(uint32_t slot, NvnTexHost *h, uint8_t raw, bool gpu_
     if (raw == NVN_RAW_ALIAS && !gpu_write) {
         return;
     }
-    for (uint32_t i = 0; i < g_raw_n; i++) {
-        if (raw == NVN_RAW_ALIAS ? g_raw[i].pool_slot == h->pool &&
-                                       (int64_t)g_raw[i].base == h->poff
-                                 : g_raw[i].slot == slot) {
+    for (int32_t i = raw == NVN_RAW_ALIAS
+                         ? (h->poff >= 0 && g_raw_n ? raw_ix_find(h->pool, (uint64_t)h->poff) : -1)
+                         : raw_find_slot(slot);
+         i >= 0; i = -1) {
+        {
             g_raw_gone += gpu_write;
             if (gpu_write && g_raw[i].gob >= 0) {
                 g_raw[i].mark.sig = 0; /* what the GPU writes is not noted */
@@ -2386,6 +2525,9 @@ static void raw_pool_gone(uint32_t pool_slot)
     if (!__atomic_load_n(&g_nvn_raw_bind, __ATOMIC_RELAXED)) {
         return;
     }
+    if (!__atomic_load_n(&g_raw_in_pool[raw_pool_ix(pool_slot)], __ATOMIC_RELAXED)) {
+        return;
+    }
     o2n_spin_lock(&g_raw_lock);
     for (uint32_t i = 0; i < g_raw_n;) {
         if (g_raw[i].pool_slot == pool_slot) {
@@ -2400,6 +2542,45 @@ static void raw_pool_gone(uint32_t pool_slot)
 void o2n_nvn_raw_on(bool on)
 {
     g_nvn_raw_bind = on;
+}
+
+/* o2n-local: the candidates' list grows on the service thread (nvn_dk.c
+   raw_tick allocates; this file calls no newlib). o2n_nvn_raw_want: the
+   entries a bigger list should have, 0 while seven eighths of it are not
+   used yet or it is at RAW_MAX. o2n_nvn_raw_take: moves the list into
+   block (room for cap entries) and returns the old block to free (NULL:
+   the image's first one, or block itself when the list changed meanwhile
+   or the lock was held: a game thread may hold it while it waits for
+   memory this runtime gives back). */
+uint32_t o2n_nvn_raw_want(void)
+{
+    uint32_t cap = __atomic_load_n(&g_raw_cap, __ATOMIC_RELAXED);
+    if (cap >= RAW_MAX || __atomic_load_n(&g_raw_n, __ATOMIC_RELAXED) < cap - cap / 8u) {
+        return 0;
+    }
+    return cap * 2u;
+}
+
+void *o2n_nvn_raw_take(void *block, uint32_t cap)
+{
+    if (!block || !o2n_spin_trylock(&g_raw_lock)) {
+        return block;
+    }
+    void *old = block;
+    if (cap > g_raw_cap && g_raw_n <= cap) {
+        o2n_memcpy(block, g_raw, (size_t)g_raw_n * sizeof(RawTex));
+        old = g_raw == g_raw_first ? NULL : g_raw;
+        g_raw = block;
+        __atomic_store_n(&g_raw_cap, cap, __ATOMIC_RELAXED);
+        O2N_INFO("NVN: Switch 2 tiled data candidates: the list grows to %u (o2n-local)", cap);
+    }
+    o2n_spin_unlock(&g_raw_lock);
+    return old;
+}
+
+uint32_t o2n_nvn_raw_entry_size(void)
+{
+    return (uint32_t)sizeof(RawTex);
 }
 
 void o2n_nvn_raw_image(uint32_t slot, NvnTexHost *t)
@@ -2718,6 +2899,20 @@ static void raw_summary(bool final)
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
     g_raw_init_logged = idone + iagain;
+    if (show || final) {
+        /* o2n-local: how full the candidates and the bind hashes got. */
+        uint32_t gob_runs = 0;
+        for (uint32_t w = 0; w < sizeof(g_raw_gob_used) / 8u; w++) {
+            gob_runs += (uint32_t)__builtin_popcountll(g_raw_gob_used[w]);
+        }
+        O2N_INFO("NVN: Switch 2 tiled data candidates (o2n-local): %u now, at most %u, list of %u "
+                 "(up to %u); dropped converted at a bind %lu, at init %lu, unconverted %lu; "
+                 "bind hashes %u of %u MiB in use",
+                 left, g_raw_peak, g_raw_cap, RAW_MAX, (unsigned long)g_raw_evict[0],
+                 (unsigned long)g_raw_evict[1], (unsigned long)g_raw_evict[2],
+                 (uint32_t)((uint64_t)gob_runs * O2N_RAWGOB_RUN * 512u >> 20),
+                 (uint32_t)((uint64_t)RAW_GOBS * 512u >> 20));
+    }
     if (show) {
         O2N_INFO("NVN: Switch 2 tiled CPU data: %lu candidate textures, %lu converted whole at a "
                  "flush (%lu MiB exchanged), %u waiting, %lu written by the GPU, %lu dropped "

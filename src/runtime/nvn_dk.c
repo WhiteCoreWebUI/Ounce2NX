@@ -20025,10 +20025,27 @@ static void ptw_pre(uint64_t n)
    without compute images): the diagnostic frames count from here. */
 #define PASS_FIRST_LATEST 600u
 
+/* o2n-local: tex_bind_convert's list of candidates (nvn.c) grows here, on
+   the service thread, before the game threads fill it. */
+static void raw_tick(void)
+{
+    uint32_t cap = o2n_nvn_raw_want();
+    if (!cap) {
+        return;
+    }
+    void *block = malloc((size_t)cap * o2n_nvn_raw_entry_size());
+    if (!block) {
+        ONCE("NVN: no memory to grow tex_bind_convert's list to %u (o2n-local)", cap);
+        return;
+    }
+    free(o2n_nvn_raw_take(block, cap));
+}
+
 /* At every game present n: ends a summarized frame, starts the next one. */
 static void pass_present(uint64_t n)
 {
     g_presents_seen = n;
+    raw_tick(); /* o2n-local: tex_bind_convert's list grows here */
     /* The queues' last passes are not in the mosaic either. */
     mos_end_frame();
     hunt_end_frame();

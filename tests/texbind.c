@@ -34,6 +34,7 @@ void o2n_spin_yield(void) {}
 #define NVN_RAW_ALIAS 3u
 #define O2N_INFO(...) ((void)0)
 #define o2n_memset memset
+#define o2n_memcpy memcpy
 
 typedef struct {
     uint32_t magic, slot, flags;
@@ -126,8 +127,23 @@ static void put(uint64_t at, uint64_t n) /* the game writes new data */
     memset(g_page + at / 4096, 0, (at + n + 4095) / 4096 - at / 4096);
 }
 
+/* o2n-local: the service thread grows the candidates' list (nvn_dk.c
+   raw_tick): here before every new texture, the list full or not. */
+static uint32_t g_grown;
+static void tick(void)
+{
+    uint32_t cap = o2n_nvn_raw_want();
+    if (cap) {
+        void *block = malloc((size_t)cap * o2n_nvn_raw_entry_size());
+        void *old = o2n_nvn_raw_take(block, cap);
+        g_grown += old != block;
+        free(old);
+    }
+}
+
 static NvnTex make(uint64_t off, uint64_t size, bool asset)
 {
+    tick();
     NvnTex t = {.magic = NVN_TEX_MAGIC, .slot = ++g_slot, .pool = &g_pool, .off = (int64_t)off,
                 .storage_size = size, .width = 4, .height = 4, .levels = 1};
     g_host[t.slot] = (NvnTexHost){.used = 1, .pool = 1, .poff = (int64_t)off};
@@ -315,7 +331,10 @@ int main(void)
         gone(&t[k]);
     }
     CHECK(g_raw_bind_gobs > 1000 && !g_raw_bind_full && !g_raw_bind_busy);
-    printf("texbind passed: %u textures, %lu KiB converted, %lu found converted before\n", g_slot,
-           (unsigned long)(g_raw_bind_gobs / 2), (unsigned long)g_raw_bind_again);
+    CHECK(g_raw_cap >= RAW_MIN && g_raw_n <= g_raw_cap);
+    printf("texbind passed: %u textures, %lu KiB converted, %lu found converted before; "
+           "list of %u (grown %u times, at most %u)\n", g_slot,
+           (unsigned long)(g_raw_bind_gobs / 2), (unsigned long)g_raw_bind_again, g_raw_cap,
+           g_grown, g_raw_peak);
     return 0;
 }
