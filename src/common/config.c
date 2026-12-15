@@ -1876,6 +1876,40 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->self_read_bad_line) {
                 gi->self_read_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_skip_shadow") == 0) {
+            static const char *const k_ss[] = {"off", "on"};
+            int i2 = lookup(val, k_ss, 2);
+            if (i2 >= 0) {
+                gi->skip_shadow = (uint32_t)i2;
+                gi->skip_shadow_sizes = 0;
+            } else {
+                /* Sizes: up to 4 numbers, 64 to 8192. */
+                const char *at = val;
+                uint32_t n = 0;
+                bool ok = true;
+                while (ok && *at) {
+                    while (*at == ' ' || *at == '\t') {
+                        at++;
+                    }
+                    if (!*at) {
+                        break;
+                    }
+                    char *end = NULL;
+                    unsigned long v = strtoul(at, &end, 10);
+                    ok = end != at && v >= 64u && v <= 8192u && n < 4u &&
+                         (*end == 0 || *end == ' ' || *end == '\t');
+                    if (ok) {
+                        gi->skip_shadow_size[n++] = (uint16_t)v;
+                        at = end;
+                    }
+                }
+                if (ok && n) {
+                    gi->skip_shadow = 2u;
+                    gi->skip_shadow_sizes = n;
+                } else if (!gi->skip_shadow_bad_line) {
+                    gi->skip_shadow_bad_line = lineno;
+                }
+            }
         } else if (strcmp(key, "gpu_l2_wait") == 0) {
             static const char *const k_l2w[] = {"off", "barriers", "lists"};
             int i2 = lookup(val, k_l2w, 3);
@@ -1919,6 +1953,20 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "gpu_skip") == 0) {
             if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_mesh_thin") == 0) {
+            /* <n> <key> ...: n from 2 to 255, then one key at least. */
+            char *end = NULL;
+            unsigned long by = strtoul(val, &end, 10);
+            uint32_t from = gi->mesh_thin_n;
+            if (end && end != val && (*end == ' ' || *end == '\t') && by >= 2 && by <= 255 &&
+                o2n_bisect_add_keys(end, gi->mesh_thin, &gi->mesh_thin_n, 64) &&
+                gi->mesh_thin_n > from) {
+                for (uint32_t k = from; k < gi->mesh_thin_n; k++) {
+                    gi->mesh_thin_by[k] = (uint8_t)by;
+                }
+            } else if (!gi->mesh_thin_bad_line) {
+                gi->mesh_thin_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_bisect_ms") == 0) {
             char *end = NULL;

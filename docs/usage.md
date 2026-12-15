@@ -81,6 +81,16 @@ this takes depend on the game. Keep the outputs outside the checkout.
        --pack <pack dir>/shaders.pack <extract dir> <work dir>
    ```
 
+   This one step makes the whole pack the game needs, the desktop app's
+   **Shader pack** step too: what a game needs beyond the defaults is in
+   its profile's `shaders.ini`, which the build reads. For Ocarina of
+   Time ([games/oot-test/shaders.ini](../games/oot-test/shaders.ini)) that is
+   its task and mesh shaders in the forms the runtime draws with, a cap
+   on the scratch memory the pack asks for (without it the game stops at
+   boot), and fewer registers for its dearest pixel shaders. Task and mesh
+   shaders go to `<work dir>/mesh/`; a rerun keeps them while nothing they
+   come from changed.
+
    A rerun continues where it stopped. Options: `-j N` processes at once
    (default: every CPU thread but two), `--mem-gib N` memory for compiles
    (default: the free memory minus 2 GiB), `--best-of-two` builds each shader a second way

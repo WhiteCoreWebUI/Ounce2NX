@@ -2348,4 +2348,186 @@ with the most pixels on screen) with `d98076e4148db34f` and `a8df4b4354adef06` (
 shadow), and `e842ebc3779d1d1a`. Grass and bushes stay out. `101ecb327aafe9b1` is drawn again. In the
 graveyard `d1cb997bfbc1a924` is left out.
 
+**Result.** No crash, some 21,700 frames on the charger (Lake Hylia, the Sacred Forest Meadow, the
+Fire Temple's entrance). The leaves round the meadow are back and the big white shapes are gone. Thin
+dotted lines remain on its walls and trees: the ivy, still left out. The meadow costs 47 ms a frame
+with the leaves (36 without, EVT185). The graveyard was not visited.
+
+Lake Hylia is the slowest place so far, 66 to 69 ms a frame. The passes take about 44 ms of it; the
+other 24 ms a frame are outside every pass. There the runtime adds about 38 full GPU waits a frame:
+`gpu_target_barrier`, from upstream's 0.1.5, puts a barrier where the game drew and then binds other
+render targets with none between. The meadow has 4.6 ms outside the passes.
+
+<p><img src="../../docs/zelda-evt/evt187.jpg" width="480" alt="EVT187"><br><em>On the charger: the Sacred Forest Meadow with its leaves back. The ivy on the walls is still left out, as dotted lines.</em></p>
+
+### EVT188 (12-15)
+
+**Change.** `gpu_target_barrier = alternate`: the barrier is on and off in turns, one frame pacing
+report each, so one run in Lake Hylia compares both. Also the ivy comes back (`edeefae4c37b0257`
+with its depth, `a934ed1af79131cc`).
+
+**Result.** On battery (handheld, GPU at 614 MHz, texture_size 512, fps_limit 60), over the
+windows slower than 25 ms: 45.6 ms a frame between presents. The GPU was busy for 44 to 63 ms of
+the 56 to 67 ms windows: the GPU is what holds it back. Vertex shaders took 14.0 ms a frame, the
+emulated mesh shaders 10.4 ms, the 569x320 colour pass 17 ms. The barrier's on and off windows
+were in different places, so they say nothing about it.
+
+### EVT189 (12-15)
+
+**Change.** Speed before picture: on battery the GPU is the whole bottleneck, and a Switch 1 player
+can take a considerable downgrade. Four switches the profile already had go further:
+
+- `gpu_light_cap = 4`: a pixel takes at most four of its cluster's lights; the light-loop pixel
+  shaders are the dearest of the colour pass.
+- `gpu_probe_every = 12`: a face of the environment map in one frame of twelve (was four); a face
+  costs 4 to 6 ms on battery. Reflections and ambient light follow the camera in about 3.5 s.
+- `gpu_fog_grid = 50`: the fog volumes on a quarter of the game's cells (was half).
+- `gpu_mesh_light = off`: no clear gain since EVT178.
+
+`gpu_target_barrier` still alternates, as in EVT188.
+
+**Result.** On battery, same settings, the same table: 38.6 ms a frame between presents (EVT188:
+45.6), vertex shaders 11.7 ms a frame (14.0), mesh shaders 9.4 ms (10.4), the colour pass 16.0 ms
+(17). The slowest place (frames 7045 to 7284) still took 84 ms a frame, with the GPU busy 63 ms.
+
+### EVT190 (12-15)
+
+**Change.** EVT189 with a new fix pack: 16 of the colour pass's dearest pixel shaders compiled again
+with fewer registers, so more groups of them run at once (`games/oot-test/ps-maxregs.txt`: at most
+128, or 102 for those that had 103 to 128; they came out at 82 to 110, with 2 to 5.5 KiB of local
+memory a warp). Each was first rebuilt byte for byte from its source with the compiler that made the
+card's module, then again with the cap. The six dearest of all were reordered at the binary level in
+EVT168 and stay as they are. No register hazard was found in the new modules.
+
+The shader build is one step now. `tools/shaders/o2n_shbuild.py --profile games/oot-test` (and the
+desktop app's Shader pack step) reads `games/oot-test/shaders.ini` and builds the task and mesh
+shaders too, in the forms the runtime draws with, with the pack's scratch cap (without it the game
+stops at boot) and the register caps above. The uam changes of EVT168 to EVT172 (`--o2n-fast`, the
+loads of `flat_raw`) are in `tools/shaders/uam/o2n-uam.patch` now: before, they were only in the
+compiler of our own builds, and a pack built from the repository could not build the plants.
+
+**Result.** On battery, but in other places than EVT189's and with texture_size 256: 53.6 ms a
+frame over the windows slower than 25 ms (EVT189: 38.6), slower to the player. Most of the run
+was Kakariko in the rain, never measured on battery before: 100 to 105 ms a frame, the GPU busy
+104 ms, the rain's one mesh draw (3fa631a86435d3e8, 166,000 vertices) 18 to 20 ms of it. Of the 16
+new shaders only three were drawn in both runs, too few to tell. What the run did show is the
+target barrier: the windows with it on took 53 to 70 ms a frame and the ones right after, with it
+off, 31 to 35.
+
+### EVT191 (12-15)
+
+**Change.** EVT189 with `gpu_target_barrier = off`, and EVT179's fix pack back on the card
+(EVT190's 16 capped shaders out until a run shows them better). One change against EVT189.
+
+**Result.** Slow everywhere to the player, on battery and then on the charger (handheld both times,
+texture_size 256): 28 to 81 ms a frame over the windows, worst where there are plants or rain. In
+the slowest windows (72 to 80 GPU ms a frame) the emulated mesh shaders took 44 to 50 ms: about 30
+mesh draws a frame alone at 0.7 to 1.2 ms each, the rest in batches. Their time follows the vertices
+they make, 80 to 95 ns a vertex: the rain (3fa631a86435d3e8, 146,000 vertices, and its twin
+a667b8bba94befa2) 17 ms a frame, the leaves and plants 10 to 15. EVT189's cuts (lights, probes, fog)
+touched none of that.
+
+The player saw leaves and grass "dance". Eight screenshots of a burst (about 0.2 s apart, Hyrule
+Field, Link standing) differ only where grass is: rocks, a tree and hills match to JPEG noise, with no
+shift. No camera jitter then, and no extra draws (mesh draws a frame follow the place: 15 in the fast
+windows, 90 in the slow ones): the game's wind sway, seen at 30 to 80 ms a frame of uneven length.
+
+### EVT192 (12-15)
+
+**Change.** `gpu_mesh_thin` (new, [engine switches](../../docs/engine-switches.md)): the listed mesh
+shaders draw one of every n of their mesh workgroups. The runtime gives 256 / n in mesh parameter 7
+and the mesh wrapper (`tools/shaders/o2n_mesh.py`) runs the body only where a hash of the workgroup
+(its task and its number among the task's) falls under it; the others draw nothing. A shader and its
+depth twin, found by equal vertex counts in EVT188 to EVT191's logs, get the same n, or the pre-pass
+would leave holes. Rain 1 in 4 (3fa631a8 + a667b8bb); rain effects and shadows 1 in 3 (acf47e25,
+d4171cf9, e8c66728, a8df4b43, 3500af98); leaves and plants 1 in 2 (fed302d7 + d98076e4, edeefae4 +
+a934ed1a, 066f5daf). Shaders that draw large surfaces (millions of pixels: a203347b, 3a6340a0,
+fed01393) are not listed. n is in game.ini, so it changes without a new pack.
+
+The 12 modules were built by the recipe of the card's (EVT178/179: the full build's jobs, the
+translated GLSL of `o2n-full/mesh-out`, the EVT172 uam, the profile's register caps and probe
+list): with the wrapper of the last commit it gave the card's 12 modules byte for byte, then the new
+wrapper. Registers did not change; local memory stayed or shrank. The hash takes shifts and xors
+only, so the barrier hazard check reads every instruction (46,645, none found).
+
+**Result.** Not played: the player asked for harder cuts first (EVT193).
+
+### EVT193 (12-15)
+
+**Change.** The player: less pretty and steadier, play matters most now. No rain drops (the rain
+mesh 3fa631a86435d3e8 and its twin a667b8bba94befa2, 17 ms a frame in EVT191's rain), no
+acf47e2515a2aad1 (157,000 vertices for 4,300 pixels, seen only in the rain), and no shadows from the
+four mesh shaders that draw only into shadow maps (a8df4b43 the leaves', 3500af98, d4171cf9,
+e8c66728): `gpu_skip`, 20 keys now. Leaves and plants go from 1 in 2 to 1 in 3 (`gpu_mesh_thin`),
+and three more heavy plant shaders with no twin in the logs (f81c2abf8d1249a9, 6a1ceebb6cff56dd,
+e842ebc3779d1d1a) draw 1 in 2: their modules were rebuilt the way EVT192's were, the old wrapper
+first giving the card's byte for byte, with no register or local memory change and no barrier
+hazard (4,941 instructions).
+
+**Result.** Handheld, texture_size 128, fourth_core on. Up to 60 fps in the desert by the Spirit
+Temple, 17 to 48 ms a frame over the log's windows, but important things were no longer drawn and
+the plants looked worse. Two mistakes in the lists: d4171cf9 and e8c66728 draw into the scene's
+own 569x320 depth as well as into the shadow map, so they are not shadows only; f81c2abf draws in
+the main pass with five pixel shaders (materials) and e842ebc3 with one of its own, so they are
+object shaders, not plants, and drawing half their workgroups left half of those objects out.
+Taking a pass's target and size from the log's per-shader lines first would have shown it.
+
+### EVT194 (12-15)
+
+**Change.** Back to what is surely rain, plants or a shadow map. `gpu_skip`: the rain drops
+(3fa631a8 + a667b8bb), acf47e25 (rain only) and the two mesh shaders that draw only into the
+1000x1000 shadow map (a8df4b43, 6a1ceebb). `gpu_mesh_thin = 2`: the leaves and plants with their
+twins (fed302d7 + d98076e4, edeefae4 + a934ed1a) and 066f5daf with its 284x160 depth pass
+3500af98. d4171cf9, e8c66728, f81c2abf and e842ebc3 draw everything again. Same fix pack as
+EVT193: a rebuilt module with no `gpu_mesh_thin` line draws all its workgroups.
+
+**Result.** Handheld, texture_size 128, fourth_core on. The desert is fine now (16.6 to 17.5 ms
+a frame, the 60 fps limit, over four windows); 28 to 41 ms elsewhere. Kakariko stays slow: 55 to
+63 ms a frame, 57 to 61 ms of it on the GPU, and the plants looked wrong. In two prints 0.2 s apart
+with Link standing still, different tufts are drawn: which workgroups `gpu_mesh_thin` keeps follows
+the task workgroups' order, and that order changes from frame to frame. Drawn 1 in 2, the four
+plant shaders still took 10 to 12 ms a frame in Kakariko (fed302d7 4 ms, edeefae4 2.5,
+a934ed1a 2 to 2.7, d98076e4 1.2 to 2.2); the rest is the town itself, many small draws of 1 to 2 ms.
+
+### EVT195 (12-15)
+
+**Change.** No plants: fed302d7 + d98076e4 and edeefae4 + a934ed1a join `gpu_skip`, which keeps
+the rain drops, acf47e25 and the two shadow-map-only mesh shaders out as in EVT194.
+`gpu_mesh_thin` is not used any more; 066f5daf and 3500af98 (the 284x160 pass) draw everything
+again. Same fix pack as EVT193.
+
+**Result.** No plants anywhere, and the player finds it a fair cut for play. The desert keeps
+the 60 fps limit; Kakariko went from 55 to 63 ms a frame to 49 to 52 (GPU busy 48.6 to 51.4 ms).
+Where those go, by pass: the two main scene passes take 31 ms with about 1,150 draws each (the
+town's houses, walls, people and objects; 175 and 54 shader pairs), the shadow maps about 3 ms,
+transparencies and effects about 3, clears and copies 3 to 5. The terrain's mesh shader
+(101ecb32) shows 6 ms a frame, but its pixel shader is tiny (91 lines, 2 texture reads) and all
+the mesh draws drawn alone take 2.6 ms a frame together: the 6 ms is mostly queue 1 waiting there.
+Queue 1 was held 10.9 ms a frame at waits, 9.3 of them for queue 2, the compute queue (the GPU runs
+one queue at a time). EVT180's timed frame had about 13 ms of compute there: light lists 2.7, an
+unnamed 64x64 dispatch (292c4efd) 3.3 plus four after it 1.9, fog 2.4, six small 32x32 ones 1.4.
+Few shaders draw only into the shadow maps (1 ms in Kakariko): the others draw the scene as well.
+
+### EVT196 (12-15)
+
+**Change.** `gpu_skip_shadow` (new, [engine switches](../../docs/engine-switches.md)): every draw
+and mesh draw into a depth-only render target that is square and 512 pixels or more on a side is
+left out. Those are Zelda's shadow maps (1000x1000, 1600x1600, 512 to 518); its 256x144 and
+284x160 depth passes are not square and stay. The game's clears still run, so nothing is in shadow.
+For the next cut, the player holds the D-pad's left and down in Kakariko: that frame is timed with
+every queue's work (`gpu_queue_times` is on), which names what the compute queue spends there.
+
+**Result.** Cut too much: water, trees and more went missing. About 100 draws a frame were left
+out. Only the 1000x1000 targets (depth format 0x32, 125 draws with the leaves' shadow shaders
+EVT194 had already left out) are shadow maps; the square 1600x1600 and 512 to 518 targets have
+another format (0x34, as the 256x144 and 284x160 depth passes) and take large surfaces such as the
+terrain's (3a6340a0, a203347b), likely depth seen from above that the water and the trees read.
+No frame was timed with the D-pad in this run.
+
+### EVT197 (12-15)
+
+**Change.** `gpu_skip_shadow` takes the sizes of the square depth-only targets to leave out (up to
+4; `on` keeps meaning 512 or more). The profile gives `1000`: only the shadow maps, about 1.3 ms a
+frame in Kakariko (EVT195).
+
 **Result.** Not tested yet.

@@ -1114,6 +1114,14 @@ typedef struct {
     uint64_t skip[64];
     uint32_t skip_n;
     uint32_t skip_bad_line;
+    /* gpu_mesh_thin = <n> <key> ... (lines add up, at most 64 keys; n from 2
+       to 255): the listed mesh shaders draw one of every n of their mesh
+       workgroups (o2n/gfx.h o2n_nvn_set_mesh_thin). A bad line sets
+       mesh_thin_bad_line; the boot refuses. */
+    uint64_t mesh_thin[64];
+    uint8_t mesh_thin_by[64];
+    uint32_t mesh_thin_n;
+    uint32_t mesh_thin_bad_line;
     /* gpu_marks = on | off: a diagnostic GPU timestamp before each draw and
        dispatch, named in GPU fault reports. A bad value sets
        marks_bad_line; the boot refuses. */
@@ -1185,6 +1193,16 @@ typedef struct {
        self_read_bad_line; the boot refuses. */
     uint32_t self_read;
     uint32_t self_read_bad_line;
+    /* gpu_skip_shadow = off | on | <size> ... (off, the default, is 0): every
+       draw and mesh draw into a depth-only render target that is square is
+       left out, if it is 512 pixels or more on a side (on, 1) or one of the
+       sizes given (2; skip_shadow_size, up to 4, 64 to 8192), a shadow map
+       (nvn_dk.c OP_RENDER_TARGETS). A bad value sets skip_shadow_bad_line;
+       the boot refuses. */
+    uint32_t skip_shadow;
+    uint32_t skip_shadow_sizes;
+    uint16_t skip_shadow_size[4];
+    uint32_t skip_shadow_bad_line;
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of

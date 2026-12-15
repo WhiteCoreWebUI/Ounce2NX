@@ -63,6 +63,13 @@ in a task-fed mesh shader that one only writes its primitives' indices as unused
 it ran the whole body on task 0's payload: 58 to 440 us for each draw the game's condition rejected
 (gpu_mesh_cond), 16 to 25 of them a frame.
 
+gpu_mesh_thin (EVT192): mesh parameter 7's bits 8-15 hold t, 256 / n for a shader listed with n
+(0: every workgroup). A mesh workgroup runs its body when the low byte of THIN_KEEP's hash of what
+it is, (its task, its number among the task's mesh workgroups) for a task-fed shader and its number
+in the draw for the others, is below t; the others write unused primitives only, as a workgroup no
+task launched does. The hash takes shifts and xors only, no multiply or division. A shader and its depth
+twin, given the same n, launch the same workgroups and so keep the same ones.
+
 gpu_mesh_indexed: with mesh parameter 7 bit 0 set, a mesh shader of 3 vertices a primitive writes
 an unused primitive's indices as its workgroup's vertex 0 (a triangle of no area) instead of
 0xffffffff, so the index words can be drawn as an index buffer with vertex_shader(i, indexed=True)
@@ -107,6 +114,23 @@ C0_SSBO = {"ts": 0x670, "ms": 0x770}
 STAGE_BANK = {"ts": 26, "ms": 26}  # c[25 + 1]: NVN2's second graphics stage (hull or mesh)
 # Storage buffer bindings of the wrapper's own buffers (the translator numbers the game's from 0).
 SB_PARAM, SB_VTX, SB_IDX = 13, 14, 15
+# gpu_mesh_thin (module docstring): after the parameter block's declaration.
+THIN_KEEP = """
+// gpu_mesh_thin (tools/shaders/o2n_mesh.py): whether this workgroup runs its body.
+bool o2n_thin_keep(uint a, uint b)
+{
+    uint t = (o2n_mp[7] >> 8) & 0xffu;
+    uint h = a ^ (b << 16) ^ (b >> 16) ^ 0x9e3779b9u;
+    h ^= h << 13;
+    h ^= h >> 17;
+    h ^= h << 5;
+    h += 0x7f4a7c15u;
+    h ^= h << 13;
+    h ^= h >> 17;
+    h ^= h << 5;
+    return t == 0u || (h & 0xffu) < t;
+}
+"""
 SB_TPAY, SB_TMAP = 11, 12  # a task-fed mesh shader's: the tasks' payloads, each workgroup's {task, number}
 SB_TARGS = 12  # a task shader's: the mesh parameter block, for gpu_mesh_task_args
 TASK_COUNT_AT = 4  # the payload header word that holds the mesh workgroups a task launches
@@ -1087,7 +1111,7 @@ uint o2n_vb = 0u, o2n_ib = 0u;
 layout (binding = {SB_PARAM}, std430) readonly buffer _o2n_mp {{ uint o2n_mp[]; }};
 layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_mv {{ uint o2n_mv[]; }};
 layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }};
-
+{THIN_KEEP}
 {SHORT_SHIFTS.strip()}
 
 uint o2n_vertex(uint v)
@@ -1120,6 +1144,7 @@ void o2n_index(uint n, uint v)
                  f"layout (binding = {SB_TMAP}, std430) readonly buffer _o2n_tmap {{ uint o2n_tmap[]; }};\n")
         params = "    uint p0 = o2n_mp[0], p2 = o2n_mp[2], p3 = o2n_mp[3], p7 = o2n_mp[7], stride = o2n_mp[13], p14 = o2n_mp[14];\n"
         live = "gi < min(p3, p2)"
+        keep = "tt, kk"
         start = f"""        uint tt = o2n_tmap[2u * gi], kk = o2n_tmap[2u * gi + 1u];
         uint from = min(tt, max(p14, 1u) - 1u) * stride;
         if (lid < {(INPUT >> 2) + 1}u)
@@ -1141,6 +1166,7 @@ void o2n_index(uint n, uint v)
         tdecl = ""
         params = "    uint p0 = o2n_mp[0], p7 = o2n_mp[7];\n"
         live = "true"
+        keep = "gi, 0u"
         start = f"""        for (uint w = lid; w < {low + 1}u; w += {threads}u)
         {{
             shared_memory[w] = w == 0u ? gi : 0u;
@@ -1173,7 +1199,10 @@ void main()
         }}
         memoryBarrierShared();
         barrier();
-        o2n_mesh_body();
+        if (o2n_thin_keep({keep}))
+        {{
+            o2n_mesh_body();
+        }}
         memoryBarrierShared();
         barrier();
         np = min(o2n_np, {max_p}u) * {verts}u;
@@ -1224,7 +1253,9 @@ def wrap_compute(glsl, i, direct=False, fast=False, flat=False):
         uint k = p * {pw}u;
 {sets}    }}
 """
+    keep = "o2n_mp[0] + gl_WorkGroupID.x, 0u"
     if i["task"]:
+        keep = "tt, kk"
         # Its task's payload into the input, its number among the task's mesh workgroups as its own.
         tw = i["payload"] // 4
         decl = (f"layout (binding = {SB_TPAY}, std430) readonly buffer _o2n_tpay {{ uint o2n_tpay[]; }};\n"
@@ -1273,7 +1304,7 @@ def wrap_compute(glsl, i, direct=False, fast=False, flat=False):
 layout (binding = {SB_PARAM}, std430) readonly buffer _o2n_mp {{ uint o2n_mp[]; }};
 layout (binding = {SB_VTX}, std430) writeonly buffer _o2n_mv {{ uint o2n_mv[]; }};
 layout (binding = {SB_IDX}, std430) writeonly buffer _o2n_mi {{ uint o2n_mi[]; }};
-{decl}
+{decl}{THIN_KEEP}
 void main()
 {{
     uint lid = gl_LocalInvocationID.x;
@@ -1285,7 +1316,10 @@ void main()
     barrier();
 {start}    memoryBarrierShared();
     barrier();
-    o2n_mesh_body();
+    if (o2n_thin_keep({keep}))
+    {{
+        o2n_mesh_body();
+    }}
     memoryBarrierShared();
     barrier();
     uint g = gl_WorkGroupID.x;

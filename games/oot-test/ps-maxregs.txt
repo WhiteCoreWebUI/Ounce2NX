@@ -1,0 +1,19 @@
+# The pixel shaders that get at most so many registers (tools/shaders/o2n_shbuild.py, shaders.ini maxregs):
+# the dearest of the colour pass that used more than 102. Fewer registers let more groups of 32 threads
+# wait on memory at once (128: four a partition, 102: five; what does not fit goes to local memory). EVT190.
+19f99e925937b038 102
+2920a0c622f70284 128
+2a712d1a62f11442 102
+2b5fad7018e412fc 128
+40a2397fa01ab4ff 102
+438955b0098580f7 128
+532aee6a773cb469 128
+65047c3efb950429 128
+69fedcf09af53674 128
+7b0a886903a664b2 128
+7d2a4e2233a1a054 102
+83449d9034a432e3 102
+89886048d4335bc7 128
+9dcb6e8cf9685f40 128
+e49b1d302b2d7664 128
+fc72b5371ef4788e 102

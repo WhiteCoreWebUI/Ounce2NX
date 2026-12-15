@@ -2265,6 +2265,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_self_read must be copy or off", O2N_GAME_INFO_NAME,
              gi->self_read_bad_line);
     }
+    if (gi->skip_shadow_bad_line) {
+        FAIL("%s line %u: gpu_skip_shadow must be off, on, or up to 4 sizes from 64 to 8192",
+             O2N_GAME_INFO_NAME,
+             gi->skip_shadow_bad_line);
+    }
     if (gi->l2_wait_bad_line) {
         FAIL("%s line %u: gpu_l2_wait must be off, barriers or lists", O2N_GAME_INFO_NAME,
              gi->l2_wait_bad_line);
@@ -2288,6 +2293,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->skip_bad_line) {
         FAIL("%s line %u: gpu_skip takes 16-digit shader keys (64 in all)", O2N_GAME_INFO_NAME,
              gi->skip_bad_line);
+    }
+    if (gi->mesh_thin_bad_line) {
+        FAIL("%s line %u: gpu_mesh_thin takes a number from 2 to 255, then 16-digit mesh shader "
+             "keys (64 in all)",
+             O2N_GAME_INFO_NAME, gi->mesh_thin_bad_line);
     }
     if (gi->stall_samples_bad_line) {
         FAIL("%s line %u: stall_samples must be two whole seconds, 5 <= first < second <= "
@@ -3345,6 +3355,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "target itself)",
                  O2N_GAME_INFO_NAME);
     }
+    if (gi->skip_shadow) {
+        o2n_nvn_set_skip_shadow(gi->skip_shadow_size, gi->skip_shadow == 2u ? gi->skip_shadow_sizes : 0u);
+        if (gi->skip_shadow == 2u) {
+            O2N_INFO("%s: gpu_skip_shadow: draws into square depth-only targets of %u pixels a side "
+                     "(%u size(s) listed; shadow maps) are left out",
+                     O2N_GAME_INFO_NAME, gi->skip_shadow_size[0], gi->skip_shadow_sizes);
+        } else {
+            O2N_INFO("%s: gpu_skip_shadow: draws into square depth-only targets of 512 pixels or more "
+                     "(shadow maps) are left out",
+                     O2N_GAME_INFO_NAME);
+        }
+    }
     if (gi->zcull) {
         o2n_nvn_set_zcull(gi->zcull);
         O2N_INFO("%s: gpu_zcull: %s", O2N_GAME_INFO_NAME,
@@ -3375,6 +3397,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("%s: gpu_kick_split on: the GPU driver gets command entries in parts of 512 "
                  "(can hang a game)",
                  O2N_GAME_INFO_NAME);
+    }
+    if (gi->mesh_thin_n) {
+        o2n_nvn_set_mesh_thin(gi->mesh_thin, gi->mesh_thin_by, gi->mesh_thin_n);
+        O2N_INFO("%s: gpu_mesh_thin: %u mesh shader(s) draw one of every 2 to 255 of their "
+                 "workgroups (with a pack built since EVT192)",
+                 O2N_GAME_INFO_NAME, gi->mesh_thin_n);
     }
     if (gi->skip_n) {
         o2n_nvn_set_skip(gi->skip, gi->skip_n);

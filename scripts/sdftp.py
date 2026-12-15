@@ -882,6 +882,20 @@ def read_memory_pack(path):
     return v
 
 
+def read_skip_shadow(path):
+    """The profile's 'gpu_skip_shadow = off|on|<size> ...' value (up to 4 sizes, 64 to 8192), or None."""
+    lines = read_key_lines(path, "gpu_skip_shadow")
+    if not lines:
+        return None
+    at, v = lines[-1]
+    v = " ".join(v.split())
+    sizes = v.split(" ")
+    if v not in ("off", "on") and not (1 <= len(sizes) <= 4 and
+                                       all(s.isdigit() and 64 <= int(s) <= 8192 for s in sizes)):
+        die("%s: gpu_skip_shadow must be off, on, or up to 4 sizes from 64 to 8192" % at)
+    return v
+
+
 def read_fog_grid(path):
     """The profile's 'gpu_fog_grid = off|50..90|alternate' value, or None."""
     lines = read_key_lines(path, "gpu_fog_grid")
@@ -1022,6 +1036,23 @@ def read_skip(path):
     if len(keys) > 64:
         die("%s: gpu_skip lists %d keys (64 at most)" % (path, len(keys)))
     return keys
+
+
+def read_mesh_thin(path):
+    """The profile's 'gpu_mesh_thin = <n> <key> ...' lines (docs/profile.md) as [(n, [keys])]."""
+    out, total = [], 0
+    for at, v in read_key_lines(path, "gpu_mesh_thin"):
+        w = v.replace(",", " ").split()
+        if len(w) < 2 or not w[0].isdigit() or not 2 <= int(w[0]) <= 255:
+            die("%s: gpu_mesh_thin takes a number from 2 to 255, then mesh shader keys" % at)
+        for k in w[1:]:
+            if len(k) != 16 or any(c not in "0123456789abcdefABCDEF" for c in k):
+                die("%s: gpu_mesh_thin takes 16-digit shader keys" % at)
+        out.append((int(w[0]), [k.lower() for k in w[1:]]))
+        total += len(w) - 1
+    if total > 64:
+        die("%s: gpu_mesh_thin lists %d keys (64 at most)" % (path, total))
+    return out
 
 
 def read_marks(path):
@@ -1985,6 +2016,11 @@ def ini_text(profile):
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
+    ss = read_skip_shadow(profile)
+    if ss:
+        info += "# Draws into square depth-only targets of these sizes (shadow maps) are left out (o2n/config.h).\n"
+        info += "gpu_skip_shadow = %s\n" % ss
+        print("game.ini: gpu_skip_shadow = %s" % ss)
     fg = read_fog_grid(profile)
     if fg:
         info += "# The fog volumes' cells, in per cent of the game's each way (o2n/config.h).\n"
@@ -2131,6 +2167,12 @@ def ini_text(profile):
         info += "".join("gpu_skip = %s\n" % " ".join(skeys[i:i + 16])
                         for i in range(0, len(skeys), 16))
         print("game.ini: gpu_skip with %d shader(s)" % len(skeys))
+    thin = read_mesh_thin(profile)
+    if thin:
+        info += "# Mesh shaders that draw one of every n of their workgroups (docs/engine-switches.md).\n"
+        info += "".join("gpu_mesh_thin = %d %s\n" % (n, " ".join(ks[i:i + 16]))
+                        for n, ks in thin for i in range(0, len(ks), 16))
+        print("game.ini: gpu_mesh_thin with %d shader(s)" % sum(len(ks) for _n, ks in thin))
     marks = read_marks(profile)
     if marks:
         info += "# A diagnostic: a GPU timestamp before each draw and dispatch (docs/profile.md).\n"

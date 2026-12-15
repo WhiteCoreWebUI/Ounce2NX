@@ -116,7 +116,19 @@ class Indexed(unittest.TestCase):
         for verts in (1,2):
             g=self.wrapped(verts)
             self.assertIn('uint unused = 0xffffffffu;',g)
-            self.assertNotIn('o2n_mp[7]',g)
+            # Bit 0 (gpu_mesh_indexed) is not read; bits 8-15 are, by gpu_mesh_thin.
+            self.assertNotIn('o2n_mp[7] & 1u',g)
+            self.assertIn('uint t = (o2n_mp[7] >> 8) & 0xffu;',g)
+
+    def test_thinning_keeps_every_workgroup_at_zero(self):
+        for verts in (1,3):
+            g=self.wrapped(verts)
+            self.assertIn('return t == 0u || (h & 0xffu) < t;',g)
+            self.assertIn('if (o2n_thin_keep(',g)
+            # No multiply or division in the hash: the hazard check reads what they compile to.
+            keep=g[g.index('bool o2n_thin_keep'):g.index('void main')]
+            self.assertNotIn('*',keep)
+            self.assertNotIn('%',keep)
 
     def test_indexed_vertex_shader_reads_its_own_vertex(self):
         i=mesh_info(3)

@@ -442,6 +442,14 @@ void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
    game that stops on the failed GPU work does not cut it off. */
 void o2n_nvn_fault_report_wait(uint32_t ms);
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n);
+/* gpu_mesh_thin: the listed mesh shaders draw one of every by[i] (2 to 255)
+   of their mesh workgroups: the runtime gives 256 / by[i] in mesh parameter
+   7's bits 8-15, and the mesh wrapper (tools/shaders/o2n_mesh.py) runs the body
+   of the workgroups a hash of keeps, unused primitives in the others. A
+   shader and its depth twin listed with the same n leave out the same
+   workgroups. A module built before EVT192 draws them all. Boot, before the
+   first draw. */
+void o2n_nvn_set_mesh_thin(const uint64_t *keys, const uint8_t *by, uint32_t n);
 /* gpu_marks: a GPU timestamp before each draw and dispatch, so a GPU fault
    report names the last one the GPU passed (a diagnostic). Boot. */
 void o2n_nvn_set_marks(bool on);
@@ -475,6 +483,10 @@ void o2n_nvn_set_target_barrier(uint32_t mode);
 /* o2n-local: gpu_self_read (O2N_SELF_READ_*, o2n/config.h): off lets a draw
    that samples its own colour target read the target itself. Boot. */
 void o2n_nvn_set_self_read(uint32_t mode);
+/* gpu_skip_shadow: draws and mesh draws into a depth-only render target that
+   is square and, with n sizes, one of them a side, without, 512 pixels or
+   more (a shadow map) are left out; the game's clears of it still run. Boot. */
+void o2n_nvn_set_skip_shadow(const uint16_t *sizes, uint32_t n);
 /* gpu_l2_wait: bit 1 SetReference before each L2 cache flush in a list,
    as the Switch 1 driver sends it at a game barrier; bit 2 also at each
    list's end and before a lone fence, ahead of deko3d's L2 flush after

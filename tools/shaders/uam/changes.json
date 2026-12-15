@@ -91,6 +91,11 @@
         {"glsl": "o2n_gs_passthrough"},
         {"glsl": "o2n_omap"}
       ]
+    },
+    {
+      "id": "f285b2e5483e516e",
+      "what": "the uam the fork's Ocarina of Time packs were built with since EVT168 to EVT172: --o2n-fast (dependency barriers kept in flight across blocks, the flushes of o2n_mesh.py's pure_flush seen through) and the global loads of o2n_mesh.py's flat_raw. It gave the same modules as that uam for 240 compiles of the game's pixel, mesh and vertex shaders, plain and --o2n-fast. Every shader is compiled again",
+      "rule": [{"glsl": "^"}]
     }
   ]
 }

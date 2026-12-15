@@ -7,7 +7,9 @@ usage: o2n_shbuild.py --profile <profile> [options] <extract dir> <work dir>
                   failed.txt; a rerun continues where the last one stopped
 
 options:
-  --profile DIR   the game's profile (games/<folder>). Each of its
+  --profile DIR   the game's profile (games/<folder>); its shaders.ini, if
+                  it has one, says how the game's pack is built (below).
+                  Each of its
                   shader_swap lines names a replacement written for the game,
                   <profile folder>/custom_shaders/<replacement key>.glsl (a
                   version's versions/<version>/custom_shaders first); it is
@@ -120,6 +122,31 @@ not, while the first version compiled with it. b/pick/ holds the modules taken, 
 first version's in the pack; results.tsv names each and summary.txt counts
 them. Off by default: it costs a second translation of every shader and
 the compiles of those that differ, and it rarely finds a better one.
+
+The profile's shaders.ini (optional) holds what a game's pack needs beyond
+the defaults, so a plain build, and the GUI's Shader pack step, make the
+pack the game runs with. 'name = value' lines, '#' starts a comment; a
+file it names is in the profile folder:
+  gfx_scratch_max  the pack's --gfx-scratch-max (tools/host/o2n_shpack.py):
+                   Ocarina of Time stops at boot when its pack asks for
+                   more scratch memory per warp than 0xe000
+  maxregs          a '<key> <n>' list, as --maxregs (whose caps come after
+                   it, so they win)
+  mesh             'off', or the switches of o2n_meshbuild.py without their
+                   dashes: indexed-vs direct-out direct-task fast flat-raw
+                   light-step (the runtime's gpu_mesh_* switches name the
+                   ones they need)
+  mesh_skip_hidden, mesh_one_probe, mesh_maxregs
+                   o2n_meshbuild.py's --skip-hidden, --one-probe and
+                   --maxregs lists
+
+Task and mesh shaders (stages ts and ms of the extraction) are built too,
+unless mesh = off: their translator jobs (o2n_mesh.py) in <work dir>/mesh/in,
+their GLSL in mesh/glsl, and o2n_meshbuild.py's modules in mesh/out, which
+go into the pack ahead of the other shaders. With --keys, only the listed
+ones. A rerun with the same tools, settings, lists and shaders keeps
+mesh/out. 'fast' needs a uam with --o2n-fast: with one that lacks it, the
+build says so and leaves it out (the modules are slower, not wrong).
 """
 import collections
 import concurrent.futures as cf
@@ -138,6 +165,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
+MESHBUILD = os.path.join(ROOT, "tools", "shaders", "o2n_meshbuild.py")
 GSFOLD = os.path.join(ROOT, "tools", "shaders", "o2n_gsfold.py")
 UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
@@ -503,6 +531,9 @@ class Opts:
         if self.profile and self.no_profile:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
+        self.build = profile_build(self.profile) if self.profile else {}
+        if "maxregs" in self.build:  # the profile's caps, then --maxregs's over them
+            self.maxregs = dict(read_maxregs(self.build["maxregs"]), **self.maxregs)
         self.host_answers = {}
         if self.host:
             self.host_answers = read_host(self.host, "--host")
@@ -544,6 +575,46 @@ def profile_host(path):
     runtime's compact table, as its mesh shader builds (o2n_mesh.py) expect."""
     f = os.path.join(path, PROFILE_HOST)
     return read_host(f, "the profile's") if os.path.isfile(f) else {}
+
+
+BUILD_INI = "shaders.ini"  # a profile's own build settings (the docstring's "The profile's shaders.ini")
+MESH_SWITCHES = ("indexed-vs", "direct-out", "direct-task", "fast", "flat-raw", "light-step")
+MESH_LISTS = {"mesh_skip_hidden": "--skip-hidden=", "mesh_one_probe": "--one-probe=",
+              "mesh_maxregs": "--maxregs="}
+
+
+def profile_build(path):
+    """The profile's shaders.ini as {name: value} (a file's value as its
+    path), {} without the file."""
+    f = os.path.join(path, BUILD_INI)
+    conf = {}
+    if not os.path.isfile(f):
+        return conf
+    with open(f) as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            name, eq, value = (x.strip() for x in line.partition("="))
+            if not eq or not value:
+                die("%s line %d: want 'name = value'" % (f, n))
+            if name == "gfx_scratch_max":
+                try:
+                    int(value, 0)
+                except ValueError:
+                    die("%s line %d: gfx_scratch_max wants a number such as 0xe000" % (f, n))
+            elif name == "mesh":
+                words = value.split()
+                if words != ["off"] and any(w not in MESH_SWITCHES for w in words):
+                    die("%s line %d: mesh wants off, or some of: %s" % (f, n, " ".join(MESH_SWITCHES)))
+            elif name in MESH_LISTS or name == "maxregs":
+                value = os.path.abspath(os.path.join(path, value))
+                if not os.path.isfile(value):
+                    die("%s line %d: %s not found" % (f, n, value))
+            else:
+                die("%s line %d: unknown setting %s" % (f, n, name))
+            conf[name] = value
+    return conf
 
 
 SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
@@ -1595,6 +1666,133 @@ def norm(msg):
     return re.sub(r"'[^']*'", "'X'", msg)[:160]
 
 
+def mesh_rows(d):
+    """The extraction's task and mesh shaders: (key, stage, part, offset, control length, code length)."""
+    rows = []
+    with open(os.path.join(d, "shaders.tsv")) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if p[0] != "key" and len(p) >= 6 and p[1] in MESH_STAGES:
+                rows.append((p[0], p[1], p[2], int(p[3]), int(p[4]), int(p[5])))
+    return rows
+
+
+def uam_has(uam, option):
+    """Whether the uam binary knows an option (its name, without the dashes, is in the binary)."""
+    try:
+        with open(uam, "rb") as f:
+            return option.lstrip("-").encode() in f.read()
+    except OSError:
+        return False
+
+
+def mesh_build(opts):
+    """The task and mesh shaders (see the docstring): <work dir>/mesh/out, or
+    None when there are none to build."""
+    conf = opts.build
+    words = conf.get("mesh", "").split()
+    if words == ["off"]:
+        return None
+    rows = mesh_rows(opts.extract)
+    if opts.keys:
+        want = set()
+        for path in opts.keys:
+            with open(path) as f:
+                want.update(w[0] for w in (line.split() for line in f) if w and KEY.fullmatch(w[0]))
+        rows = [r for r in rows if r[0] in want]
+    if not rows:
+        return None
+    if "fast" in words and not uam_has(opts.uam, "--o2n-fast"):
+        print("o2n_shbuild: this uam has no --o2n-fast: the task and mesh shaders are built without "
+              "'fast' (shaders.ini), slower but right", flush=True)
+        words = [w for w in words if w != "fast"]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import o2n_mesh as om
+    md = os.path.join(opts.work, "mesh")
+    ind, gd, out = (os.path.join(md, s) for s in ("in", "glsl", "out"))
+    shutil.rmtree(ind, ignore_errors=True)
+    os.makedirs(ind)
+    jobs, skipped, h = [], [], hashlib.sha256()
+    parts = {}
+    try:
+        for k, st, part, off, nctl, ncode in sorted(rows):
+            p = parts.get(part) or parts.setdefault(part, open(os.path.join(opts.extract, "parts", part), "rb"))
+            p.seek(off)
+            ctl = p.read(nctl)
+            area = p.read(ncode)
+            h.update(k.encode() + ctl + area)
+            i, why = (om.mesh_info if st == "ms" else om.task_info)(ctl, area)
+            if why:
+                skipped.append("%s %s %s" % (k, st, why))
+                continue
+            a, e = struct.unpack_from("<II", ctl, 0x40)
+            base = os.path.join(ind, k)
+            for ext, data in ((".code", area[om.SPH:i["ilen"]]), (".ctl", ctl), (".area", area)):
+                with open(base + ext, "wb") as f:
+                    f.write(data)
+            c1 = None
+            if a < e <= len(area):
+                c1 = base + ".c1"
+                with open(c1, "wb") as f:
+                    f.write(area[a:e])
+            j = (om.job if st == "ms" else om.task_job)(k, i, base + ".code", c1)
+            j["ctl"], j["area"] = base + ".ctl", base + ".area"
+            jobs.append(j)
+    finally:
+        for f in parts.values():
+            f.close()
+    args = ["--" + w for w in words] + [MESH_LISTS[n] + conf[n] for n in sorted(MESH_LISTS) if n in conf]
+    here = os.path.dirname(os.path.abspath(__file__))
+    stamp = {"uam": opts.tools["uam"], "xlate": opts.tools["xlate"], "args": args,
+             "lists": {n: file_hash([conf[n]]) for n in sorted(MESH_LISTS) if n in conf},
+             "tools": file_hash([os.path.join(here, f) for f in (
+                 "o2n_mesh.py", "o2n_meshbuild.py", "o2n_hidden.py", "o2n_probe.py")]),
+             "shaders": h.hexdigest()}
+    stamp_path = os.path.join(md, "stamp.json")
+    if read_json(stamp_path) == stamp and os.path.isdir(os.path.join(out, "dksh")):
+        shutil.rmtree(ind, ignore_errors=True)
+        print("o2n_shbuild: %d task and mesh shaders: kept from the last build" % len(jobs), flush=True)
+        return out
+    with contextlib.suppress(OSError):
+        os.unlink(stamp_path)
+    for d in (gd, out):
+        shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(gd)
+    jp = os.path.join(md, "jobs.json")
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    with open(os.path.join(md, "skipped.txt"), "w") as f:
+        f.writelines(s + "\n" for s in skipped)
+    print("o2n_shbuild: %d task and mesh shaders (%d left out, mesh/skipped.txt): translating" % (
+        len(jobs), len(skipped)), flush=True)
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd], capture_output=True, text=True)
+    failed = [line.split("\t")[1] for line in r.stderr.splitlines() if line.startswith("FAIL\t")]
+    if r.returncode not in (0, 1) and not failed:
+        die("the translator failed on the task and mesh shaders: %s" % r.stderr.strip()[-500:])
+    if failed:
+        print("o2n_shbuild: %d task and mesh shaders did not translate (first: %s)" % (
+            len(failed), failed[0]), flush=True)
+    jobs = [j for j in jobs if os.path.exists(os.path.join(gd, j["key"] + ".glsl"))]
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    print("o2n_shbuild: building them with o2n_meshbuild.py %s" % " ".join(
+        a if not a.startswith("--") or "=" not in a else a.split("=")[0] + "=" + os.path.basename(a.split("=", 1)[1])
+        for a in args), flush=True)
+    env = dict(os.environ)
+    env.setdefault("UAM_RA_RETRIES", "16")
+    r = subprocess.run([sys.executable, "-I", MESHBUILD, opts.uam, jp, gd, out] + args,
+                       capture_output=True, text=True, env=env)
+    for line in r.stdout.splitlines():
+        if line.startswith(("mesh and task shaders built", "FAIL")):
+            print("o2n_shbuild: " + line, flush=True)
+    if not os.path.isdir(os.path.join(out, "dksh")):
+        die("o2n_meshbuild.py made nothing: %s" % (r.stdout + r.stderr).strip()[-500:])
+    shutil.rmtree(ind, ignore_errors=True)
+    with open(stamp_path, "w") as f:
+        json.dump(stamp, f, sort_keys=True)
+    return out
+
+
 def main():
     opts = Opts(sys.argv[1:])
     for sub in ("glsl", "dksh", "comp"):
@@ -1755,15 +1953,20 @@ def main():
     for sub in ("in", "tmp"):
         with contextlib.suppress(OSError):
             os.rmdir(os.path.join(opts.work, sub))
+    mesh_out = mesh_build(opts)
 
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
         cmd = [sys.executable, "-I", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
+        if "gfx_scratch_max" in opts.build:
+            cmd += ["--gfx-scratch-max", opts.build["gfx_scratch_max"]]
         if opts.fix_pack:
             cmd.append("--fix-pack")
         cmd.append(opts.pack)
+        if mesh_out:  # ahead of the rest: their vertex shaders' keys are their own
+            cmd.append("%s:%s" % (os.path.join(mesh_out, "dksh"), os.path.join(mesh_out, "meta")))
         if picked:  # the second version's modules taken, ahead of the first version's
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),
                                   os.path.join(opts.work, "b", "glsl")))

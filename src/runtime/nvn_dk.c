@@ -2853,6 +2853,62 @@ static bool skip_shader(NvnShader *s)
     return s->skip == 2;
 }
 
+/* gpu_skip_shadow (o2n/gfx.h): draws into shadow maps are left out (EVT196). */
+static bool g_skip_shadow;
+static uint16_t g_skip_shadow_size[4];
+static uint32_t g_skip_shadow_sizes; /* 0: every size from 512 on */
+static uint64_t g_shadow_draws_left_out, g_shadow_mesh_left_out;
+void o2n_nvn_set_skip_shadow(const uint16_t *sizes, uint32_t n)
+{
+    if (n > 4u) {
+        n = 4u;
+    }
+    memcpy(g_skip_shadow_size, sizes, n * sizeof(sizes[0]));
+    g_skip_shadow_sizes = n;
+    g_skip_shadow = true;
+}
+
+/* Whether a square depth-only target of this side is one gpu_skip_shadow
+   leaves out. */
+static bool skip_shadow_size(uint32_t side)
+{
+    if (!g_skip_shadow_sizes) {
+        return side >= 512u;
+    }
+    for (uint32_t i = 0; i < g_skip_shadow_sizes; i++) {
+        if (g_skip_shadow_size[i] == side) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* gpu_mesh_thin (o2n/gfx.h): the listed mesh shaders and their n. */
+static uint64_t g_thin_keys[64];
+static uint8_t g_thin_by[64];
+static uint32_t g_thin_n;
+void o2n_nvn_set_mesh_thin(const uint64_t *keys, const uint8_t *by, uint32_t n)
+{
+    if (n > 64u) {
+        n = 64u;
+    }
+    memcpy(g_thin_keys, keys, n * sizeof(keys[0]));
+    memcpy(g_thin_by, by, n);
+    g_thin_n = n;
+}
+
+/* What mesh parameter 7's bits 8-15 get for a mesh shader: 256 / its n, the
+   hash bytes below which a workgroup draws (0: all its workgroups). */
+static uint32_t mesh_thin_of(const NvnShader *s)
+{
+    for (uint32_t i = 0; i < g_thin_n; i++) {
+        if (g_thin_keys[i] == s->key) {
+            return 256u / g_thin_by[i];
+        }
+    }
+    return 0u;
+}
+
 /* The rasterizer state the game's polygon state gives, with rasterizer
    discard, depth clamp and NVN2's provoking vertex mode set apart from it. */
 static void rast_bind(DkCmdBuf cb, const NvnReplayState *rs)
@@ -12765,6 +12821,12 @@ static bool draw_ready(NvnQueueHost *q, uint32_t prim)
         g_bisect_left_out++;
         return false;
     }
+    if (q->rs.shadow_rt) {
+        if (g_shadow_draws_left_out++ == 0) {
+            O2N_INFO("NVN: gpu_skip_shadow: the first draw into a shadow map is left out");
+        }
+        return false;
+    }
     vtx_check(q);
     g_skip_last = false;
     if (g_skip_n && skip_leaves_out(&q->rs)) {
@@ -15570,7 +15632,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         DkCmdBuf mc = mb_buf(q, MB_MESH);
         /* The parameter blocks (o2n_mesh.py; mesh_draw has the same). */
         uint32_t w[ML_AT + ML_WORDS] = {ts ? 0u : r->first + done, pv, ts ? n : cap, ts ? 0u : n};
-        w[7] = indexed ? 1u : 0u;
+        w[7] = (indexed ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         w[13] = tpw;
         w[14] = tn;
         if (ts) {
@@ -15809,6 +15871,11 @@ static void mb_window_log(uint64_t frames)
                  (unsigned long)g_skip_mesh_left_out, (unsigned long)g_skip_draws_left_out,
                  (unsigned long)g_skip_left_out);
     }
+    if (g_skip_shadow) {
+        O2N_INFO("frame pacing: gpu_skip_shadow since the start: %lu draws and %lu mesh draws into "
+                 "shadow maps left out",
+                 (unsigned long)g_shadow_draws_left_out, (unsigned long)g_shadow_mesh_left_out);
+    }
     O2N_INFO_LONG("frame pacing: mesh batches (gpu_mesh_batch %s%s): %lu mesh draws in %lu batches, "
                   "%lu mesh draws alone%s",
                   g_mesh_batch_mode == O2N_MESH_BATCH_OFF         ? "off"
@@ -15895,6 +15962,10 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                      "out",
                      (unsigned long)ms->key);
         }
+        return;
+    }
+    if (rs->shadow_rt) {
+        g_shadow_mesh_left_out++; /* gpu_skip_shadow */
         return;
     }
     uint32_t tpw = p->mi.t_payload / 4u;
@@ -16006,7 +16077,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         w[13] = tpw;
         w[14] = nt;
         /* gpu_mesh_indexed: unused triangles as ones of no area (o2n_mesh.py). */
-        w[7] = vsi ? 1u : 0u;
+        w[7] = (vsi ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         if (targs) {
             /* What the task shader writes over (o2n_mesh.py wrap_task). A
                pack built before it leaves them: one mesh workgroup that takes
@@ -25912,6 +25983,15 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         rs->last_rt = *r; /* put back after a texture clear */
         rs->have_rt = 1;
+        /* gpu_skip_shadow: a shadow map is a depth-only target, square and
+           of a size the profile gives (Zelda: 1000; its square 1600 and 512
+           to 518 depth targets of another format hold more than shadows, and
+           water and trees went missing without them in EVT196). */
+        rs->shadow_rt = 0;
+        if (g_skip_shadow && !r->ncolor && has_depth) {
+            const NvnTexHost *sd = nvn_tex_host(r->depth.tex);
+            rs->shadow_rt = sd && sd->width == sd->height && skip_shadow_size(sd->width);
+        }
         bw_pass_begin(q);
         for (uint32_t i = 0; i < 9; i++) {
             const RecTarget *bt =
