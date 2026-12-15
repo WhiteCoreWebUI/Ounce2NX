@@ -2188,3 +2188,164 @@ What the two logged runs at 30 say (GPU at 922 MHz):
 
 The work pauses here. To go on: one run with `log_level = info`, `fps_limit = 60`, in
 the meadow, at the same GPU clock as EVT178's 70 to 74 ms.
+
+### EVT180 (12-15)
+
+**Change.** The fork on top of [upstream's 0.1.5](https://github.com/traumzip/Ounce2NX)
+(traumzip's work: Bananza, RAM compression, the fourth CPU core and much more), in the
+branch `upstream-0.1.5`. Zelda keeps the fork's own ways where both sides built the same
+thing: the LZ4 memory packing (its profile has `memory_pack = on`, so upstream's RAM
+compression and its extra threads stay off), the raw-address table for its shaders
+(`xlate-host.json`), and its render conditions. The card keeps EVT179's fix pack.
+- `game.ini` from the branch's `sdftp.py` had `gpu_zcull` twice, and lacked the
+  temporary storage the game mounts at boot (the card had that line by hand). Both are
+  put right: one `gpu_zcull`, which also takes upstream's `all` and `main`, and
+  `temporary_storage` from the profile's `temporary_storage_size`.
+
+What to look at: the memory checks at boot pass, no crash when memory runs short,
+the forest's ground textures (EVT178) stay right, no black frames, and the frame times
+against EVT179's.
+
+**Result.** The run that came back still had EVT179's program: its NSP was not the
+one installed. It did use EVT180's `game.ini`, EVT179's fix pack, `fps_limit` 60,
+`texture_size` 512 and the log, on battery (GPU at 614 MHz), so it is the first
+measure of EVT179's shader cuts. No crash, no GPU error.
+
+| Sacred Forest Meadow, on battery | ms a frame | GPU, ms |
+|---|---|---|
+| EVT176 | 93 to 126 | 93 to 126 |
+| EVT179's shaders, four stretches | 76 to 88 | 76 to 87 |
+
+- The grass (`fed302d791a4ba43`) took 10 to 12 ms a frame at 614 MHz. In EVT178 it
+  took 12.5 at 922 MHz, which is some 19 at 614.
+- The GPU is busy all the time: 0.4 ms a frame of gap between two frames. The rest
+  of the meadow's GPU time is spread over many draws. The plants' depth pass and
+  shadow map take some 4 ms, and the environment map's faces 1.4 ms a frame on
+  average, up to 6 ms in the frames that draw one.
+- Other places on battery: 41 ms a frame, and 59 to 63 in a heavier one.
+
+### EVT181 (12-15)
+
+**Change.** The keys that let Donkey Kong Bananza run smoothly, on Zelda, with the
+merged program of EVT180, which has not run yet either:
+- `fourth_core = on`: the console's fourth core takes the runtime's graphics thread
+  and the game's threads that ask for it.
+- `gpu_present_wait = game`: a present with no free window texture waits in the game's
+  own thread, as on the console.
+- `gpu_map_quick = on`: small GPU maps are made at once.
+
+Bananza's RAM compression stays off: Zelda keeps the fork's LZ4 packing. Most of these
+keys spare the CPU. In the meadow the GPU is the limit, so the gain there may be small.
+
+**Result.** Stopped at boot, before the first picture: svcBreak at `sdk+0x1a5560`
+right after the game read its language file. That is the stop of EVT114. The game
+checks its memory budgets at boot (a function at `main+0x10adb10` looks up `Malloc`,
+`ReservedExtra`, `VirtualAddressMemory`, `Program` and `MountRomCache`). It stops once
+the used memory it is told of (GetInfo 22) passes about 250 MiB: EVT179 told it 250,
+EVT181 257. The runtime merged from upstream 0.1.5 holds 6.2 MB more of its own
+(BSS 19.8 to 26.0 MB: bigger texture and NVN tables), and that counts as the game's.
+The Bananza keys could not be judged.
+
+### EVT182 (12-15)
+
+**Change.** A new `game.ini` key, `memory_used_trim_mib` (0 to 64): with lazy memory,
+the used and total memory the game is told of are that much lower, so the free memory
+it sees stays the same. Zelda's profile sets 8, which brings the used memory it is told
+back to about 249 MiB. Everything else is EVT181 (upstream 0.1.5 + Bananza's keys).
+
+**Result.** It boots: the game was told 249 MiB, and the heap is the same as before. No
+crash in some 4,500 frames, until the player closed it. It is not faster, though. On battery
+the forest stretches took 74 to 90 ms a frame; on the charger (GPU at 922 MHz), 55 to 75. The
+GPU is the limit, and Bananza's keys spare the CPU. The mesh draws take 33 to 62 ms of it, and
+the plants alone 14 to 26 ms. Each plant shader has a twin of the same vertices in the depth
+pass, and some in the shadow map: 3 to 13 ms more.
+
+### EVT183 (12-15)
+
+**Change.** The plants are left out. `gpu_skip`, a diagnostic of upstream's, now also leaves
+out mesh draws whose mesh or task shader is listed. Zelda's profile lists the 9 plant shaders
+of the colour pass and their 7 twins in the depth and shadow passes. Grass, bushes and leaves
+are gone, and with them 20 to 37 ms a frame of EVT182's forest stretches. Take the two
+`gpu_skip` lines out of the profile (or `game.ini`) to have them back.
+
+**Result.** It crashed some 50 frames into the Sacred Forest Meadow, while the place was
+still loading, so its speed there was not measured. The crash is in the game's own CPU code:
+a data abort at `main+0x1a0c318`. The game walks a list of 16-byte entries and reads a point
+of 32 bytes by the entry's word at +12. The last entry had -1 there, and the read went
+128 GiB past the table. None of the 16 shaders left out writes memory: not the mesh shaders,
+not their task shader `47f9b38490dcf9a2`, not their pixel shaders. The list is not GPU
+output either. So the crash is not tied to the skip for sure. `fourth_core = on` (EVT181)
+also puts game threads on a core of their own, which can bring out a race.
+
+### EVT184 (12-15)
+
+**Change.** EVT183 without Bananza's keys (`fourth_core`, `gpu_present_wait`,
+`gpu_map_quick`): they gave nothing in EVT182, and `fourth_core` is the other suspect of the
+crash. The plants stay left out. If the meadow crashes again, the skip is the cause.
+
+**Result.** No crash: the Sacred Forest Meadow, two ocarina warps, and the player closed it
+after some 10,200 frames. So `fourth_core` was the likely cause of EVT183's crash, not the
+skip. On the charger (GPU at 922 MHz) almost every place ran at 30 fps:
+
+| On the charger | ms a frame | GPU, ms |
+|---|---|---|
+| EVT182, forest places | 55 to 75 | 53 to 75 |
+| EVT184, the same kind of places | 27 to 37 | 15 to 39 |
+| EVT184, Kakariko graveyard (rain) | 61 | 55 |
+
+The graveyard is GPU-bound too, with no single cost: the two colour passes 19 ms, the
+rain's mesh draw (`3fa631a86435d3e8`) 3.4 ms, the shadow maps 3.6 ms, an environment map
+face 5.8 ms in one frame of four. The service spent 1.4 ms a frame on textures there.
+
+The plants showed as white, glowing shapes in the meadow (the player's print and the pass
+mosaic). The depth pass still drew some plants: `65a079a285d693a0` draws `eb021183bf9b0092`'s
+in it, with a vertex count within 0.1% of theirs, which the pairing by equal counts missed.
+That depth stayed with no colour over it, and the light passes lit it as an open surface.
+
+<p><img src="../../docs/zelda-evt/evt184.jpg" width="480" alt="EVT184"><br><em>On the charger: the Sacred Forest Meadow with the plants left out. The plants whose depth was still drawn show as white shapes.</em></p>
+
+### EVT185 (12-15)
+
+**Change.** Two more mesh shaders are left out: `65a079a285d693a0` (the plants' depth, above)
+and `a8df4b4354adef06` (plant depth in the shadow map, with the same depth-only pixel shader as
+`d98076e4148db34f`).
+
+**Result.** No crash, some 4,400 frames on the charger, closed by the player. The Sacred Forest
+Meadow is fast now: 36 ms a frame (GPU 35), against 52 to 58 ms in this run's other heavy stretches
+and 61 ms in EVT184's graveyard. The Kakariko graveyard is still slow. Most of the white shapes are
+gone, but some remain: the large leaf cards round the meadow, and thin dotted lines on its walls.
+The depth pass still draws them with `101ecb327aafe9b1`: few vertices (about 800 to 3,800) over many
+pixels (up to 191,000), with an alpha-tested pixel shader (`b2bc05744cbb9550`: a texture array and a
+discard, as the other plant twins' pixel shaders have). It costs 2 to 7 ms a frame in the meadow.
+
+<p><img src="../../docs/zelda-evt/evt185.jpg" width="480" alt="EVT185"><br><em>On the charger: the Sacred Forest Meadow. The plants and most of their white shapes are gone; the leaf cards round it still show white.</em></p>
+
+### EVT186 (12-15)
+
+**Change.** `101ecb327aafe9b1` is left out too. It is the first EVT on main since main moved to
+upstream's 0.1.5.
+
+**Result.** No crash, some 10,200 frames on the charger. Leaving `101ecb327aafe9b1` out changed
+nothing: the white shapes in the Sacred Forest Meadow are the same. The pass mosaic shows why: in
+the colour pass the sky's own gradient fills them. They are not depth with no colour over it but
+holes: the leaves round the meadow and the ivy on its walls are left out with the other plants, and
+the sky behind them shows through, bright against the dark meadow.
+
+Two other places stand out:
+
+| On the charger | ms a frame | Most of it |
+|---|---|---|
+| Kakariko in the rain | 42 | GPU 41 |
+| Kakariko graveyard | 55 | `d1cb997bfbc1a924` 9.8 ms for about 760 pixels; the rain (`3fa631a86435d3e8`) 9.6 ms |
+| Lake Hylia | 66 | GPU 66, spread over some 2,400 draws a frame; green bars of light over the water |
+
+<p><img src="../../docs/zelda-evt/evt186.jpg" width="480" alt="EVT186"><br><em>On the charger: the Sacred Forest Meadow. The white shapes are the sky, seen through where the left-out leaves were.</em></p>
+
+### EVT187 (12-15)
+
+**Change.** The leaves round the meadow and the ivy come back: `fed302d791a4ba43` (the plant shader
+with the most pixels on screen) with `d98076e4148db34f` and `a8df4b4354adef06` (its depth and
+shadow), and `e842ebc3779d1d1a`. Grass and bushes stay out. `101ecb327aafe9b1` is drawn again. In the
+graveyard `d1cb997bfbc1a924` is left out.
+
+**Result.** Not tested yet.

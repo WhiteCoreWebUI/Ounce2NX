@@ -1,5 +1,6 @@
 """Run nvn_dk.c's compute constant ring against a GPU that is behind, under sanitizers."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -23,12 +24,15 @@ def ring_sources(text):
 class ComputeRing(unittest.TestCase):
     def test_no_slot_is_written_over_before_the_gpu_is_past_it(self):
         text=(ROOT/'src/runtime/nvn_dk.c').read_text(encoding='utf-8')
+        push=re.search(r'^#define O2N_PUSH_GROUP (\S+)$',
+                       (ROOT/'src/runtime/nvn_priv.h').read_text(encoding='utf-8'),re.M).group(1)
         with tempfile.TemporaryDirectory() as directory:
             for name,part in ring_sources(text).items():
                 (Path(directory)/name).write_text(part,encoding='utf-8')
             binary=Path(directory)/'compute_ring'
             subprocess.run(['cc','-O1','-g','-Wno-unused-function','-fsanitize=address,undefined',
-                            '-fno-omit-frame-pointer','-I',str(ROOT/'include'),'-I',directory,
+                            '-fno-omit-frame-pointer','-DO2N_PUSH_GROUP='+push,
+                            '-I',str(ROOT/'include'),'-I',directory,
                             str(ROOT/'tests/compute_ring.c'),'-o',str(binary)],check=True)
             for lag in (0,70<<10,300<<10,1<<20,1290<<10,1700<<10):
                 result=subprocess.run([str(binary),str(lag)],capture_output=True,text=True)

@@ -85,6 +85,20 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_game_budget_mib = 16385\n"); /* line 1 */
     CHECK(!gi->memory_budget_mib && gi->memory_budget_bad_line == 1);
     free(gi);
+
+    gi = load(dir, "");
+    CHECK(!gi->memory_used_trim_mib && !gi->memory_used_trim_bad_line);
+    free(gi);
+    gi = load(dir, "memory_used_trim_mib = 8\n");
+    CHECK(gi->memory_used_trim_mib == 8 && !gi->memory_used_trim_bad_line);
+    free(gi);
+    gi = load(dir, "memory_used_trim_mib = 64\n"
+                   "memory_used_trim_mib = 65\n"); /* line 2 */
+    CHECK(gi->memory_used_trim_mib == 64 && gi->memory_used_trim_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_used_trim_mib = -1\n"); /* line 1 */
+    CHECK(!gi->memory_used_trim_mib && gi->memory_used_trim_bad_line == 1);
+    free(gi);
     {
         /* o2n/membudget.h */
         const uint64_t M = 1ull << 20, total = 9938 * M;

@@ -143,6 +143,10 @@ static void ms(double v)
     gpu_now += (uint64_t)(v * 614400.0);
 }
 
+/* The game's address of a replayed record minus its address in the replay's
+   window: 0, the records here are replayed where the game wrote them. */
+static intptr_t g_rec_delta;
+
 #include "recorder.inc"
 #include "timeline.inc"
 

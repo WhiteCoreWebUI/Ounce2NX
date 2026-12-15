@@ -24,7 +24,7 @@ int main(void)
     /* In an order that is not sorted: i * 7919 mod n (7919 is prime, not a factor of n). */
     for (uint32_t i = 0; i < n; i++) {
         uint64_t k = ((uint64_t)i * 7919u) % n;
-        CHECK(o2n_spanset_add(&g_a, base + k * step, base + k * step + size, (uint32_t)(k % 1000) + 1));
+        CHECK(o2n_spanset_add(&g_a, base + k * step, base + k * step + size, (uint32_t)(k % 1000) + 1, 0));
     }
     CHECK(g_a.n == n);
     CHECK(o2n_spanset_cap(&g_a) >= n);
@@ -41,17 +41,17 @@ int main(void)
         CHECK(o2n_spanset_find(&g_a, base + k * step, &tag) == (k % 1000 == 4 ? 0 : 1));
     }
     /* An overlap: refused, and finds give up from then on. */
-    CHECK(!o2n_spanset_add(&g_a, base + 8, base + 16, 7));
+    CHECK(!o2n_spanset_add(&g_a, base + 8, base + 16, 7, 0));
     uint32_t tag = 0;
     CHECK(o2n_spanset_find(&g_a, base + step, &tag) == -1);
 
     /* At O2N_SPANSET_MAX the set takes no more. */
     for (uint64_t k = 0; k < O2N_SPANSET_MAX; k++) {
-        CHECK(o2n_spanset_add(&g_b, base + k * 0x1000, base + k * 0x1000 + 0x800, 1));
+        CHECK(o2n_spanset_add(&g_b, base + k * 0x1000, base + k * 0x1000 + 0x800, 1, 0));
     }
     CHECK(o2n_spanset_cap(&g_b) == O2N_SPANSET_MAX);
     CHECK(!o2n_spanset_add(&g_b, base + O2N_SPANSET_MAX * 0x1000ull,
-                           base + O2N_SPANSET_MAX * 0x1000ull + 0x800, 1));
+                           base + O2N_SPANSET_MAX * 0x1000ull + 0x800, 1, 0));
     CHECK(o2n_spanset_find(&g_b, base, &tag) == -1);
     printf("spanset passed\n");
     fflush(stdout);

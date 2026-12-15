@@ -6,8 +6,8 @@ screenshots, is in [PROGRESS.md](PROGRESS.md).
 
 ## Where it stands
 
-Latest tested build: **EVT178** (`0.1.128-evt178`, 2026-12-14):
-[what it changes and what came out](PROGRESS.md#evt178-12-14). Rows marked
+Latest tested build: **EVT184** (`0.1.134-evt184`, 2026-12-15, on upstream's 0.1.5, on the charger):
+[what came out](PROGRESS.md#evt185-12-15). Rows marked
 with another build were last measured in that one.
 
 | What | State |
@@ -15,11 +15,13 @@ with another build were last measured in that one.
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
+| Plants (grass, bushes, leaves) | Left out on purpose since EVT183, for speed. EVT184 still drew some as white shapes; EVT185 leaves those out too |
+| Most places, on the charger (GPU at 922 MHz) | 27 to 37 ms a frame, 30 fps (EVT184); 55 to 75 before (EVT182). The Kakariko graveyard in the rain: 61 ms |
 | Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 brought most of them back, with defects left. EVT178 also corrects textures there; nobody has looked at that closely yet |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |
 | Entrance hall of the Spirit Temple, on battery | 61 ms a frame, about 16 fps (EVT167) |
 | Most of the play, on battery | 35 to 43 ms a frame, about 24 to 28 fps (EVT171) |
-| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws. The Sacred Forest Meadow: 93 to 126 ms (EVT176), 98 in one stretch of EVT177; on the charger 70 to 74 (EVT178) |
+| The slowest places so far, on battery | 64 to 86 ms a frame, mostly mesh draws. The Sacred Forest Meadow: 93 to 126 ms (EVT176), 76 to 88 since EVT179; on the charger 70 to 74 (EVT178) |
 | Spirit Temple, on the charger (GPU at 922 MHz) | 35 to 45 ms a frame, 22 to 28 fps |
 | Temple of Time, on the charger | 57 ms a frame on average, with stops of 0.4 to 2.6 s (EVT174). EVT175 has a fix, but has not been there yet |
 | Long play through several scenes | Works: 14,280 frames with at least 102 MiB free (EVT174), 8400 before that (EVT173) |
@@ -132,7 +134,13 @@ The desktop app does not make all of these files yet. From your own dump:
    result.
 2. The shader pack: the complete extraction and build
    ([docs/usage.md](../../docs/usage.md#shader-pack)), not selected shader
-   archives.
+   archives. `xlate-host.json` here holds the translator's answers for this
+   game, and `o2n_shbuild.py --profile games/oot-test` (and the desktop
+   app's build, which passes the profile) reads it by itself:
+   `QueryHostRawWindow` false keeps raw global memory on the patched uam's
+   `o2nGlobal*` intrinsics and the runtime's compact table, as on this
+   fork before upstream's raw window (0.1.5), which the other games use.
+   The mesh shader build below needs those shaders.
 3. The mesh and task shaders: `tools/shaders/o2n_meshbuild.py` with
    `--indexed-vs` and `--direct-out`.
 4. The shader fix pack, from shaders the console dumps while the game runs.

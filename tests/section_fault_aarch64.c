@@ -789,6 +789,23 @@ static void on_trap(int sig, siginfo_t *si, void *uc)
         nap(m->regs[0] > 200000 ? 200000 : (long)m->regs[0]);
         atomic_store(&self->state, RUN);
         break;
+    case 0x34: /* WaitForAddress(addr, WaitIfEqual, value, ns): oom_wait */
+        if (m->regs[1] != 2) {
+            die("WaitForAddress of type %lu", (unsigned long)m->regs[1]);
+        }
+        if (__atomic_load_n((const int32_t *)m->regs[0], __ATOMIC_ACQUIRE) != (int32_t)m->regs[2]) {
+            m->regs[0] = 0xfa01; /* InvalidState: the value moved before the wait */
+            break;
+        }
+        /* With memory_wait_wake off nothing signals: it times out. */
+        atomic_store(&self->state, WAITING);
+        nap((int64_t)m->regs[3] > 200000 || (int64_t)m->regs[3] < 0 ? 200000 : (long)m->regs[3]);
+        atomic_store(&self->state, RUN);
+        m->regs[0] = 0xea01; /* TimedOut */
+        break;
+    case 0x35: /* SignalToAddress */
+        die("SignalToAddress at 0x%lx: memory_wait_wake is off here",
+            (unsigned long)m->pc);
     case 0x06:
         m->regs[0] = 0;
         break;
@@ -798,6 +815,43 @@ static void on_trap(int sig, siginfo_t *si, void *uc)
     clobber(u, !exc);
     m->pc += 4;
     k_leave();
+}
+
+/* Upstream's parts the entry reaches (RAM compression o2n/zram.h, heap
+   aliases o2n/heapalias.h, helper threads for faults in a section
+   o2n/pinfault.h, memory_wait_wake, the crash owner of crash.c), as boot.c
+   leaves them with memory_pack on: off. The entry must take our paths, so
+   reaching one of these functions fails the test (but o2n_pinned_fault in
+   unit's case that turns the helpers on). */
+uint64_t g_o2n_crash_owner, g_o2n_crash_parked;
+uint64_t g_o2n_heap_delta;    /* no heap aliases: MapPhysicalMemory */
+uint64_t g_o2n_zstack_top;    /* the stack o2n_heap_map_tramp's calls run on */
+uint32_t g_o2n_oom_gen_seen;
+uint8_t g_o2n_oom_wake;       /* memory_wait_wake off */
+uint64_t g_o2n_oom_woken;
+uint32_t o2n_zram_fault(uint64_t idx);
+uint32_t o2n_heap_map(uint64_t g, uint64_t size);
+uint32_t o2n_pinned_fault(const uint8_t *frame, uint32_t esr);
+uint32_t o2n_zram_fault(uint64_t idx)
+{
+    die("o2n_zram_fault(%lu): RAM compression is off", (unsigned long)idx);
+    return 2;
+}
+uint32_t o2n_heap_map(uint64_t g, uint64_t size)
+{
+    die("o2n_heap_map(0x%lx, 0x%lx): no heap aliases", (unsigned long)g, (unsigned long)size);
+    return 2;
+}
+static _Atomic uint32_t g_pinned_ok, g_pinned_calls; /* unit's case with the helpers on */
+uint32_t o2n_pinned_fault(const uint8_t *frame, uint32_t esr)
+{
+    (void)esr;
+    if (!atomic_load(&g_pinned_ok)) {
+        die("o2n_pinned_fault (far 0x%lx): upstream's helper threads are off",
+            (unsigned long)*(const uint64_t *)(frame + 0x70));
+    }
+    atomic_fetch_add(&g_pinned_calls, 1);
+    return 1; /* not served: the crash path */
 }
 
 /* The crash path: notes the fault and sends the thread to its recovery. */
@@ -821,6 +875,9 @@ void __real___libnx_exception_entry(uint64_t type, Frame *f)
             (unsigned long)f->far, f->esr);
     }
     atomic_fetch_add(&g_crashes, 1);
+    /* The report ends the process; a run that goes on here is a new one,
+       with no thread that owns a report (the entry's crash owner). */
+    __atomic_store_n(&g_o2n_crash_owner, 0, __ATOMIC_RELEASE);
     f->pc = (uint64_t)&recover;
     f->sp &= ~15ull;
     register uint64_t x0 asm("x0") = 0;
@@ -1035,7 +1092,9 @@ uint32_t o2n_packcard_read(uint64_t off, void *to, uint32_t size, uint64_t *got)
 
 static const O2nGbOps k_gb = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero,
                               o2n_pack_restore_range};
-/* gate.c's, but for the log line. */
+/* gate.c's o2n_commit_oom_wait (commit_boot.c) with memory_wait_wake off:
+   oom_gen never moves, so each wait times out after 5 ms and counts as a
+   try. */
 static void gate_wait(void)
 {
     __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
@@ -1375,6 +1434,36 @@ static void unit(void)
                       : "an address of nobody's",
                (unsigned long)g_o2n_unpin_count);
     }
+#ifndef O2N_TEST_NO_UPSTREAM
+    /* A fault in a section goes to upstream's helper threads (o2n/pinfault.h)
+       only when boot.c started them (g_o2n_pin_helpers): on, the entry hands
+       it to o2n_pinned_fault (here not served: the crash path), and our
+       unpin path never sees it; off, as everywhere else here, it is ours. */
+    {
+        static uint8_t zstack[0x4000] __attribute__((aligned(16)));
+        g_o2n_zstack_top = (uint64_t)(uintptr_t)(zstack + sizeof(zstack));
+        const uint64_t u0 = g_o2n_unpin_count;
+        const uint32_t c0 = atomic_load(&g_crashes);
+        atomic_store(&g_pinned_ok, 1);
+        g_o2n_pin_helpers = 1;
+        if (!sigsetjmp(t_recover, 1)) {
+            section_in();
+            *(volatile uint64_t *)(LAZY + 60 * CH) = 1;
+            die("no crash");
+        }
+        g_o2n_pin_helpers = 0;
+        atomic_store(&g_pinned_ok, 0);
+        CHECK(atomic_load(&g_pinned_calls) == 1 && atomic_load(&g_crashes) == c0 + 1 &&
+              g_o2n_unpin_count == u0);
+        tls16(t_tls)[0] = 0;
+        if (tls16(t_tls)[1]) {
+            svc36();
+        }
+        printf("with upstream's helper threads on, a fault in a section went to them\n");
+        in_section_regs(LAZY + 61 * CH, "with them off again, a lazy chunk never mapped");
+    }
+#endif
+    CHECK(!g_o2n_oom_woken && !g_o2n_crash_parked);
     t_can = false;
     o2n_pack_log(true);
     printf("unit passed\n");

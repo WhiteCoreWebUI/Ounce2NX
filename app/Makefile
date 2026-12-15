@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.3
+APP_VERSION := 0.1.5
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -28,16 +28,25 @@ SOURCES     := ../src/game ../src/runtime ../src/common
 CONFIG_JSON := ../config/game.npdm.json
 APP_TITLE   := Ounce2NX game runtime
 # Lazy memory's exception entry runs before libnx's (src/runtime/commit_asm.s).
-# The GPU command submission ioctl is wrapped to keep the driver's result of
-# a refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The GPU command submission ioctl is wrapped to ask again while the driver
+# is busy, as the Switch 1 SDK does, and to keep the driver's result of a
+# refused submission (src/runtime/nvn_dk.c), which deko3d does not report.
+# The append of a submission entry is wrapped to hand the driver at most
+# KICK_ENTRIES at a time (nvn_dk.c), not libnx's 2040.
 # deko3d's memory block destroy is wrapped to note the GPU range that goes,
 # for the GPU fault report (nvn_dk.c). The GPU channel's command list ring
 # allocation is wrapped so the game's queues get a bigger ring (nvn_dk.c).
 # libnx's fence wait is wrapped to time deko3d's own waits for a queue's GPU
 # inside the service thread's submits (nvn_dk.c, EVT132).
+# The default display open is wrapped to keep libnx's display: vi opens a
+# display once per client, and the game's vsync event needs it (gfx_service.c).
+# deko3d's 2D engine blit is wrapped to give it an image's true width
+# (third_party/deko3d/o2n_dk_blit.cpp).
+DK_BLIT2D     := _ZN2dk6detail12Blit2DEngineEPNS0_6CmdBufERKNS0_9ImageInfoES5_RKNS0_10BlitParamsEiijj
 FRONT_LDFLAGS := -Wl,--wrap=__libnx_exception_entry -Wl,--wrap=nvioctlChannel_KickoffPb \
+                 -Wl,--wrap=nvGpuChannelAppendEntry \
                  -Wl,--wrap=dkMemBlockDestroy -Wl,--wrap=nvioctlChannel_AllocGpfifoEx2 \
-                 -Wl,--wrap=nvFenceWait
+                 -Wl,--wrap=nvFenceWait -Wl,--wrap=viOpenDisplay -Wl,--wrap=$(DK_BLIT2D)
 # GLSL compiled for Maxwell with uam and embedded (*_vsh.glsl vertex,
 # *_fsh.glsl fragment, *_gsh.glsl geometry, *_csh.glsl compute): the
 # graphics self-test's own shaders.
@@ -147,10 +156,14 @@ $(OFILES_SRC): $(HFILES_BIN)
 # Code that runs on game threads (SVC gate, IPC trace, crash handler and the
 # helpers they call) must not touch SIMD/FP registers or call newlib. The RomFS
 # builder in romfs.o calls newlib, but only on the launcher thread at boot;
-# its span lookup runs on game threads.
+# its span lookup runs on game threads. heapalias.o maps the aliased heap for
+# the gate's commits on game threads; pinfault.o's entry runs on the faulting
+# game thread (its helpers' start-up allocates on the launcher thread only).
+# zram.o is not here: it calls newlib's memcpy, and the exception entry saves
+# every SIMD register around o2n_zram_fault.
 GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
                     commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o pack.o giveback.o \
-                    misalign.o packcard_io.o
+                    misalign.o packcard_io.o heapalias.o pinfault.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,
 # but take floats, so they keep FP registers. They call no libnx or newlib
@@ -220,6 +233,22 @@ o2n_dk_zcull.o: o2n_dk_zcull.cpp
 OFILES      += o2n_dk_zcull.o
 $(OUTPUT).elf: o2n_dk_zcull.o
 -include o2n_dk_zcull.d
+# deko3d's 2D engine blit with an image's true width (o2n_dk_blit.cpp, our
+# wrapper of the library's dk::detail::Blit2DEngine).
+o2n_dk_blit.o: $(DK_DIR)/o2n_dk_blit.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_blit.o
+$(OUTPUT).elf: o2n_dk_blit.o
+-include o2n_dk_blit.d
+# A queue fence's GPU semaphore (o2n_dk_fence.cpp, our own reader): the
+# service thread hands it to game threads that wait for a sync.
+o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_fence.o
+$(OUTPUT).elf: o2n_dk_fence.o
+-include o2n_dk_fence.d
 endif
 
 %.bin.o %_bin.h : %.bin
@@ -235,6 +264,10 @@ endif
 O2N_UAM := $(abspath $(TOPDIR)/../external/bin/o2n-uam)
 UAM := $(DEVKITPRO)/tools/bin/uam
 up%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
+# The bench's hardware pass-through geometry shaders (benchfast*) need it
+# for their "#pragma o2n_gs_passthrough": built by the stock uam they are
+# plain shaders, and the bench leaves them out (nvn_bench.c).
+benchfast%.dksh: UAM := $(if $(wildcard $(O2N_UAM)),$(O2N_UAM),$(DEVKITPRO)/tools/bin/uam)
 # Which uam that is ("o2n" or "stock") stays in the file uam-kind, written
 # only when it changes. The upscaler shaders and nvn_upscale.o (the one user
 # of O2N_UAM_PATCHED) depend on it: Ounce2NX's uam built after a first make
@@ -249,6 +282,10 @@ endif
 UP_DKSH := $(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*.glsl)))
 UP_DKSH += $(patsubst %_fsh.glsl,%tm_fsh.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/up*_fsh.glsl)))
 $(UP_DKSH) nvn_upscale.o: uam-kind
+# The benchfast shaders also depend on that uam itself: what they test is
+# the module it writes (the header and the attribute skip mask), so a uam
+# built again (make shader-tools) compiles them again.
+$(patsubst %.glsl,%.dksh,$(notdir $(wildcard $(TOPDIR)/../src/runtime/shaders/benchfast*.glsl))): uam-kind $(wildcard $(O2N_UAM))
 # A tone-mapped variant's source: the pass's, with O2N_TM defined after
 # its #version line. Kept in the build folder.
 .PRECIOUS: %tm_fsh.glsl

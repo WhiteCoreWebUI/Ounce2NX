@@ -199,8 +199,8 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
         return O2N_SITE_LSE;
     }
     if (is_casp(i)) {
-        /* Pair operands must start at even-numbered registers. */
-        return ((i >> 16) & 1) || (i & 1) ? O2N_SITE_UNSUPPORTED : O2N_SITE_LSE;
+        /* An odd Rs or Rt is CONSTRAINED UNPREDICTABLE: refuse it. */
+        return ((i >> 16) | i) & 1 ? O2N_SITE_UNSUPPORTED : O2N_SITE_LSE;
     }
     if ((i & 0x3F200C00u) == 0x19000000u) { /* LDAPUR*, STLUR* */
         return O2N_SITE_UNSUPPORTED;
@@ -288,14 +288,13 @@ static void put_bcond(Asm *a, unsigned cond, uint64_t target)
 
 /* Scratch registers: caller-saved ones that are not the instruction's
  * operands. Every scratch is saved and restored by the stub. */
-static int pick_scratch(unsigned *out, int count, unsigned avoid0, unsigned avoid1,
-                        unsigned avoid2)
+static int pick_scratch_mask(unsigned *out, int count, uint32_t avoid)
 {
     static const unsigned pool[] = {9, 10, 11, 12, 13, 14, 15, 16, 17};
     int n = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(pool) && n < count; k++) {
         unsigned r = pool[k];
-        if (r == avoid0 || r == avoid1 || r == avoid2) {
+        if (avoid & (1u << r)) {
             continue;
         }
         out[n++] = r;
@@ -303,11 +302,17 @@ static int pick_scratch(unsigned *out, int count, unsigned avoid0, unsigned avoi
     return n == count ? 0 : -1;
 }
 
+static int pick_scratch(unsigned *out, int count, unsigned avoid0, unsigned avoid1,
+                        unsigned avoid2)
+{
+    return pick_scratch_mask(out, count, (1u << avoid0) | (1u << avoid1) | (1u << avoid2));
+}
+
 /* Saves `count` scratch registers in 16-byte pairs and returns the frame
  * size. An odd last register is stored next to XZR and reloaded with a single
  * LDR: LDP with Rt == Rt2 is CONSTRAINED UNPREDICTABLE, and the Cortex-A57
- * raises an undefined-instruction exception for it (seen on hardware), while
- * qemu and LLVM accept it. */
+ * raises an undefined-instruction exception for it, while qemu and LLVM
+ * accept it. */
 static int save_scratch(Asm *a, const unsigned *regs, int count)
 {
     int pairs = (count + 1) / 2;
@@ -351,6 +356,12 @@ static int pick_pair_scratch(unsigned *out, int count, unsigned rs, unsigned rt,
     return n == count ? 0 : -1;
 }
 
+/* CASP{,A,L,AL} Rs, Rs+1, Rt, Rt+1, [Rn]: compares the pair in memory with
+ * Rs:Rs+1 and stores Rt:Rt+1 when they are equal; Rs:Rs+1 always gets the old
+ * pair. An LDXP is single-copy atomic only together with a successful STXP,
+ * so a failed compare stores the pair it read back (what libatomic does for
+ * 128-bit loads on ARMv8.0). CASP needs write access either way. Register 31
+ * in a pair (Rs or Rt = 30) is XZR. */
 static bool emit_casp(Asm *a, uint32_t i, uint64_t ret)
 {
     bool sf = (i >> 30) & 1, acq = (i >> 22) & 1, rel = (i >> 15) & 1;
@@ -658,8 +669,9 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     bool ok;
     switch (o2n_rewrite_classify(insn, opt)) {
     case O2N_SITE_LSE:
-        ok = is_casp(insn) ? emit_casp(&a, insn, ret)
-                          : is_cas(insn) ? emit_cas(&a, insn, ret) : emit_lse_amo(&a, insn, ret);
+        ok = is_casp(insn)  ? emit_casp(&a, insn, ret)
+             : is_cas(insn) ? emit_cas(&a, insn, ret)
+                            : emit_lse_amo(&a, insn, ret);
         break;
     case O2N_SITE_TICK:
         ok = emit_tick(&a, insn, ret);

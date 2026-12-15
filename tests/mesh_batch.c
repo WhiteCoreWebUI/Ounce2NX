@@ -346,12 +346,6 @@ void o2n_dkCmdBufInvalidateData(DkCmdBuf cb)
     emit(cb, C_INVAL, 16);
 }
 
-/* o2n-local (nvn_dk.c rtl_zero): no 3D target slices here. */
-static void rtl_zero(DkCmdBuf cb)
-{
-    (void)cb;
-}
-
 void dkCmdBufBindShaders(DkCmdBuf cb, uint32_t mask, const DkShader *const *sh, uint32_t n)
 {
     Cmd *c = emit(cb, C_SHADERS, mask == DkStageFlag_Compute ? 0 : 64);
@@ -1313,14 +1307,6 @@ static bool bisect_leaves_out(const NvnReplayState *rs)
     (void)rs;
     return false;
 }
-/* o2n-local gpu_skip (nvn_dk.c): nothing listed. */
-static uint32_t g_skip_n;
-static uint64_t g_skip_draws;
-static bool skip_leaves_out(const NvnReplayState *rs)
-{
-    (void)rs;
-    return false;
-}
 static void fp_draw(NvnQueueHost *q)
 {
     (void)q;
@@ -1385,6 +1371,92 @@ static const O2nNvnFormat *o2n_nvn_format(uint32_t f)
     z.image = DkImageFormat_ZF32;
     return &z;
 }
+
+/* Upstream's switches and diagnostics, off as in Zelda's profile:
+   gpu_l2_wait, gpu_serialize, gpu_skip, gpu_marks (g_mk_want, in the code
+   under test), gpu_gs_fold (no fold recipes), the diagnostics (g_o2n_gfx).
+   What only such a switch reaches is a model error here. */
+O2nGfxRuntime g_o2n_gfx;
+static uint32_t g_prog_gen; /* the model's programs are loaded once, before the first draw */
+static uint32_t g_l2_wait;
+static uint32_t g_serialize;
+static bool g_serialize_sent;
+static uint64_t g_handoff_ticks, g_handoff_n;
+static void serialize_idle(uint32_t i)
+{
+    bad("gpu_serialize is off, yet queue %u was waited for", i);
+}
+static uint32_t g_skip_n;
+static bool g_skip_last;
+static uint64_t g_skip_draws_left_out;
+static bool skip_leaves_out(const NvnReplayState *rs)
+{
+    (void)rs;
+    bad("gpu_skip is off, yet a draw was looked up in its list");
+    return false;
+}
+static uint64_t g_skip_mesh_left_out, g_skip_left_out;
+static bool skip_shader(NvnShader *s)
+{
+    (void)s;
+    bad("gpu_skip is off, yet a mesh draw was looked up in its list");
+    return false;
+}
+static uint32_t g_gsf_n;
+static bool fold_plan(NvnQueueHost *q, uint32_t prim)
+{
+    (void)q, (void)prim;
+    bad("gpu_gs_fold has no recipes, yet a draw was planned for a fold");
+    return true;
+}
+static void mk_mark(NvnQueueHost *q, bool compute)
+{
+    (void)q, (void)compute;
+}
+static uint64_t fp_stage_key(const NvnQueueHost *q, uint32_t st);
+static void compute_idle(NvnQueueHost *q);
+/* Diagnostics only (g_o2n_gfx.diagnostics). */
+static const uint8_t *gpu_cpu_any(uint64_t gpu, uint64_t n)
+{
+    bad("diagnostics are off, yet 0x%lx was read", (unsigned long)gpu);
+    (void)n;
+    return NULL;
+}
+static const void *c1_cpu(uint64_t gpu)
+{
+    bad("diagnostics are off, yet constants at 0x%lx were read", (unsigned long)gpu);
+    return NULL;
+}
+static uint64_t tic_addr(const uint32_t *w)
+{
+    (void)w;
+    bad("diagnostics are off, yet a texture descriptor was read");
+    return 0;
+}
+static const uint32_t *tic_words(const NvnReplayState *rs, uint32_t id)
+{
+    (void)rs, (void)id;
+    bad("diagnostics are off, yet a texture descriptor was looked up");
+    return NULL;
+}
+static int note_pool(uint64_t gpu)
+{
+    bad("diagnostics are off, yet the pool of 0x%lx was looked up", (unsigned long)gpu);
+    return 0;
+}
+__attribute__((format(printf, 3, 4))) static void note_uncached(uint32_t slot, uint64_t tag,
+                                                                const char *fmt, ...)
+{
+    (void)slot, (void)tag, (void)fmt;
+    bad("diagnostics are off, yet an uncached pool was noted");
+}
+static void note_pitch(const NvnReplayState *rs, NvnShader *s, uint32_t binding, uint32_t h)
+{
+    (void)rs, (void)s, (void)binding, (void)h;
+    bad("diagnostics are off, yet a pitch texture was looked for");
+}
+/* Upstream's raw global memory (window shaders): the model has none. */
+static uint32_t g_raw_gen = 1;
 
 #include "mesh_batch.inc"
 
@@ -1584,6 +1656,9 @@ static NvnShader *shader(const NvnProgHost *p, uint32_t kind, uint32_t st, uint6
     if (what & 128) {
         s->tex[s->ntex++] = (NvnBind){0, 0};
     }
+    /* The shader loader's raw_kind, cut from nvn_dk.c (raw_kind.inc): the
+       raw-address table's stages are told by it. */
+#include "raw_kind.inc"
     return s;
 }
 
@@ -1779,7 +1854,7 @@ static void replay(NvnQueueHost *q, uint32_t op, const void *pl)
     }
     case OP_DRAW: {
         const RecDraw *r = pl;
-        if (draw_ready(q)) {
+        if (draw_ready(q, r->prim)) {
             bool rc = rc_begin(q);
             dkCmdBufDraw(cb, DkPrimitive_Triangles, r->count, 1, r->first, 0);
             rc_end(q, rc);

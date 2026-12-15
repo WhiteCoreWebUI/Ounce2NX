@@ -120,6 +120,11 @@ Marked `Ounce2NX:` in the code.
   division, a high multiply and 64-bit operations never move. The host
   answer `QueryHostConditionalHoist` (`IGpuAccessor.cs`, default true)
   turns the pass off, for a build of both versions.
+- `CodeGen/Glsl/GlslGenerator.cs`, `Translation/HostCapabilities.cs`: with
+  the host answer `QueryHostLoopGuard` (`IGpuAccessor.cs`, default false;
+  o2n_xlate answers true for compute shaders) each loop gets a round
+  counter and ends after 2^20 rounds, so a loop whose bound comes from
+  memory that reads differently on the host cannot keep the GPU busy.
 - `Translation/Optimizations/Optimizer.cs`: `MatchDdxOrDdy` also knows the
   Ampere compiler's derivative masks, 0b01100110 (DDX) and 0b01011010
   (DDY); upstream knew only Maxwell's 0b10011001 and 0b10100101. With the
@@ -162,6 +167,16 @@ Marked `Ounce2NX:` in the code.
   had such accesses. The runtime's warning about unaligned buffers named
   shaders with known offsets only, which are right at any address, and is
   gone.
+- `Translation/Optimizations/GlobalToStorage.cs`, `IGpuAccessor.cs`: raw
+  global memory (an address the shader loaded from memory, which nxnative's
+  helper moves through the host's memory pool table) is read and written in
+  one more storage buffer, the window (sentinel slot, offset 2), at the
+  moved address's low word, when the host asks (`QueryHostRawWindow`).
+  GLSL has no physical pointers, so these shaders failed with "Invalid
+  storage kind GlobalMemory". The runtime's table moves an address to its
+  offset in the window. Other shaders translate byte for byte as before.
+  Without the window (the host answers false), GLSL goes through the patched
+  uam's `o2nGlobal*` intrinsics instead (below).
 - `StructuredIr/InstructionInfo.cs`: `TextureQuerySize` allows three
   signed integer operands. A bindless `TXQ` lowered to separate pool
   indices passes the texture index and sampler index before the mip level.
@@ -172,11 +187,12 @@ Marked `Ounce2NX:` in the code.
   `Instructions/InstGen.cs`: raw global loads, stores and atomics use the
   patched uam's `o2nGlobal*` intrinsics, passing both 32-bit address words.
   Vector loads keep all their result words through explicit out parameters.
-- `Translation/Optimizations/GlobalToStorage.cs`: the GLSL back end uses a
-  compact memory-pool table, with its row count in row 0 word 7. Hint and
-  binary-search reads are clamped to an allocated row before loading it.
-  The runtime serializes this table in `src/common/gmem.c`; the SPIR-V
-  back end keeps its existing table layout.
+- `Translation/Optimizations/GlobalToStorage.cs`: the GLSL back end without
+  the window (the `o2nGlobal*` path) uses a compact memory-pool table, with
+  its row count in row 0 word 7. Hint and binary-search reads are clamped
+  to an allocated row before loading it. The runtime serializes this table
+  in `src/common/gmem.c`. The window's shaders and the SPIR-V back end keep
+  upstream's table layout and lookups.
 
 ## How it is used
 

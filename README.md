@@ -15,9 +15,11 @@ Each game has a profile in `games/`, with a page of its own:
 | Pokopia | [games/pokopia](games/pokopia/README.md) | In progress |
 | Mario Tennis Fever | [games/mariotennis](games/mariotennis/README.md) | In progress |
 | Fast Fusion | [games/fast-fusion](games/fast-fusion/README.md) | In progress |
+| Donkey Kong Bananza | [games/bananza](games/bananza/) | Experimental, needs overclocking |
 | Zelda: Ocarina of Time | [games/oot-test](games/oot-test/README.md) | Experimental, in this fork: see below |
 
-Other games are untested.
+The desktop app shows experimental games. To hide them, set
+**Settings** > **Experimental** to **Hidden**.
 
 ## Zelda: Ocarina of Time (this fork)
 
@@ -34,7 +36,7 @@ tested build is EVT178 (2026-12-14).
 - **Memory:** since EVT173 the game drops the scenes it has left. A long run
   through two temples, with a warp by ocarina, ended with memory to spare.
 - **Does not work yet:** the Sacred Forest Meadow is slow, and its picture
-  still has defects (EVT179 works on the speed, not measured yet). The Temple of
+  still has defects (main is on upstream's 0.1.5 since EVT180; EVT184 leaves out the plants: 30 fps on the charger in most places; EVT185 makes the Sacred Forest Meadow fast; its white shapes are the sky through the left-out leaves, which EVT187 brings back, not tested yet). The Temple of
   Time stopped for up to 2.6 s at times (EVT175 has a fix, not tried there yet).
   A texture flickers now and then.
 - **By hand:** the desktop app does not make all of its files yet.
@@ -57,7 +59,7 @@ More about it:
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
-## Getting started
+## Getting started on Linux
 
 1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
    start it:
@@ -69,8 +71,8 @@ More about it:
 
 2. In **Setup**, choose your keys file.
 3. In **Console**, choose how to reach the SD card and test the connection.
-4. In **Games**, open your game (or add one with **New game…**) and follow
-   its steps: choose the dump, build the title, build the shader pack, copy
+4. In **Games**, open your game and follow its steps: choose the dump,
+   build the title, build the shader pack and the movie pack, copy
    everything to the console.
 5. On the Switch, install `/switch/ounce2nx/install/<Name>.nsp` with your
    NSP installer. Then start the game from the home screen.
@@ -87,6 +89,8 @@ Run the AppImage in WSL2 with Ubuntu.
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
+- File dialogs need zenity: `sudo apt install zenity`. Without it, you type
+  the path. A Windows path like `D:\switch\prod.keys` works too.
 - Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
 - WSL2 gets half of your PC's memory. If a shader pack build runs out of
   memory, give WSL2 more in WSL Settings and restart it with
@@ -139,7 +143,9 @@ Nintendo. Game names belong to their owners.
 - [traumzip](https://github.com/traumzip): Ounce2NX itself, which this
   fork builds on; the Zelda port also takes the shader packs' unbuffered
   reads and the log's larger buffer from 0.1.4
-  ([5afa1fe](https://github.com/traumzip/Ounce2NX/commit/5afa1fe))
+  ([5afa1fe](https://github.com/traumzip/Ounce2NX/commit/5afa1fe)); since
+  EVT180 main is built on 0.1.5, merged whole, and the Zelda profile uses its
+  `gpu_skip` diagnostic, extended to mesh draws, to leave out the plants (EVT183)
 - [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX): the shader compiler's
   products by negative constants
   ([7749df3](https://github.com/P4rfa1t/Ounce2NX/commit/7749df3b493be0c4cd6a09cf1158491cd26d917b)),

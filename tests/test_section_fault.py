@@ -33,12 +33,14 @@ def build(root, directory, change=None):
     no_batch = 'o2n_pack_batch_begin' not in (root / 'include/o2n/pack.h').read_text()
     no_over = 'o2n_pack_section_over' not in (root / 'include/o2n/pack.h').read_text()
     no_raw = 'o2n_pack_is_raw' not in (root / 'include/o2n/pack.h').read_text()
+    no_upstream = 'g_o2n_pin_helpers' not in asm
     selftest = root / 'src/runtime/packtest.c'
     subprocess.run([CC, *(['-DO2N_TEST_OLD'] if old else []),
                     *(['-DO2N_TEST_NO_CARD'] if no_card else []),
                     *(['-DO2N_TEST_NO_BATCH'] if no_batch else []),
                     *(['-DO2N_TEST_NO_OVER'] if no_over else []),
                     *(['-DO2N_TEST_NO_RAW'] if no_raw else []),
+                    *(['-DO2N_TEST_NO_UPSTREAM'] if no_upstream else []),
                     *([str(selftest)] if selftest.exists() else ['-DO2N_TEST_NO_SELF']),
                     '-O2', '-g', '-Wall', '-static', '-pthread', '-fno-builtin-printf',
                     '-I', str(ROOT / 'tests/section_fault'), '-I', str(root / 'include'),
@@ -85,7 +87,10 @@ class SectionFault(unittest.TestCase):
         return Path(temp.name), folder / 'memory-pack.test'
 
     def test_every_fault_in_a_section_is_served(self):
-        self.assertIn('unit passed', self.run_mode('unit'))
+        out = self.run_mode('unit')
+        self.assertIn('unit passed', out)
+        # Upstream's helper threads take such a fault only when they are on.
+        self.assertIn("with upstream's helper threads on, a fault in a section went to them", out)
 
     def test_a_packed_chunk_in_a_section_does_not_loop(self):
         self.assertIn('came through', self.run_mode('loop'))

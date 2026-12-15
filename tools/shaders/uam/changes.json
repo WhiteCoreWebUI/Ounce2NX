@@ -39,6 +39,32 @@
       "rule": []
     },
     {
+      "id": "c58abcd065ab8d34",
+      "what": "a shader with more temporaries than TGSI indexes gets Mesa's merge by live range instead of failing; every other shader compiles as before",
+      "rule": []
+    },
+    {
+      "id": "2bf21eb582484388",
+      "what": "a geometry shader with the line '#pragma o2n_gs_passthrough' is a pass-through one (header bit 24 and the attribute skip mask); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "6ce34ac323909363",
+      "what": "a pass-through geometry shader's attribute skip mask is all 0 (it had a bit for each attribute word the shader writes, and a Switch 1 then ignored the viewport mask the shader wrote); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "5b915a8c7a831351",
+      "what": "a pixel shader with the line '#pragma o2n_omap <map>' (the translator's, from the Switch 2 header's output map) lists only the colour components the map lists: the GPU leaves the others of a target as they are (it listed all four and wrote whatever the unwritten registers held into the others); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_omap"}
+      ]
+    },
+    {
       "id": "843bbceb695087ca",
       "what": "a raw global atomic (o2nGlobalAtomic*) keeps its 64-bit address: nvc0's lowering added storage buffer 0's base to it, and the atomic wrote past the GPU's memory (Zelda, EVT103-EVT108)",
       "rule": [{"glsl": "o2nGlobalAtomic"}]
@@ -57,6 +83,14 @@
       "id": "750e328f1e0e2148",
       "what": "the scheduler gives out the six dependency barriers better: barrier 5 is for reads only, results no one in the block reads share one, and a write that finds none free shares the one waited on next (at most 32 instructions on one), where each load of a run waited for the one before it. Only the scheduling words change, in nearly every shader; O2N_UAM_OLD_BARS=1 in the environment gives the old ones (Zelda, EVT165)",
       "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "2bca424f56be9486",
+      "what": "the fork's changes (the four versions before) and upstream 0.1.5's (the four before those) in one uam. Upstream's are listed first, so a shader compiled by upstream's uam meets the fork's rules (every shader), and one compiled by the fork's meets upstream's rules here",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"},
+        {"glsl": "o2n_omap"}
+      ]
     }
   ]
 }

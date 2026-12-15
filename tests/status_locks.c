@@ -49,7 +49,8 @@ static uint32_t g_raw_n;
 static uint64_t g_raw_made, g_raw_done, g_raw_bytes, g_raw_gone, g_raw_full, g_raw_split,
     g_raw_alias, g_raw_copies, g_raw_logged, g_raw_init_logged;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
-    g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken;
+    g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken,
+    g_raw_init_noted_flush;
 static bool g_nvn_raw_bind; /* off: its line comes after the one looked for */
 static uint64_t g_raw_bind_n, g_raw_bind_gobs, g_raw_bind_more, g_raw_bind_full, g_raw_bind_busy,
     g_raw_bind_again, g_raw_bind_img, g_raw_bind_now, g_raw_bind_then, g_raw_bind_ns;

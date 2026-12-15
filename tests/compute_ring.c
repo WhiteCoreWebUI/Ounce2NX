@@ -17,22 +17,39 @@ typedef uint64_t DkGpuAddr;
 typedef void *DkCmdBuf;
 typedef struct { uint8_t *cpu; DkGpuAddr gpu; } Block, *DkMemBlock;
 typedef struct { DkGpuAddr addr; uint32_t size; } DkBufExtents;
+/* Upstream's part fences (cs_part_wait): no queue here has a deko3d queue,
+   so no part ever waits on one, and what keeps a slot from being written over
+   is the fork's aging (C0_RING_OLD) alone, as the test always checked. */
+typedef void *DkQueue;
+typedef struct { int none; } DkFence;
+enum { DkResult_Success };
+static bool dkQueueIsInErrorState(DkQueue q) { (void)q; return false; }
+static int dkFenceWait(DkFence *f, int64_t timeout)
+{
+    (void)f, (void)timeout;
+    printf("test broken: a part waited on a fence\n");
+    exit(2);
+}
+#define ONCE(...) ((void)0)
+#define O2N_INFO(...) ((void)0)
 #define NVN_STAGES 6u
 #define NVN_MAX_QUEUES 8u
-#define NVN_PUSH_CS_SIZE 0x200u
+#ifndef O2N_PUSH_GROUP
+#error "O2N_PUSH_GROUP: test_compute_ring.py passes src/runtime/nvn_priv.h's"
+#endif
 #define NVN_DIRTY_GFX 1u
 #define NVN_DIRTY_COMPUTE 2u
 typedef struct {
     uint64_t ssbo[NVN_STAGES][16][2], tex[NVN_STAGES][32], img[NVN_STAGES][8];
     uint32_t septex[NVN_STAGES][128], sepsamp[NVN_STAGES][128];
     uint16_t c2_lo[NVN_STAGES], c2_hi[NVN_STAGES];
-    uint8_t push_cs[NVN_PUSH_CS_SIZE];
+    uint8_t push_cs[O2N_PUSH_GROUP];
     uint64_t c0_gpu;
     uint32_t c0_rows[DkStage_MaxGraphics + 1][16][4], c0_base_instance, dirty;
     uint8_t c0_valid[DkStage_MaxGraphics + 1];
 } NvnReplayState;
 typedef struct { int none; } NvnShader;
-typedef struct { NvnReplayState rs; DkCmdBuf cb; DkBufExtents bound; } NvnQueueHost;
+typedef struct { NvnReplayState rs; DkCmdBuf cb; DkQueue q; DkBufExtents bound; } NvnQueueHost;
 static struct { NvnQueueHost queues[NVN_MAX_QUEUES]; } g_nvn;
 
 static void *dkMemBlockGetCpuAddr(DkMemBlock m) { return m->cpu; }
@@ -50,7 +67,8 @@ static bool shader_raw(const NvnShader *s) { return s != NULL; }
 static bool emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     if (compute) {
-        g_nvn.queues[qi].bound = push_cs_stage(cb, rs);
+        g_cs_owner = qi; /* as nvn_dk.c's emit_bindings */
+        g_nvn.queues[qi].bound = push_stage(cb, rs, DkStage_Compute);
     }
     return true;
 }
@@ -106,7 +124,11 @@ int main(int argc, char **argv)
     NvnReplayState *a = &q1->rs, *b = &q2->rs;
     memset(a->push_cs, 0x5A, 0x74); /* SMAA's constants: the same every frame */
     memset(b->push_cs, 0x5A, 0x74);
-    const uint32_t frames = 6000;
+    /* The last frames have no SMAA: queue 2 is then the only queue that binds
+       compute, so its bindings stay named (upstream's cs_bound_by) and only
+       their age (C0_RING_OLD) has them sent again. While queue 1 binds every
+       frame, queue 2 binds again at each dispatch anyway. */
+    const uint32_t frames = 6000, smaa_frames = 4000;
     for (uint32_t f = 0; f < frames; f++) {
         /* Mesh draws: parameter blocks, some with storage tables of bank 0. */
         const uint32_t n = 150u + (uint32_t)rand() % 250u;
@@ -134,7 +156,7 @@ int main(int argc, char **argv)
             gpu_run(lag);
         }
         /* SMAA's three passes: bound anew, the same constants. */
-        for (uint32_t i = 0; i < 3; i++) {
+        for (uint32_t i = 0; i < (f < smaa_frames ? 3u : 0u); i++) {
             a->dirty |= NVN_DIRTY_COMPUTE;
             if (cs_binds_due(q1, NULL) && !flush_bindings(q1, true)) {
                 return 2;

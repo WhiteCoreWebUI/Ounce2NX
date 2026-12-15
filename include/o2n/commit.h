@@ -73,12 +73,25 @@ typedef struct {
     uint32_t repeat_run; /* 0x58 */
     uint32_t gave_up;    /* 0x5c faults handed to the crash path after repeats */
     O2nCommitPc pcs[O2N_COMMIT_TOP_PCS]; /* 0x60 faulting pcs (approximate counts) */
-    /* A map that fails for want of memory (o2n_commit_rc_waits) is tried again every
-       O2N_COMMIT_OOM_WAIT_NS, up to O2N_COMMIT_OOM_TRIES times, by the
-       exception entry and by o2n_commit_range's callers on game threads.
-       Each wait sets oom_want, which the supervisor answers with a reclaim
-       pass at once (o2n_reclaim_tick), and counts in oom_waits. */
+    /* A map that fails for want of memory (o2n_commit_rc_waits) is tried again
+       after a wait of up to O2N_COMMIT_OOM_WAIT_NS, up to O2N_COMMIT_OOM_TRIES
+       times, by the exception entry and by o2n_commit_range's callers on game
+       threads. Each wait sets oom_want, which the supervisor answers with a
+       reclaim pass (o2n_reclaim_tick), and counts in oom_waits. The wait is
+       on oom_gen. With memory_wait_wake on (o2n_commit_set_oom_wake),
+       oom_gen goes up and wakes the waiters whenever a reclaim gives memory
+       back (o2n_commit_oom_freed), so the thread maps again as soon as there
+       is memory; a wait woken so does not count as a try and is counted in
+       g_o2n_oom_woken. Off, oom_gen never moves and every wait is 5 ms. */
     uint32_t oom_want;  /* 0x860 */
+    uint32_t oom_gen;   /* 0x864 */
+    uint64_t oom_waits; /* 0x868 */
+    /* RAM compression (o2n/zram.h), NULL when off: one word per chunk, 0 for
+       none, else a compressed copy of a chunk marked mapped whose memory is
+       given back (its store page + 1), or O2N_ZREC_BUSY while one is made or
+       brought back. A chunk with a word other than 0 is always marked
+       mapped. */
+    uint32_t *zrec;     /* 0x870 */
     /* Not 0 (memory_oom_wait or memory_pack_card): a fault that finds no
        memory waits outside the exception (commit_asm.s, at 80), not in it.
        The kernel lets one thread at a time into a user exception: up to
@@ -87,9 +100,10 @@ typedef struct {
        EVT158 ended with the supervisor held up there (its status lines read
        the game's memory), while the thread waited for its reclaim pass.
        0 again once a wait was in vain: the next fault takes the old path, to
-       the crash report. Set again when maps find memory (o2n_oom_over). */
-    uint32_t oom_aside; /* 0x864 */
-    uint64_t oom_waits; /* 0x868 */
+       the crash report. Set again when maps find memory (o2n_oom_over).
+       (At 0x864 before upstream's oom_gen took that word.) */
+    uint32_t oom_aside; /* 0x878 */
+    uint32_t oom_pad;   /* 0x87c */
     /* C only. */
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
        so that later ones find room; o2n_commit_top_pcs counts them too. */
@@ -118,7 +132,21 @@ typedef struct {
     uint64_t **packed;
     uint32_t (*restore)(uint64_t chunk);
     void (*discard)(uint64_t chunk);
+    /* RAM compression: zin brings back the compressed chunk at addr (or
+       waits while it is busy) before o2n_commit_range hands it to the
+       kernel; zdrop forgets the copy of a chunk given back (drop). */
+    uint32_t (*zin)(uint64_t addr);
+    void (*zdrop)(uint64_t idx);
+    /* Hole fills in progress in o2n_commit_try_range: their hole bit is
+       already clear, so while this is not 0 a chunk marked mapped is mapped
+       again too (that maps only what is missing). */
+    uint32_t filling;
 } O2nCommit;
+
+#define O2N_ZREC_BUSY 0xffffffffu
+/* On probation (RAM compression, o2n/zram.h): the game is shown out of the
+   chunk, its memory is kept; a touch shows it again. */
+#define O2N_ZREC_PROBE 0xfffffffeu
 
 _Static_assert(offsetof(O2nCommit, base) == 0x00, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, limit) == 0x08, "commit_asm.s");
@@ -138,8 +166,10 @@ _Static_assert(offsetof(O2nCommit, gave_up) == 0x5c, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
 _Static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
-_Static_assert(offsetof(O2nCommit, oom_aside) == 0x864, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, oom_gen) == 0x864, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, zrec) == 0x870, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, oom_aside) == 0x878, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
 
@@ -175,16 +205,36 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
 void o2n_commit_note_fail(O2nCommit *c, uint64_t chunk, uint32_t rc);
 
 /* The kernel's results for a map that ran out of memory: LimitReached (the
-   process's physical memory limit; every out-of-memory stop in hardware
-   runs so far) and OutOfMemory (the memory manager). Only these are worth
-   waiting for a reclaim pass; any other result (a bad range, the system
-   resource) is not cured by one. */
+   process's physical memory limit) and OutOfMemory (the memory manager).
+   Only these are worth waiting for a reclaim pass; any other result (a bad
+   range, the system resource) is not cured by one. */
 #define O2N_COMMIT_RC_LIMIT 0x10801u
 #define O2N_COMMIT_RC_NOMEM 0xd001u
 static inline bool o2n_commit_rc_waits(uint32_t rc)
 {
     return rc == O2N_COMMIT_RC_LIMIT || rc == O2N_COMMIT_RC_NOMEM;
 }
+
+/* Runtime only (commit_boot.c). One wait for memory after a map failed for
+   want of it: asks for a reclaim pass (oom_want), counts in oom_waits and
+   waits on oom_gen for up to O2N_COMMIT_OOM_WAIT_NS. True when it waited
+   the whole time: only such a wait counts as one of O2N_COMMIT_OOM_TRIES
+   (a thread woken early may find the memory taken by another). */
+bool o2n_commit_oom_wait(O2nCommit *c);
+/* Runtime only: memory was given back; wakes the threads waiting for it
+   (memory_wait_wake on; nothing when off). */
+void o2n_commit_oom_freed(O2nCommit *c);
+/* Runtime only, at boot: memory_wait_wake (o2n/config.h). */
+void o2n_commit_set_oom_wake(bool on);
+bool o2n_commit_oom_wake(void);
+/* The switch as a byte (commit_asm.s reads it). */
+extern uint8_t g_o2n_oom_wake;
+/* Waits for memory woken early by a give-back (commit_asm.s and
+   o2n_commit_oom_wait count them). */
+extern uint64_t g_o2n_oom_woken;
+/* WaitForAddress's result when the value changed before the wait: the
+   memory was given back meanwhile; not a try either. */
+#define O2N_COMMIT_RC_ARB_CHANGED 0xfa01u
 
 /* Bytes o2n_commit_range(c, addr, size) would have to map now: the unmapped
    chunks the range shares with [base, base + limit), and those with holes
@@ -200,9 +250,17 @@ typedef int (*O2nAllZeroFn)(const void *p, size_t n);
 /* The runtime's reader (commit_asm.s): a fault in it returns -1 instead of
    reaching the crash path. Only where the lazy memory entry is linked in. */
 int o2n_safe_all_zero(const void *p, size_t n);
-/* Copies n bytes (16-byte aligned, n a multiple of 16): 0, or -1 if a read
-   faulted (commit_asm.s). Only where the lazy memory entry is linked in. */
+/* Copies n bytes (a multiple of 16) from src: 0, or -1 if a read faulted
+   (commit_asm.s). Only where the lazy memory entry is linked in. */
 int o2n_safe_copy(void *dst, const void *src, size_t n);
+
+/* Who serves a data abort taken inside an SDK critical section (the TLS
+   disable count set, o2n/pinfault.h), read by the exception entry: 1 when
+   upstream's helper threads run (o2n_pin_start succeeded; boot.c starts them
+   only when no switch of ours is on), else 0: the entry lets the thread go
+   and serves it outside the exception, at o2n_unpin_tramp (no new thread).
+   commit_asm.s. */
+extern uint8_t g_o2n_pin_helpers;
 
 /* All-zero pages (of page bytes, a power of two dividing the chunk) in the
    chunk at addr, read through all_zero; -1 if that chunk is not mapped (it
@@ -298,7 +356,7 @@ uint64_t o2n_commit_bytes(const O2nCommit *c);
    bitmap and the counters. Returns 0 or the first failed unmap's result. */
 uint32_t o2n_commit_release(O2nCommit *c, O2nCommitMapFn unmap);
 
-/* The n most frequent faulting pc and lr pairs of the run (the table and the
+/* The n most frequent faulting pc and lr pairs since boot (the table and the
    retired pairs), most frequent first, into out. Returns how many were
    written. *other (if not NULL) gets the faults no pair holds. Not thread
    safe with respect to new faults: counts may move while it runs

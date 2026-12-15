@@ -11,10 +11,10 @@ LAST = '/* A GPU buffer copy into a candidate\'s storage'
 
 # Each of these mistakes must fail the model.
 FAULTS = {
-    'data converted before is exchanged again': ('uint64_t had = raw_covered(h->cpu + e->base, h->size - e->base);', 'uint64_t had = 0;'),
+    'data converted before is exchanged again': ('uint64_t had = raw_covered(h->cpu + e->base, h->size - e->base, NULL);', 'uint64_t had = 0;'),
     'a GOB already done is exchanged again': ('if (h == have[g]) {', 'if (0) {'),
     'what a flush converted is exchanged again': ('if (h && !(e->off + at >= e->lo && e->off + at + len <= e->hi)) {', 'if (h) {'),
-    'data of a texture that is gone counts as converted': ('rs == r->sig) {', '1) {'),
+    'data of a texture that is gone counts as converted': ('raw_holds(s + r->skip, r->size - r->skip, &r->mark, true)) {', '1) {'),
     'a second texture the GPU writes is not seen': ('__atomic_store_n(&h->raw, NVN_RAW_ALIAS, __ATOMIC_RELAXED);', ''),
     'a pool that is gone is still looked at': ('if (g_raw[i].pool_slot == pool_slot) {', 'if (0) {'),
 }

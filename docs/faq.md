@@ -8,10 +8,10 @@ calls and services, and the graphics.
 
 ### Which games work?
 
-Those with a profile in [`games/`](../games/): Pokopia and Mario Tennis
-Fever, and Fast Fusion (in progress). Expect frame-rate drops and some
-visual errors. Zelda: Ocarina of Time is experimental
-([its page](../games/oot-test/README.md)). Other games are untested.
+Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
+Fever, Fast Fusion (in progress) and Donkey Kong Bananza (experimental,
+needs overclocking). Expect frame-rate drops and some visual errors.
+Zelda: Ocarina of Time is experimental ([its page](../games/oot-test/README.md)).
 
 ### Does it work on stock firmware?
 

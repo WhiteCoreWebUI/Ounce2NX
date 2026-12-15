@@ -11,19 +11,24 @@ ROOT=Path(__file__).resolve().parents[1]
 # one that starts with the second.
 PARTS=(
     ('static uint32_t g_data_inval_mode;','static uint32_t g_shaders_loaded'),
+    ('static void note_uncached_buf(','/* With diagnostics on: a texture binding given a pitch-linear'),
     ('static const uint8_t k_dk_stage[NVN_STAGES]','/* The shaders\' own constants'),
     ('static bool reads_bank(','static uint32_t g_c1_missing'),
     ('#define C0_ROW ','/* Before a draw: the vertex stage'),
     ('static bool c0_cs_groups(','/* After the bindings of an indirect dispatch'),
+    ('#define STANDIN_SIZE ','static uint64_t standin_gpu('),
     ('#define RING_SLICES 64','/* A queue block of at least need bytes'),
     ('static uint64_t g_prog_skipped, g_prog_waited;','/* Sends what the queue'),
     ('#define LIST_ENTS_MAX 384u','static void ts_submitted('),
     ('static void ring_submit(','/* --- report timestamps in nanoseconds'),
     ('/* gpu_bind_cache (o2n/config.h): with it on, a draw','#define CO_KEYS_CS_MAX'),
+    ('static void compute_idle(NvnQueueHost *q)\n{','/* Before a dispatch of compute shader key on q'),
     ('static void bc_clear(uint32_t qi)\n{','/* Immutable compact global-memory tables.'),
     ('static bool shader_raw(','/* --- the big-scratch queue'),
     ('/* The shader bound at deko3d graphics stage st','/* A pass-through geometry shader forwards'),
-    ('static bool draw_ready(NvnQueueHost *q)\n{','/* --- NVN2 mesh draws'),
+    ('static uint64_t stage_key(uint32_t prog, uint32_t dk_stage)\n{','/* gpu_marks (o2n/gfx.h): before each draw'),
+    ('static uint32_t g_vtx_logged;','/* --- geometry shader fold'),
+    ('static bool draw_ready(NvnQueueHost *q, uint32_t prim)\n{','/* --- NVN2 mesh draws'),
     ('#define MESH_RING (40u << 20)','/* Commands the render (0), compute (1)'),
     ('static bool g_pass_mesh;','static bool meshfix_ready(void)\n{'),
     ('static void meshfix_run(','/* gpu_mesh_cull (EVT153): shaders/meshcull_csh.glsl'),
@@ -35,12 +40,19 @@ PARTS=(
     ('/* The pass time mark of queue','/* gpu_barrier_l2 (o2n/config.h): the mode'),
     ('static uint64_t gpu_us(uint64_t ticks)\n{','/* GPU time from t0 to t1 in us'),
     ('static bool tt_step_made(const TtDraw *t, uint32_t s)\n{','static void tt_draw_log('),
+    ('static uint64_t fp_stage_key(const NvnQueueHost *q, uint32_t st)\n{','/* A draw that was passed on, on queue q'),
 )
 
 
 def cut(text,first,last):
     a=text.index('\n'+first)+1
     return text[a:text.index('\n'+last,a)+1]
+
+
+def raw_kind():
+    """The shader loader's raw_kind rule, which the model's shaders take too."""
+    return cut((ROOT/'src/runtime/nvn_dk.c').read_text(encoding='utf-8'),
+               '    s->raw_kind = 0;\n','    sh_light(s, buf + hdr, dh);')
 
 
 def source():
@@ -133,6 +145,7 @@ class MeshBatch(unittest.TestCase):
         where.mkdir()
         (where/'deko3d.h').write_text('#include "%s"\n'%(ROOT/'tests/mesh_batch_dk.h'),encoding='utf-8')
         (where/'mesh_batch.inc').write_text(text,encoding='utf-8')
+        (where/'raw_kind.inc').write_text(raw_kind(),encoding='utf-8')
         binary=where/'mesh_batch'
         subprocess.run(['cc','-O1','-g','-Wall','-Wno-unused-function','-Wno-unused-variable',
                         '-Wno-unused-but-set-variable','-Werror',*flags,'-I',str(where),'-I',str(ROOT/'include'),

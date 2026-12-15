@@ -57,8 +57,10 @@ Binding rules (resource file -> pack):
             bank 0: from word 196 for compute, from word 68 + 64 * s for
             graphics stage s (vertex 0, tess control 1, tess evaluation 2,
             geometry 3, fragment 4). The pack stores the game's slot.
-            Inferred from the game's shaders and binds: compute matches the
-            binds of a captured frame, the graphics bases are unverified.
+            Inferred from the game's shaders and binds.
+            cb_slot 255 (the translator's sentinel) offsets 0 to 3: raw
+            global memory's pool table, write log and two windows, stored
+            as slots 0x80 to 0x83; the runtime binds its own buffers there.
   textures  {binding, handle, array, cbuf_slot}: handle is a word offset into
             the driver constant buffer; combined texture slot r is at byte
             0x20 + 8r. Bindless textures (cbuf_slot >= 0) are not bound.
@@ -155,8 +157,8 @@ CBUF_PUSH = 24
 def buffers(lst):
     """The {binding, bank} pairs the runtime can bind, and how many it cannot."""
     ok = [(c["binding"], c["slot"]) for c in lst
-          if 0 <= c.get("binding", -1) < MAX_BUF and
-          (0 <= c.get("slot", -1) < CBUF_BANKS or c.get("slot") == CBUF_PUSH)]
+          if 0 <= c.get("binding", -1) < MAX_BUF
+          and (0 <= c.get("slot", -1) < CBUF_BANKS or c.get("slot") == CBUF_PUSH)]
     return ok, len(lst) - len(ok)
 
 
@@ -166,16 +168,20 @@ SBUF_BASE = {"vs": 68, "hs": 132, "ds": 196, "gs": 260, "ps": 324, "cs": 196}  #
 # buffer r, bound as storage (include/o2n/nvn_pack.h O2N_PACK_SBUF_FROM_UBO).
 UBO_TABLE_CS = 132
 SBUF_FROM_UBO = 0x40
-SBUF_GLOBAL_MAP = 0x80
-SBUF_GLOBAL_LOG = 0x81
+# Storage slots 0x80 + cb_offset of a cb_slot 255 entry (include/o2n/nvn_pack.h): 0 the
+# memory pool table (O2N_PACK_SBUF_POOLS, also _GLOBAL_MAP), 1 its write log (_POOL_LOG,
+# also _GLOBAL_LOG), 2 and 3 the raw windows (_RAW, _RAW2).
+SBUF_RAW = 0x80
+SBUF_GLOBAL_MAP = SBUF_RAW + 0
+SBUF_GLOBAL_LOG = SBUF_RAW + 1
 SBUF_MAGIC = b"O2NSBUF1"
 
 
 def sbuf_slot(stage, b):
     """The game's storage buffer slot of a translator sbuf entry (SBUF_FROM_UBO | r
     for a compute uniform slot read through global memory), or None."""
-    if b.get("cb_slot", -1) == 0xff:
-        return {0: SBUF_GLOBAL_MAP, 1: SBUF_GLOBAL_LOG}.get(b.get("cb_offset", -1))
+    if b.get("cb_slot", -1) == 255 and b.get("cb_offset", -1) in (0, 1, 2, 3):
+        return SBUF_RAW + b["cb_offset"]
     if b.get("cb_slot", -1) != 0:
         return None
     o = b.get("cb_offset", -1)

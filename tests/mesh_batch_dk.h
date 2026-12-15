@@ -84,7 +84,7 @@ typedef enum {
     DkStage_Compute,
     DkStage_MaxGraphics = DkStage_Compute
 } DkStage;
-enum { DkStageFlag_GraphicsMask = 0x1F, DkStageFlag_Compute = 0x20 };
+enum { DkStageFlag_Geometry = 1u << DkStage_Geometry, DkStageFlag_GraphicsMask = 0x1F, DkStageFlag_Compute = 0x20 };
 typedef enum {
     DkBarrier_None,
     DkBarrier_Tiles,
