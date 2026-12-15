@@ -341,6 +341,8 @@ enum {
 };
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
+/* o2n-local: gpu_self_read (nvn_dk.c sr_pre). */
+enum { O2N_SELF_READ_COPY = 0, O2N_SELF_READ_OFF = 1 };
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
 enum { O2N_FRAME_AHEAD_OFF = 0, O2N_FRAME_AHEAD_ON = 1, O2N_FRAME_AHEAD_ALTERNATE = 2 };
 enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
@@ -1177,6 +1179,12 @@ typedef struct {
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    /* o2n-local: gpu_self_read = copy | off (O2N_SELF_READ_*; copy, the
+       default, is 0): a draw that samples the colour target it draws into
+       reads a copy made just before it (nvn_dk.c sr_pre). A bad value sets
+       self_read_bad_line; the boot refuses. */
+    uint32_t self_read;
+    uint32_t self_read_bad_line;
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of

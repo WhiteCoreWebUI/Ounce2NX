@@ -9049,6 +9049,201 @@ static bool target_view(const RecTarget *t, DkImageView *v)
     return true;
 }
 
+/* o2n-local, gpu_self_read (o2n_nvn_set_self_read): a draw that samples the
+   colour target it draws into. Zelda's fog lays itself over the scene with a
+   full-screen draw that reads the scene texture while it writes it (shader
+   1ad4919991742d32, Lake Hylia, Kokiri Forest). Each fragment reads its own
+   pixel safely, but one that reads its neighbours (filtering, an upsample)
+   reads, at a tile's edge, a neighbour tile the GPU may have drawn already:
+   the fog twice, or not at all, along the tiles' edges (bright lines over
+   the water, which reads this picture for its refraction; holes in the fog
+   at tree edges). The Switch 2 does not show it. Here such a draw reads a
+   copy of the target made just before it: the texture binding names the
+   copy, through a driver-reserved descriptor of the bound texture pool
+   (NVN_RESERVED_DESCRIPTORS: filled with the placeholder, never the game's),
+   and the next record binds the game's texture again (sr_restore). */
+#define SR_COPIES 4u
+#define SR_DESC_FIRST 248u /* + copy index: below NVN_RESERVED_DESCRIPTORS */
+typedef struct {
+    DkMemBlock mem;
+    DkImage img;
+    uint32_t format, width, height, tflags; /* the target it copies (NvnTexHost) */
+    uint64_t size;
+} SrCopy;
+static SrCopy g_sr[SR_COPIES];
+static uint32_t g_sr_n;
+static bool g_sr_on = true;
+static uint64_t g_sr_draws, g_sr_draws_logged, g_sr_refused;
+static uint32_t g_sr_noted;
+
+void o2n_nvn_set_self_read(uint32_t mode)
+{
+    g_sr_on = mode != O2N_SELF_READ_OFF;
+}
+
+/* The copy for target h: made the first time a target of its kind needs one
+   (kept for good: the GPU may still read it), NULL when none can be. */
+static SrCopy *sr_copy_for(const NvnTexHost *h)
+{
+    const DkImageLayout *l = (const DkImageLayout *)&h->img; /* a DkImage starts with its layout */
+    uint64_t size = dkImageLayoutGetSize(l);
+    for (uint32_t i = 0; i < g_sr_n; i++) {
+        SrCopy *c = &g_sr[i];
+        if (c->format == h->format && c->width == h->width && c->height == h->height &&
+            c->tflags == h->tflags && c->size == size) {
+            return c;
+        }
+    }
+    if (g_sr_n == SR_COPIES) {
+        return NULL;
+    }
+    uint32_t align = dkImageLayoutGetAlignment(l);
+    uint32_t bytes = (uint32_t)((size + DK_MEMBLOCK_ALIGNMENT - 1) & ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1));
+    if (align > DK_MEMBLOCK_ALIGNMENT) {
+        bytes += align;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, bytes);
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mem = memblock_create(&mm);
+    if (!mem) {
+        return NULL;
+    }
+    SrCopy *c = &g_sr[g_sr_n];
+    c->mem = mem;
+    dkImageInitialize(&c->img, l, mem, 0);
+    c->format = h->format;
+    c->width = h->width;
+    c->height = h->height;
+    c->tflags = h->tflags;
+    c->size = size;
+    O2N_INFO("NVN: gpu_self_read: copy %u made for %ux%u targets of NVN format 0x%x (%lu KiB, "
+             "descriptor %u) (o2n-local)",
+             g_sr_n, h->width, h->height, h->format, (unsigned long)(size >> 10),
+             SR_DESC_FIRST + g_sr_n);
+    g_sr_n++;
+    return c;
+}
+
+/* Puts back the game's texture bindings a draw read copies through. */
+static void sr_restore(NvnReplayState *rs)
+{
+    for (uint32_t m = rs->sr_mask; m; m &= m - 1u) {
+        uint32_t i = (uint32_t)__builtin_ctz(m);
+        rs->tex[NVN_STAGE_FRAGMENT][i] = rs->sr_keep[i];
+        c2_touch(rs, NVN_STAGE_FRAGMENT, O2N_PACK_C2_TEX + 8 * i);
+    }
+    rs->sr_mask = 0;
+    rs->gdirty |= gstage_bit(NVN_STAGE_FRAGMENT);
+    rs->dirty |= NVN_DIRTY_GFX;
+}
+
+/* Before a draw: a fragment texture that is a bound colour target (the
+   level and layer drawn into) gets a copy of it. */
+static void sr_pre(NvnQueueHost *q, DkCmdBuf cb, NvnReplayState *rs)
+{
+    if (!g_sr_on || !rs->have_rt || !rs->last_rt.ncolor || !rs->tex_pool[0]) {
+        return;
+    }
+    const RecRenderTargets *rt = &rs->last_rt;
+    for (uint32_t i = 0; i < 32; i++) {
+        uint64_t hd = rs->tex[NVN_STAGE_FRAGMENT][i];
+        if (!hd) {
+            continue;
+        }
+        const NvnRegEntry *e = nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
+        if (!e || !e->slot) {
+            continue;
+        }
+        for (uint32_t c = 0; c < rt->ncolor && c < 8; c++) {
+            const RecTarget *t = &rt->color[c];
+            if (t->tex != e->slot) {
+                continue;
+            }
+            const NvnTexHost *h = nvn_tex_host(t->tex);
+            if (!h || !h->ok || h->gen != rs->last_rt_gen[c + 1]) {
+                break;
+            }
+            uint32_t lvl = (t->view.set & NVN_VIEW_LEVELS) ? t->view.base_level : 0;
+            uint32_t lay = (t->view.set & NVN_VIEW_LAYERS) ? t->view.min_layer : 0;
+            bool lv_in = !(e->view.set & NVN_VIEW_LEVELS) ||
+                         (lvl >= e->view.base_level &&
+                          (!e->view.nlevels || lvl < (uint32_t)e->view.base_level + e->view.nlevels));
+            bool ly_in = !(e->view.set & NVN_VIEW_LAYERS) ||
+                         (lay >= e->view.min_layer &&
+                          (!e->view.nlayers || lay < (uint32_t)e->view.min_layer + e->view.nlayers));
+            if (!lv_in || !ly_in) {
+                break; /* another level or layer (a mip chain made level by level) */
+            }
+            SrCopy *cp = NULL;
+            uint32_t id = 0;
+            bool plain = h->levels <= 1 && h->layers <= 1 && h->samples <= 1 && !h->buffer &&
+                         h->target != NVN_TARGET_3D;
+            if (plain && (cp = sr_copy_for(h)) != NULL) {
+                id = SR_DESC_FIRST + (uint32_t)(cp - g_sr);
+            }
+            DkImageView src, dv;
+            if (!cp || id >= rs->tex_pool[1] || id >= NVN_RESERVED_DESCRIPTORS ||
+                !target_view(t, &src) || !o2n_nvn_view(e->slot, e->view.set ? &e->view : NULL, &dv)) {
+                if (g_sr_refused++ < 4) {
+                    O2N_INFO("NVN: gpu_self_read: a draw on queue %u reads its colour target "
+                             "(texture %u, %ux%u, NVN format 0x%x, %u levels, %u layers, fragment "
+                             "texture %u): no copy (%s) (o2n-local)",
+                             (uint32_t)(q - g_nvn.queues) + 1, t->tex, h->width, h->height,
+                             h->format, h->levels, h->layers, i,
+                             !plain ? "not a plain 2D target" : !cp ? "no copy memory"
+                                                               : "no reserved descriptor or view");
+                }
+                break;
+            }
+            /* The copy's descriptor: the game's view of it, on the copy. */
+            dv.pImage = &cp->img;
+            DkImageDescriptor d;
+            dkImageDescriptorInitialize(&d, &dv, false, false);
+            uint8_t *slot = (uint8_t *)gpu_cpu_any(rs->tex_pool[0] + id * 32ull, 32);
+            if (!slot) {
+                break;
+            }
+            if (memcmp(slot, &d, 32) != 0) {
+                memcpy(slot, &d, 32);
+                armDCacheFlush(slot, 32);
+            }
+            /* The draws before have written the target; the copy, then the
+               draw reads it with fresh descriptors. */
+            dkCmdBufBarrier(cb, DkBarrier_Fragments, 0);
+            DkImageView cv;
+            dkImageViewDefaults(&cv, &cp->img);
+            DkImageRect r = {0, 0, 0, h->width, h->height, 1};
+            dkCmdBufCopyImage(cb, &src, &r, &cv, &r, 0);
+            dkCmdBufBarrier(cb, DkBarrier_Full,
+                            DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+            if (!(rs->sr_mask >> i & 1)) {
+                rs->sr_keep[i] = hd;
+            }
+            rs->sr_mask |= 1u << i;
+            rs->tex[NVN_STAGE_FRAGMENT][i] = (hd & ~0xFFFFFull) | id;
+            c2_touch(rs, NVN_STAGE_FRAGMENT, O2N_PACK_C2_TEX + 8 * i);
+            rs->gdirty |= gstage_bit(NVN_STAGE_FRAGMENT);
+            rs->dirty |= NVN_DIRTY_GFX;
+            g_sr_draws++;
+            if (g_sr_noted < 8) {
+                g_sr_noted++;
+                const NvnShader *fs = NULL;
+                NvnProgHost *ph = rs->gprog[DkStage_Fragment] ? nvn_prog_host(rs->gprog[DkStage_Fragment]) : NULL;
+                for (uint32_t k = 0; ph && ph->state == 1 && k < ph->n && !fs; k++) {
+                    fs = ph->sh[k] && ph->sh[k]->dk_stage == DkStage_Fragment ? ph->sh[k] : NULL;
+                }
+                O2N_INFO("NVN: gpu_self_read: a draw on queue %u reads its colour target %u "
+                         "(texture %u, %ux%u, NVN format 0x%x) at fragment texture %u, pixel "
+                         "shader %016lx: it reads a copy (o2n-local)",
+                         (uint32_t)(q - g_nvn.queues) + 1, c, t->tex, h->width, h->height,
+                         h->format, i, (unsigned long)(fs ? fs->key : 0));
+            }
+            break;
+        }
+    }
+}
+
 /* Binds what the bound program's shaders use: the support buffer at binding
    0, then each translated binding from the game slot it stands for. cb is the
    queue's own command buffer, or the big-scratch queue's for a dispatch
@@ -25570,6 +25765,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         size -= (uint32_t)sizeof(*d);
     }
     q->records++;
+    if (__builtin_expect(rs->sr_mask != 0, 0)) {
+        sr_restore(rs); /* o2n-local: the draw before read a copy (sr_pre) */
+    }
     const uint32_t rx = __atomic_load_n(&g_rx.bits, __ATOMIC_RELAXED);
     uint32_t un = rs->unshown ? un_short(q, rx, op, pl) : 0;
     /* Whether the checks of rs->rare's flags and of an armed clear run for
@@ -26099,6 +26297,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW: {
         const RecDraw *r = pl;
         draw_pools(q, cb, rs);
+        sr_pre(q, cb, rs);
         rs->rt_written = 1;
         bool ready = draw_ready(q, r->prim);
         if (!ready && g_skip_last && g_skip_logged < 8) {
@@ -26139,6 +26338,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_IDX: {
         const RecDrawIdx *r = pl;
         draw_pools(q, cb, rs);
+        sr_pre(q, cb, rs);
         {
             static uint32_t idx_logged;
             if (idx_logged < 2) {
@@ -26228,6 +26428,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         rs->rt_written = 1;
+        sr_pre(q, cb, rs);
         if (draw_ready(q, r->prim)) {
             mk_indirect(q, r->indirect);
             bool rc = rc_begin(q);
@@ -26252,6 +26453,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_IDX_INDIRECT: {
         const RecDrawIndirect *r = pl;
         rs->rt_written = 1;
+        sr_pre(q, cb, rs);
         if (draw_ready(q, r->prim)) {
             mk_indirect(q, r->indirect);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
@@ -31417,6 +31619,11 @@ static void fp_pass_log(uint64_t n)
              : g_target_barrier_mode == O2N_TARGET_BARRIER_ALTERNATE ? "alternate"
                                                                      : "on");
     g_tb_logged = g_tb_added;
+    O2N_INFO("frame pacing: draws that sampled their own colour target and read a copy %lu.%lu a "
+             "frame; %lu such draws had none (gpu_self_read %s) (o2n-local)",
+             X10((g_sr_draws - g_sr_draws_logged) * 10 / n), (unsigned long)g_sr_refused,
+             g_sr_on ? "copy" : "off");
+    g_sr_draws_logged = g_sr_draws;
     if (g_c0_groups_sent) {
         O2N_INFO("frame pacing: compute bank 0 workgroup counts since the start: %lu new sets "
                  "(%lu copied from indirect dispatch buffers)",

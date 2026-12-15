@@ -942,6 +942,11 @@ typedef struct {
        depth target, then the colour targets): the put-back after a texture
        clear leaves out a target whose slot holds another texture now. */
     uint32_t last_rt_gen[9];
+    /* o2n-local, gpu_self_read (nvn_dk.c sr_pre): fragment texture slots
+       that name a copy of the bound colour target for one draw, and the
+       game's handles to put back at the next record. */
+    uint32_t sr_mask;
+    uint64_t sr_keep[32];
     DkScissor sc0;
     /* For the geometry shader fold (nvn_dk.c fold_*): every scissor as the
        game set it (deko3d's first ones are 0 to 0xFFFF), the viewports it
