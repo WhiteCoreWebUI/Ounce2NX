@@ -573,6 +573,10 @@ typedef struct {
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    /* game_cores = 3 | 6 (default 3): the cores the game is told it has
+       (GetInfo CoreMask). 6: the Switch 2's, folded onto the Switch 1's
+       three; a game that keys its job workers by core needs all six. */
+    uint8_t game_cores;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */
     bool lazy_alias;

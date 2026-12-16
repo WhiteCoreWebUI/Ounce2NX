@@ -3748,6 +3748,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     memcpy(g_o2n_gate.svc_allowed, np->syscalls, sizeof(np->syscalls));
     g_o2n_gate.scale_ticks = np->switch2;
     g_o2n_gate.main_core = np->main_core >= 3 ? np->main_core % 3 : np->main_core;
+    if (gi->game_cores == 6) {
+        /* Ported from the Mario Kart World 1.0.0 notes in
+           kbdfh98uv/Ounce2NX-MKW (MIT, PR #1). */
+        g_o2n_gate.core_mask = 0x3f;
+        O2N_INFO("game_cores = 6: the game is told six cores; its cores 3-5 fold onto 0-2");
+    }
     g_o2n_gate.main_prio = np->main_priority;
     if (cfg->fourth_core) {
         /* Only when this title's NPDM allows the core. A title packed
