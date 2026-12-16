@@ -260,6 +260,23 @@ static bool arena_grow(size_t need)
     }
     void *base = NULL;
     Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held);
+    if (R_FAILED(rc) && g_res_held >= add) {
+        /* No memory to grow by (o2n-local): the reserve lies right past the
+           arena, so its front becomes arena. The heap keeps its size, nothing
+           new is mapped; o2n_nvn_reserve_take fills the reserve again later. */
+        const uint64_t held = g_res_held - add;
+        const Result was = rc;
+        rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add + held);
+        if (R_SUCCEEDED(rc)) {
+            g_res_held = held;
+            g_res_given += add;
+            g_res_gives++;
+            O2N_INFO("memory reserve: %lu MiB turned into GPU arena, SetHeapSize to grow failed "
+                     "(0x%x) (%lu MiB held now; %u times, %lu MiB in all)",
+                     (unsigned long)(add >> 20), was, (unsigned long)(held >> 20), g_res_gives,
+                     (unsigned long)(g_res_given >> 20));
+        }
+    }
     if (R_FAILED(rc)) {
         O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
                 (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held), rc);
