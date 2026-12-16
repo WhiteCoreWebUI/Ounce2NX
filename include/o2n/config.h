@@ -935,6 +935,12 @@ typedef struct {
     uint32_t fog_grid_alternate;
     uint32_t queue_times;
     uint32_t flow_half;
+    /* gpu_fog_light_half = off | on | quarter (off, o2n-local): the light
+       step of the volumetric fog in every other frame, or in one of four
+       (nvn_dk.c, o2n/foglight.h); the frames between keep its grids.
+       fog_light_half 1 or 2, the power of two of the frames; an invalid
+       line sets queue_bad_line. */
+    uint32_t fog_light_half;
     uint32_t queue_bad_line;
     /* gpu_draw_timing = off | on (off, EVT168): the Settings app's "Draw
        timing" from the game's own file. One frame in 150 gets a timestamp

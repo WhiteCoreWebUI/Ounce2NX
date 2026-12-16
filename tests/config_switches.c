@@ -57,6 +57,7 @@ int main(int argc, char **argv)
     CHECK(!gi->mesh_light && !gi->mesh_light_bad_line);
     CHECK(!gi->game_handheld && !gi->game_mode_bad_line);
     CHECK(!gi->fog_grid && !gi->fog_grid_alternate && !gi->queue_times && !gi->flow_half && !gi->queue_bad_line);
+    CHECK(!gi->fog_light_half);
     CHECK(!gi->draw_timing && !gi->draw_timing_bad_line);
     CHECK(!gi->light_cap && !gi->light_cap_alternate && !gi->light_cap_bad_line);
     CHECK(gi->bind_cache == O2N_BIND_CACHE_OFF && !gi->bind_cache_bad_line);
@@ -333,6 +334,15 @@ int main(int argc, char **argv)
                    "gpu_queue_times = 1\n"); /* line 5 */
     CHECK(gi->fog_grid == 60 && !gi->fog_grid_alternate && gi->queue_bad_line == 2);
     CHECK(!gi->queue_times);
+    free(gi);
+    gi = load(dir, "gpu_fog_light_half = on\n");
+    CHECK(gi->fog_light_half == 1 && !gi->queue_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_fog_light_half = quarter\n");
+    CHECK(gi->fog_light_half == 2 && !gi->queue_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_fog_light_half = 2\n");
+    CHECK(!gi->fog_light_half && gi->queue_bad_line == 1);
     free(gi);
     gi = load(dir, "gpu_flow_half = on\n");
     CHECK(gi->flow_half == 1 && !gi->queue_bad_line);
