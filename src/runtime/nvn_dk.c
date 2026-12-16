@@ -29217,6 +29217,13 @@ static void hunt_post(uint64_t n)
 #define OVL_RGB(rgb)                                                                               \
     (0xff000000u | (((rgb) & 0xffu) << 16) | ((rgb) & 0xff00u) | (((rgb) >> 16) & 0xffu))
 _Static_assert(OVL_H <= SC_HEIGHT && OVL_W <= SC_WIDTH, "overlay size");
+/* overlay = mini (o2n-local): one line at the top centre, the frame rate and
+   free memory only, so the game's own text at the bottom (the ocarina's
+   notes) stays clear. Same buffers, fences and redraw pace as the strip. */
+#define OVL_MINI_COLS 46u
+#define OVL_MINI_W (OVL_MINI_COLS * O2N_GLYPH_W)
+#define OVL_MINI_H O2N_GLYPH_H
+_Static_assert(OVL_MINI_W * OVL_MINI_H <= OVL_W * OVL_H, "mini overlay size");
 
 static struct {
     DkMemBlock mem;
@@ -29369,11 +29376,44 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
     }
 }
 
+/* overlay = mini: " 28.4 fps  free 312 MiB (lowest 140) " centred in its
+   line; red as the strip's memory line is. stall_ms != 0: the stall. */
+static void ovl_render_mini(uint32_t *px, uint64_t stall_ms)
+{
+    ovl_memory();
+    uint64_t avail = g_ovl.mem_total > g_ovl.mem_used ? g_ovl.mem_total - g_ovl.mem_used : 0;
+    char t[OVL_MINI_COLS + 1];
+    uint32_t fg = OVL_RGB(0xFFFFFF), bg = OVL_RGB(0x1D3557);
+    if (stall_ms) {
+        o2n_snprintf(t, sizeof(t), "no new frame for %lu s", (unsigned long)(stall_ms / 1000));
+        bg = OVL_RGB(0x8A5A00);
+    } else if (g_dk_errors) {
+        o2n_snprintf(t, sizeof(t), "%u.%u fps  free %lu (low %lu) MiB  GPU err %u",
+                     g_ovl.fps10 / 10, g_ovl.fps10 % 10, (unsigned long)(avail >> 20),
+                     (unsigned long)(g_ovl.mem_low_free >> 20), g_dk_errors);
+    } else {
+        o2n_snprintf(t, sizeof(t), "%u.%u fps  free %lu MiB (lowest %lu)", g_ovl.fps10 / 10,
+                     g_ovl.fps10 % 10, (unsigned long)(avail >> 20),
+                     (unsigned long)(g_ovl.mem_low_free >> 20));
+    }
+    if (!stall_ms && avail < g_map_headroom) {
+        fg = OVL_RGB(0xFF8A80);
+    }
+    char line[OVL_MINI_COLS + 1];
+    size_t n = strlen(t), pad = n < OVL_MINI_COLS ? (OVL_MINI_COLS - n) / 2 : 0;
+    memset(line, ' ', OVL_MINI_COLS);
+    memcpy(line + pad, t, n < OVL_MINI_COLS ? n : OVL_MINI_COLS);
+    line[OVL_MINI_COLS] = 0;
+    o2n_draw_text(px, OVL_MINI_W, OVL_MINI_W, OVL_MINI_H, 0, 0, line, &g_ovl.font, fg, bg);
+}
+
 /* Copies the strip over the bottom of the swapchain image (q->cb, after the
-   game's picture). stall_ms != 0: the stall banner. */
+   game's picture), or the mini line over its top centre. stall_ms != 0: the
+   stall banner. */
 static void ovl_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinHost *w,
                        uint64_t stall_ms)
 {
+    bool mini = g_o2n_gfx.overlay == O2N_OVERLAY_MINI;
     if (!g_o2n_gfx.overlay || g_ovl.failed || w->width < OVL_W || w->height < OVL_H ||
         !ovl_font()) {
         return;
@@ -29388,8 +29428,14 @@ static void ovl_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinH
             O2N_ERR("NVN: overlay: no memory block for the status strip; it stays off");
             return;
         }
-        O2N_INFO("NVN: overlay: status strip %ux%u at the bottom of the screen (overlay = on)",
-                 OVL_W, OVL_H);
+        if (mini) {
+            O2N_INFO("NVN: overlay: one line %ux%u at the top centre of the screen (overlay = "
+                     "mini)",
+                     OVL_MINI_W, OVL_MINI_H);
+        } else {
+            O2N_INFO("NVN: overlay: status strip %ux%u at the bottom of the screen (overlay = on)",
+                     OVL_W, OVL_H);
+        }
     }
     uint64_t now = armGetSystemTick();
     ovl_rates(now, w->presents);
@@ -29398,7 +29444,11 @@ static void ovl_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinH
         /* The buffer the GPU last copied from must be done; else keep the old one. */
         if (!g_ovl.fenced[t] || dkFenceWait(&g_ovl.fence[t], 0) == DkResult_Success) {
             uint8_t *cpu = (uint8_t *)dkMemBlockGetCpuAddr(g_ovl.mem) + (size_t)t * OVL_SLOT;
-            ovl_render((uint32_t *)cpu, w, stall_ms, now);
+            if (mini) {
+                ovl_render_mini((uint32_t *)cpu, stall_ms);
+            } else {
+                ovl_render((uint32_t *)cpu, w, stall_ms, now);
+            }
             dkMemBlockFlushCpuCache(g_ovl.mem, t * OVL_SLOT, OVL_SLOT);
             g_ovl.cur = t;
             g_ovl.drawn = true;
@@ -29420,7 +29470,8 @@ static void ovl_record(NvnQueueHost *q, const DkImageView *screen, const NvnWinH
     /* After the copy of the game's picture into the same image. */
     dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
     DkCopyBuf src = {dkMemBlockGetGpuAddr(g_ovl.mem) + (DkGpuAddr)g_ovl.cur * OVL_SLOT, 0, 0};
-    DkImageRect r = {0, w->height - OVL_H, 0, OVL_W, OVL_H, 1};
+    DkImageRect r = mini ? (DkImageRect){(w->width - OVL_MINI_W) / 2, 0, 0, OVL_MINI_W, OVL_MINI_H, 1}
+                         : (DkImageRect){0, w->height - OVL_H, 0, OVL_W, OVL_H, 1};
     dkCmdBufCopyBufferToImage(q->cb, &src, screen, &r, 0);
     dkCmdBufSignalFence(q->cb, &g_ovl.fence[g_ovl.cur], false);
     g_ovl.fenced[g_ovl.cur] = true;

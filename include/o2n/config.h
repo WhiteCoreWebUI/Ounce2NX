@@ -89,6 +89,10 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
+#define O2N_OVERLAY_OFF 0u
+#define O2N_OVERLAY_ON 1u
+#define O2N_OVERLAY_MINI 2u
+
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
@@ -96,7 +100,11 @@ typedef struct {
     O2nTraceMode ipc_trace;
     O2nBootStop boot_stop;
     uint32_t retry_stop;  /* 0 = never stop a retry loop */
-    bool overlay;         /* status strip over the game's picture (frames, activity, log) */
+    /* overlay = off | on | mini (O2N_OVERLAY_*): on, the status strip at the
+       bottom (frames, activity, memory, log); mini, one line at the top
+       centre with the frame rate and free memory, clear of the game's own
+       text at the bottom (o2n-local). */
+    uint32_t overlay;
     /* Video recording (holding Capture): the runtime gives am
        O2N_VIDEO_CAPTURE_BYTES of transfer memory at boot. Needs the title's
        NACP VideoCapture = 1, which pack-game writes. */

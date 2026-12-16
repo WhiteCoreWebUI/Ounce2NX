@@ -822,7 +822,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
              "fourth_core %s, diagnostics %s, draw_timing %s, draw_dump_sticks %s",
              o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
              o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
-             cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
+             cfg->overlay == O2N_OVERLAY_MINI ? "mini" : cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
              cfg->render_h, cfg->upscaling[0] ? cfg->upscaling : "none",
              cfg->dynamic ? "on" : "off", cfg->floor_w, cfg->floor_h, cfg->texture_size,
              cfg->docked_output, cfg->fps_limit,

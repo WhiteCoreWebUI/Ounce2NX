@@ -38,6 +38,7 @@ const std::vector<std::string> START_MODES = {"Self-test only", "Load only", "No
 // The 4th CPU core row: its choices, and each one's fourth_core value
 // (0 off, 1 on, 2 service).
 const std::vector<std::string> FOURTH_CORE = {"Off", "Runtime", "Runtime + game"};
+const std::vector<std::string> OVERLAYS = {"Off", "Full", "Mini"}; /* O2N_OVERLAY_* */
 const uint32_t FOURTH_CORE_VALUE[] = {0, 2, 1};
 
 class GameTab : public Page
@@ -143,7 +144,13 @@ class GameTab : public Page
         }
 
         content->addView(section("Extras"));
-        addBool("Status overlay", &cfg.overlay, "FPS, memory and log on screen");
+        addSelector("Status overlay", OVERLAYS,
+                    [this] { return cfg.overlay <= O2N_OVERLAY_MINI ? (int)cfg.overlay : 0; },
+                    [this](int i) { cfg.overlay = (uint32_t)i; },
+                    [] {
+                        return std::string("Full: FPS, memory and log at the bottom. Mini: FPS "
+                                           "and free memory at the top");
+                    });
         addBool("Video recording", &cfg.video_capture, "Hold Capture to record. Uses 96 MiB");
 
         content->addView(section("Troubleshooting"));

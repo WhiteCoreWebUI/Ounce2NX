@@ -18,6 +18,7 @@ static const char *const k_trace[] = {"off", "first", "all"};
 static const char *const k_stop[] = {"selftest", "map", "run"};
 static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_onoff[] = {"off", "on"};
+static const char *const k_overlay[] = {"off", "on", "mini"}; /* O2N_OVERLAY_* */
 /* fourth_core, in both files: 0 off, 1 on, 2 service. */
 static const char *const k_fourth_core[] = {"off", "on", "service"};
 
@@ -55,7 +56,7 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->ipc_trace = O2N_TRACE_OFF;
     cfg->boot_stop = O2N_STOP_RUN;
     cfg->retry_stop = O2N_RETRY_STOP_DEFAULT;
-    cfg->overlay = false;
+    cfg->overlay = O2N_OVERLAY_OFF;
     cfg->video_capture = false;
 }
 
@@ -664,8 +665,8 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->ipc_trace = (O2nTraceMode)i;
         } else if (strcmp(key, "boot_stop") == 0 && (i = lookup(val, k_stop, 3)) >= 0) {
             cfg->boot_stop = (O2nBootStop)i;
-        } else if (strcmp(key, "overlay") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
-            cfg->overlay = i == 1;
+        } else if (strcmp(key, "overlay") == 0 && (i = lookup(val, k_overlay, 3)) >= 0) {
+            cfg->overlay = (uint32_t)i;
         } else if (strcmp(key, "video_capture") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->video_capture = i == 1;
         } else if (strcmp(key, "diagnostics") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
@@ -715,7 +716,7 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     } else {
         fprintf(f, "retry_stop = off\n");
     }
-    fprintf(f, "overlay = %s\n", k_onoff[cfg->overlay ? 1 : 0]);
+    fprintf(f, "overlay = %s\n", k_overlay[cfg->overlay <= O2N_OVERLAY_MINI ? cfg->overlay : 0]);
     fprintf(f, "video_capture = %s\n", k_onoff[cfg->video_capture ? 1 : 0]);
     fprintf(f, "render = %ux%u\n", cfg->render_w, cfg->render_h);
     fprintf(f, "upscaling = %s\n", cfg->upscaling[0] ? cfg->upscaling : "none");
