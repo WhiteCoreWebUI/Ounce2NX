@@ -10,7 +10,8 @@
 // These are the eight sites of Hookshot's Object detail slider
 // (nx2/oot_gfx.py, LOD_SITES; hotoni's Graphics-Menu for the PC), which
 // raises the coefficient for more detail. Here it is lowered: models take
-// their coarser levels from half or a quarter of the distance, which cuts
+// their coarser levels from half, a quarter or (Minimum, o2n-local) an
+// eighth of the distance, which cuts
 // the vertices of the depth prepass, the colour pass and the shadow and
 // environment passes alike. Nothing is hidden sooner: the distance where a
 // model reaches its last level (MaxLevelDistScale, Hookshot's DIST_SITES)
@@ -23,24 +24,34 @@
 //! option = detail:game off Object detail: Game's choice
 //! option = detail:low on Object detail: Lower
 //! option = detail:lowest off Object detail: Lowest
+//! option = detail:minimum off Object detail: Minimum
 //! note = detail:low Models turn coarser from half the distance
 //! note = detail:lowest Models turn coarser from a quarter of the distance
+//! note = detail:minimum Models turn coarser from an eighth of the distance (o2n-local)
 //! patch = @detail:low main+0x7f0b8 0xbd404723 b:{s0_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x7f0b8 0xbd404723 b:{s0_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x7f0b8 0xbd404723 b:{s0_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x84dd0 0xbd404703 b:{s1_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x84dd0 0xbd404703 b:{s1_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x84dd0 0xbd404703 b:{s1_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x875dc 0xbd404723 b:{s2_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x875dc 0xbd404723 b:{s2_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x875dc 0xbd404723 b:{s2_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x1215480 0xbd4046c1 b:{s3_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x1215480 0xbd4046c1 b:{s3_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x1215480 0xbd4046c1 b:{s3_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x31d4b54 0xbd404503 b:{s4_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x31d4b54 0xbd404503 b:{s4_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x31d4b54 0xbd404503 b:{s4_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x31d50ec 0xbd404683 b:{s5_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x31d50ec 0xbd404683 b:{s5_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x31d50ec 0xbd404683 b:{s5_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x3628b8c 0xbd404683 b:{s6_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x3628b8c 0xbd404683 b:{s6_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x3628b8c 0xbd404683 b:{s6_eighth} Models: coarser from an eighth of the distance
 //! patch = @detail:low main+0x369881c 0xbd4046e1 b:{s7_half} Models: coarser from half the distance
 //! patch = @detail:lowest main+0x369881c 0xbd4046e1 b:{s7_quarter} Models: coarser from a quarter of the distance
+//! patch = @detail:minimum main+0x369881c 0xbd4046e1 b:{s7_eighth} Models: coarser from an eighth of the distance
     .text
     .p2align 4
 s0_half:
@@ -50,6 +61,10 @@ s0_half:
 s0_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s0
+s0_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s0:
     ldr     s3, [x25, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -62,6 +77,10 @@ s1_half:
 s1_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s1
+s1_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s1:
     ldr     s3, [x24, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -74,6 +93,10 @@ s2_half:
 s2_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s2
+s2_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s2:
     ldr     s3, [x25, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -86,6 +109,10 @@ s3_half:
 s3_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s3
+s3_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s3:
     ldr     s1, [x22, #0x44]       // the replaced instruction
     fmul    s1, s1, s16
@@ -98,6 +125,10 @@ s4_half:
 s4_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s4
+s4_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s4:
     ldr     s3, [x8, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -110,6 +141,10 @@ s5_half:
 s5_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s5
+s5_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s5:
     ldr     s3, [x20, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -122,6 +157,10 @@ s6_half:
 s6_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s6
+s6_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s6:
     ldr     s3, [x20, #0x44]       // the replaced instruction
     fmul    s3, s3, s16
@@ -134,6 +173,10 @@ s7_half:
 s7_quarter:
     str     d16, [sp, #-16]!
     fmov    s16, #0.25
+    b       s7
+s7_eighth:
+    str     d16, [sp, #-16]!
+    fmov    s16, #0.125
 s7:
     ldr     s1, [x23, #0x44]       // the replaced instruction
     fmul    s1, s1, s16
