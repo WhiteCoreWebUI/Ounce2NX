@@ -1,13 +1,17 @@
 # Mario Kart World (experimental, not playable yet)
 
-A profile for **your own dump** of Mario Kart World, update 1.8.0
-(`917504`). Nothing of the game is in this repository: the profile holds
-module IDs, patch words and offsets only. Another update is refused.
+A profile for **your own dump** of Mario Kart World: the base game 1.0.0
+(`versions/0`) or update 1.8.0 (`versions/917504`); the one in use is your
+dump's. Nothing of the game is in this repository: the profile holds module
+IDs, patch words and offsets only. Another update is refused.
 
 It starts from the research and patches of
 [kbdfh98uv/Ounce2NX-MKW](https://github.com/kbdfh98uv/Ounce2NX-MKW) (MIT):
-the module IDs, the NVN2 API version of the game's SDK, the offline GameChat
-camera patches and the worker budget. Thanks to its author.
+for 1.8.0 the module IDs, the NVN2 API version of the game's SDK, the
+offline GameChat camera patches and the worker budget; for 1.0.0 the notes
+and patches of its PR #1 (`docs/mkw/contrib-1.0.0`: about 120 console runs
+on Ounce2NX v0.1.3, every menu at 12 to 20 fps, no race yet). Thanks to
+their authors.
 
 ## Offline only
 
@@ -21,7 +25,9 @@ online service for this game, and the profile has no switch to turn one on.
 
 | Step | State |
 |---|---|
-| Profile and module IDs | from kbdfh98uv's 1.8.0 inventory; not yet checked against a dump here |
+| 1.0.0: module IDs and patch words | checked against a dump |
+| 1.0.0: six cores told (`game_cores = 6`), 4-core job pools, worker wake, pool sync, GPU error handler, render size | ported to v0.1.5 |
+| 1.8.0: module IDs | from kbdfh98uv's inventory; not yet checked against a dump here |
 | NVN2 API 231.39, SDK 21 pointer setup | ported to v0.1.5 |
 | Offline GameChat, blank camera images | ported to v0.1.5 |
 | Worker budget (96-thread limit) | ported as is; kbdfh98uv had not run this revision on a console |
@@ -31,11 +37,12 @@ online service for this game, and the profile has no switch to turn one on.
 
 ```bash
 cp games/local.ini.template games/mario-kart-world/local.ini
-# set exefs = /path/to/your/dump/updates/917504/exefs (its romfs beside it)
+# set exefs = /path/to/your/dump/exefs (its romfs beside it)
 make game PROFILE=games/mario-kart-world
 python3 -I scripts/sdftp.py push-game games/mario-kart-world
 ```
 
-See [docs/usage.md](../../docs/usage.md) for the shader pack and the
+The RomFS has about 206,000 files: `push-romfs` sends it packed, in parts
+below 4 GiB. See [docs/usage.md](../../docs/usage.md) for the shader pack and the
 transfer. `local.ini`, the dump and anything made from it stay out of the
 repository.
