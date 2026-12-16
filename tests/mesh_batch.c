@@ -2216,6 +2216,8 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     o2n_nvn_set_data_invalidate(seed & 1 ? O2N_DATA_INVALIDATE_ON : O2N_DATA_INVALIDATE_OFF);
     o2n_nvn_set_bind_cache(O2N_BIND_CACHE_ON);
     o2n_nvn_set_mesh_batch(mode, g_tight, g_ntight);
+    /* gpu_mesh_batch_ind (o2n-local): indirect draws join the batches. */
+    o2n_nvn_set_mesh_batch_ind(mode);
     /* Half of the mesh shaders leave out hidden vertices. */
     uint64_t hidden[O2N_MESH_HIDDEN_MAX];
     uint32_t nhidden = 0;

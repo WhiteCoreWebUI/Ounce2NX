@@ -51,6 +51,7 @@ int main(int argc, char **argv)
     CHECK(!gi->black_watch && !gi->clear_known && !gi->watch_bad_line);
     CHECK(!gi->data_invalidate && !gi->data_invalidate_bad_line);
     CHECK(!gi->mesh_batch && !gi->mesh_batch_ntasks && !gi->mesh_batch_bad_line);
+    CHECK(!gi->mesh_batch_ind && !gi->mesh_batch_ind_bad_line);
     CHECK(!gi->mesh_hidden && !gi->mesh_hidden_n && !gi->mesh_hidden_bad_line);
     CHECK(!gi->tex_bind && !gi->tex_bind_bad_line);
     CHECK(!gi->mesh_light && !gi->mesh_light_bad_line);
@@ -262,6 +263,7 @@ int main(int argc, char **argv)
                    "game_mode = handheld\n"
                    "gpu_data_invalidate = alternate\n"
                    "gpu_mesh_batch = alternate\n"
+                   "gpu_mesh_batch_ind = on\n"
                    "gpu_mesh_batch_tasks = 1425c3bb047acd0b a5288d0a6c4971fd\n"
                    "gpu_mesh_batch_tasks = EFAA4FA6A80BA719\n"
                    "tex_bind_convert = on\n"
@@ -284,6 +286,7 @@ int main(int argc, char **argv)
     CHECK(!gi->watch_bad_line);
     CHECK(gi->data_invalidate == O2N_DATA_INVALIDATE_ALTERNATE && !gi->data_invalidate_bad_line);
     CHECK(gi->mesh_batch == O2N_MESH_BATCH_ALTERNATE && !gi->mesh_batch_bad_line);
+    CHECK(gi->mesh_batch_ind == O2N_MESH_BATCH_ON && !gi->mesh_batch_ind_bad_line);
     CHECK(gi->mesh_hidden == O2N_MESH_HIDDEN_ON && !gi->mesh_hidden_bad_line);
     CHECK(gi->tex_bind && !gi->tex_bind_bad_line);
     CHECK(gi->mesh_light == O2N_MESH_LIGHT_ALTERNATE && !gi->mesh_light_bad_line);

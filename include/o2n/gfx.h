@@ -308,6 +308,9 @@ void o2n_nvn_set_data_invalidate(uint32_t mode);
 /* gpu_mesh_batch (o2n/config.h, O2N_MESH_BATCH_*), and the n task shaders of
    gpu_mesh_batch_tasks. Boot, before the game. */
 void o2n_nvn_set_mesh_batch(uint32_t mode, const uint64_t *tasks, uint32_t n);
+/* gpu_mesh_batch_ind (o2n/config.h, O2N_MESH_BATCH_*, o2n-local). Boot,
+   before the game. */
+void o2n_nvn_set_mesh_batch_ind(uint32_t mode);
 
 /* tex_bind_convert (o2n/config.h). Boot, before the game. */
 void o2n_nvn_raw_on(bool on);

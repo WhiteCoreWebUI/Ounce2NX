@@ -2150,6 +2150,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "shader keys (%u at most)",
              O2N_GAME_INFO_NAME, gi->mesh_batch_bad_line, O2N_MESH_BATCH_TASKS_MAX);
     }
+    if (gi->mesh_batch_ind_bad_line) {
+        FAIL("%s line %u: gpu_mesh_batch_ind must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->mesh_batch_ind_bad_line);
+    }
     if (gi->tex_bind_bad_line) {
         FAIL("%s line %u: tex_bind_convert must be on or off", O2N_GAME_INFO_NAME,
              gi->tex_bind_bad_line);
@@ -3146,6 +3150,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME, gi->mesh_batch == O2N_MESH_BATCH_ON ? "" : ", in turns",
                  gi->mesh_batch == O2N_MESH_BATCH_ON ? "on" : "alternate", gi->mesh_batch_ntasks,
                  gi->mesh_task_args ? "" : "; task-fed ones run alone without gpu_mesh_task_args");
+    }
+    o2n_nvn_set_mesh_batch_ind(gi->mesh_batch_ind);
+    if (gi->mesh_batch_ind != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("%s: indirect mesh draws join the batches%s (gpu_mesh_batch_ind %s)%s",
+                 O2N_GAME_INFO_NAME, gi->mesh_batch_ind == O2N_MESH_BATCH_ON ? "" : ", in turns",
+                 gi->mesh_batch_ind == O2N_MESH_BATCH_ON ? "on" : "alternate",
+                 gi->mesh_batch == O2N_MESH_BATCH_OFF ? "; no effect: gpu_mesh_batch is off" : "");
     }
     o2n_nvn_raw_on(gi->tex_bind);
     if (gi->tex_bind) {

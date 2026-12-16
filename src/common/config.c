@@ -1577,6 +1577,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mesh_batch_bad_line) {
                 gi->mesh_batch_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_mesh_batch_ind") == 0) {
+            static const char *const k_mbi[] = {"off", "on", "alternate"}; /* O2N_MESH_BATCH_* */
+            int i2 = lookup(val, k_mbi, 3);
+            if (i2 >= 0) {
+                gi->mesh_batch_ind = (uint32_t)i2;
+            } else if (!gi->mesh_batch_ind_bad_line) {
+                gi->mesh_batch_ind_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_mesh_batch_tasks") == 0) {
             if (!o2n_bisect_add_keys(val, gi->mesh_batch_tasks, &gi->mesh_batch_ntasks,
                                      O2N_MESH_BATCH_TASKS_MAX) &&

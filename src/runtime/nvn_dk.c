@@ -7880,7 +7880,7 @@ static inline void list_ents(NvnQueueHost *q, uint32_t n)
  * shader back, with all bindings due, in the queue's own.
  * Service thread; one queue's submit is replayed at a time, and each list's
  * end closes the batch, so at most one is open (g_mb_cur). */
-enum { MB_PUSH, MB_TASK, MB_MESH, MB_LIGHT, MB_CHECK, MB_BUFS };
+enum { MB_PUSH, MB_FIX, MB_TASK, MB_MESH, MB_LIGHT, MB_CHECK, MB_BUFS };
 #define MB_DRAWS_MAX 64u /* mesh draws a batch; deko3d holds 128 compute jobs a queue */
 #define MB_PEND 128u     /* finished lists that wait for the open list's end */
 #define MB_PEND_BATCH (MB_BUFS + 1u)
@@ -7913,6 +7913,7 @@ typedef struct {
     bool open, failed;
     bool lights; /* it has light steps (gpu_mesh_light) */
     bool tasks, checks; /* the batch has task dispatches, primitive checks */
+    bool fixes;         /* meshfix runs of indirect draws (gpu_mesh_batch_ind) */
     bool blind;         /* a full wait among its draws forgot the counters reported since */
     bool code;          /* shader code was uploaded since the queue's last full invalidation */
     uint32_t code_gen;  /* g_code_gen at its start */
@@ -7931,8 +7932,8 @@ static void mb_close(NvnQueueHost *q, uint32_t why);
 static bool mb_steps(DkCmdBuf cb)
 {
     const MeshBatch *b = g_mb_cur;
-    return b && (cb == b->cb[MB_PUSH] || cb == b->cb[MB_TASK] || cb == b->cb[MB_MESH] ||
-                 cb == b->cb[MB_LIGHT] || cb == b->cb[MB_CHECK]);
+    return b && (cb == b->cb[MB_PUSH] || cb == b->cb[MB_FIX] || cb == b->cb[MB_TASK] ||
+                 cb == b->cb[MB_MESH] || cb == b->cb[MB_LIGHT] || cb == b->cb[MB_CHECK]);
 }
 
 static inline bool mb_open_on(const NvnQueueHost *q)
@@ -14916,6 +14917,17 @@ static bool g_mesh_batch;
 static uint64_t g_mb_tasks[O2N_MESH_BATCH_TASKS_MAX];
 static uint32_t g_mb_ntasks;
 
+/* gpu_mesh_batch_ind (o2n/config.h, o2n-local): the mode and whether
+   indirect mesh draws join batches now (alternate switches it). */
+static uint32_t g_mb_ind_mode;
+static bool g_mb_ind;
+
+void o2n_nvn_set_mesh_batch_ind(uint32_t mode)
+{
+    g_mb_ind_mode = mode;
+    g_mb_ind = mode != O2N_MESH_BATCH_OFF;
+}
+
 void o2n_nvn_set_mesh_batch(uint32_t mode, const uint64_t *tasks, uint32_t n)
 {
     g_mesh_batch_mode = mode;
@@ -14935,6 +14947,7 @@ enum { MB_ALONE_OFF, MB_ALONE_IND, MB_ALONE_ARGS, MB_ALONE_READ, MB_ALONE_ROOM, 
 static const char *const k_mb_alone[MB_ALONE_N] = {"batches off", "indirect", "no task arguments",
                                                    "read back", "no room or no table"};
 static uint64_t g_mb_alone[MB_ALONE_N];
+static uint64_t g_mb_ind_draws; /* indirect mesh draws in batches (gpu_mesh_batch_ind) */
 
 /* gpu_mesh_light (o2n/config.h): the mode, whether it is on now (alternate
    switches it in fp_window_log), and each queue's buffer:
@@ -15160,7 +15173,7 @@ static bool mb_open(NvnQueueHost *q)
     rcw_clear(qi);
     q->mesh_off = 0;
     b->open = true;
-    b->tasks = b->checks = b->blind = b->lights = false;
+    b->tasks = b->checks = b->blind = b->lights = b->fixes = false;
     g_ml[qi].used = 0; /* the notes of the draws before are read */
     b->draws = 0;
     b->code = q->code_gen != g_code_gen;
@@ -15192,6 +15205,12 @@ static void mb_close(NvnQueueHost *q, uint32_t why)
         q->code_gen = g_code_gen;
     }
     mb_pend(b, dkCmdBufFinishList(b->cb[MB_PUSH]));
+    if (b->fixes) {
+        /* gpu_mesh_batch_ind: meshfix wrote the indirect draws' dispatch and
+           draw arguments, read through the command front end. */
+        mb_wait(b->cb[MB_FIX], DkBarrier_Full, false);
+        mb_pend(b, dkCmdBufFinishList(b->cb[MB_FIX]));
+    }
     if (b->tasks) {
         /* The tasks wrote the mesh dispatches' and the draws' arguments: a
            full barrier, as the command front end reads them. */
@@ -15561,7 +15580,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
     uint32_t alone = MB_ALONE_N;
     if (!g_mesh_batch) {
         alone = MB_ALONE_OFF;
-    } else if (r->ind) {
+    } else if (r->ind && !g_mb_ind) {
         alone = MB_ALONE_IND;
     } else if (ts && !g_mesh_task_args) {
         alone = MB_ALONE_ARGS;
@@ -15587,14 +15606,20 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         return 0;
     }
     const bool gate = ts && g_mesh_cond && rs->render_cond;
+    /* gpu_mesh_batch_ind: an indirect draw is one step of each kind, its
+       counts from the game's record (meshfix, in the batch's MB_FIX step),
+       with the room of its largest count, as mesh_draw gives it. */
+    const bool ind = r->ind != 0;
+    const bool gpu_n = ts || ind;
+    const uint32_t total = ind ? 1u : r->count;
     uint32_t done = 0;
-    while (done < r->count) {
-        const uint32_t left = r->count - done;
-        const uint32_t tn = !ts ? 0u : left < nt ? left : nt;
+    while (done < total) {
+        const uint32_t left = total - done;
+        const uint32_t tn = !ts ? 0u : ind ? nt : left < nt ? left : nt;
         /* The mesh workgroups it has room for: its own, half the ring's for
            a task shader whose launches are not known, one a thread for a
            known one. */
-        uint32_t n = !ts ? (left < cap ? left : cap) : cap;
+        uint32_t n = !gpu_n ? (left < cap ? left : cap) : cap;
         if (ts && mb_tight(ts) && tn * p->mi.t_threads < n) {
             n = tn * p->mi.t_threads;
         }
@@ -15631,7 +15656,8 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         const DkGpuAddr tb = out + osz;
         DkCmdBuf mc = mb_buf(q, MB_MESH);
         /* The parameter blocks (o2n_mesh.py; mesh_draw has the same). */
-        uint32_t w[ML_AT + ML_WORDS] = {ts ? 0u : r->first + done, pv, ts ? n : cap, ts ? 0u : n};
+        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv, ts ? n : cap,
+                                         gpu_n ? 0u : n};
         w[7] = (indexed ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         w[13] = tpw;
         w[14] = tn;
@@ -15669,7 +15695,9 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         list_ents(q, ents + (light ? LIST_ENTS_INDIRECT : 0u));
         if (ts) {
             DkCmdBuf pc = mb_buf(q, MB_PUSH), tc = mb_buf(q, MB_TASK);
-            uint32_t tw[16] = {r->first + done, 1u, gate ? 0u : tn, tn, tn};
+            /* An indirect draw's {tasks, first} and its dispatch's count
+               come from meshfix (word 4: what the wrapper counts against). */
+            uint32_t tw[16] = {ind ? 0u : r->first + done, 1u, gate ? 0u : tn, tn, ind ? 0u : tn};
             tw[14] = n;
             tw[15] = tpw;
             const DkGpuAddr tpar = mesh_params(tc, tw, 16);
@@ -15707,9 +15735,17 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
             dkCmdBufBindStorageBuffers(tc, DkStage_Compute, MESH_SB_VTX, &bpay, 1);
             dkCmdBufBindStorageBuffers(tc, DkStage_Compute, MESH_SB_IDX, &bmap, 1);
             dkCmdBufBindStorageBuffers(tc, DkStage_Compute, MESH_SB_TARGS, &bpar, 1);
-            dkCmdBufDispatchCompute(tc, tn, 1, 1);
+            if (ind) {
+                /* After the pushes (the limit gpu_mesh_cond lands there),
+                   which meshfix clamps the game's count with. */
+                meshfix_run(mb_buf(q, MB_FIX), r->ind, tpar);
+                b->fixes = true;
+                dkCmdBufDispatchComputeIndirect(tc, tpar + 16);
+            } else {
+                dkCmdBufDispatchCompute(tc, tn, 1, 1);
+                g_mesh_tasks += tn;
+            }
             b->tasks = true;
-            g_mesh_tasks += tn;
             g_mesh_targs_draws++;
         }
         const DkShader *msh = &ms->shader;
@@ -15727,7 +15763,12 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         if (light) {
             dkCmdBufBindStorageBuffers(mc, DkStage_Compute, ML_SB, &blight, 1);
         }
-        if (ts) {
+        if (ind && !ts) {
+            /* The game's record {workgroups, first} to the arguments. */
+            meshfix_run(mb_buf(q, MB_FIX), r->ind, par);
+            b->fixes = true;
+        }
+        if (gpu_n) {
             dkCmdBufDispatchComputeIndirect(mc, par + 16);
         } else {
             dkCmdBufDispatchCompute(mc, n, 1, 1);
@@ -15747,21 +15788,24 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
             b->lights = true;
         }
         if (g_mesh_cull &&
-            mesh_cull(mb_buf(q, MB_CHECK), p, ms, par, ts != NULL, n, bvtx, bidx, indexed)) {
+            mesh_cull(mb_buf(q, MB_CHECK), p, ms, par, gpu_n, n, bvtx, bidx, indexed)) {
             b->checks = true;
         }
         b->draws++;
         g_mb_draws++;
         tt_mark(q->cb, td, 0);
-        const bool drawn = mesh_prims(q, p, vs, ps, indexed, ts != NULL, n, par, bvtx, bidx, &raw,
+        const bool drawn = mesh_prims(q, p, vs, ps, indexed, gpu_n, n, par, bvtx, bidx, &raw,
                                       &raw_tried);
         tt_mark(q->cb, td, 5);
         if (!drawn) {
             mesh_skip(q, p, "its pixel shader's bindings could not be made");
         }
-        done += ts ? tn : n;
+        done += ind ? 1u : ts ? tn : n;
+        if (ind) {
+            g_mb_ind_draws++;
+        }
     }
-    if (done < r->count) {
+    if (done < total) {
         g_mb_alone[MB_ALONE_ROOM]++;
     }
     return done;
@@ -15884,6 +15928,12 @@ static void mb_window_log(uint64_t frames)
                   g_mesh_batch_mode != O2N_MESH_BATCH_ALTERNATE ? "" : g_mesh_batch ? "on" : "off",
                   (unsigned long)g_mb_draws, (unsigned long)g_mb_batches, (unsigned long)alone,
                   alone ? t : "");
+    if (g_mb_ind_mode != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("frame pacing: indirect mesh draws in batches (gpu_mesh_batch_ind %s%s): %lu",
+                 g_mb_ind_mode == O2N_MESH_BATCH_ALTERNATE ? "alternate, now " : "on",
+                 g_mb_ind_mode != O2N_MESH_BATCH_ALTERNATE ? "" : g_mb_ind ? "on" : "off",
+                 (unsigned long)g_mb_ind_draws);
+    }
     if (g_mb_batches) {
         at = 0;
         for (uint32_t i = 0; i < MB_WHY_N; i++) {
@@ -15929,7 +15979,7 @@ static void mb_window_log(uint64_t frames)
     memset(g_mb_ended, 0, sizeof(g_mb_ended));
     memset(g_mb_alone, 0, sizeof(g_mb_alone));
     memset(g_mb_steps, 0, sizeof(g_mb_steps));
-    g_mb_batches = g_mb_draws = 0;
+    g_mb_batches = g_mb_draws = g_mb_ind_draws = 0;
 }
 
 static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
@@ -33385,6 +33435,9 @@ static void fp_window_log(void)
     memset(g_fa_settle_op, 0, sizeof(g_fa_settle_op));
     if (g_fa_mode == O2N_FRAME_AHEAD_ALTERNATE && ALT_FLIP()) {
         __atomic_store_n(&g_nvn_fa_on, !g_nvn_fa_on, __ATOMIC_RELAXED);
+    }
+    if (g_mb_ind_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
+        g_mb_ind = !g_mb_ind;
     }
 #undef ALT_FLIP
 }
