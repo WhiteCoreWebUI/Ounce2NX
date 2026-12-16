@@ -7041,6 +7041,17 @@ static void tex_free(uint32_t slot)
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
         fine_unref(h);
+        if (h->owned_image) {
+            /* Unlike images in game pools, this one has its own storage:
+               queued users finish before it goes back. */
+            for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+                if (g_nvn.queues[i].q) {
+                    dkQueueWaitIdle(g_nvn.queues[i].q);
+                }
+            }
+            dkMemBlockDestroy(h->owned_image);
+            h->owned_image = NULL;
+        }
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -8154,6 +8165,35 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     cut_drop(h->pool, ph, off, lead);
 }
 
+/* A native camera image (nvn.c o2n_nvn_native_texture): no camera feeds it
+   on a Switch 1, so it is zeroed storage of its own, never written again.
+   Ported from kbdfh98uv/Ounce2NX-MKW (MIT). */
+static bool blank_native_image(NvnTexHost *h, const DkImageLayout *layout, uint64_t bytes)
+{
+    uint32_t storage = (uint32_t)((bytes + DK_MEMBLOCK_ALIGNMENT - 1) &
+                                  ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1));
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, storage);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mb = memblock_create(&mm);
+    if (!mb) {
+        O2N_ERR("NVN: could not allocate a blank camera image (%ux%u)", h->width, h->height);
+        return false;
+    }
+    memset(dkMemBlockGetCpuAddr(mb), 0, storage);
+    dkImageInitialize(&h->img, layout, mb, 0);
+    h->owned_image = mb;
+    h->gpu = dkImageGetGpuAddr(&h->img);
+    h->bytes = h->ibytes = bytes;
+    h->ok = 1;
+    static bool noted;
+    if (!noted) {
+        noted = true;
+        O2N_INFO("NVN: native camera image: zeroed storage, no camera on a Switch 1");
+    }
+    return true;
+}
+
 static uint32_t tex_init(NvnCall *c)
 {
     const NvnTex *t = c->p[0];
@@ -8226,6 +8266,10 @@ static uint32_t tex_init(NvnCall *c)
     c->a[1] = 0;
     DkImageLayout l;
     if (!o2n_nvn_layout(t, &l)) {
+        if (c->a[4]) {
+            tex_free(slot);
+            return k_fail;
+        }
         ONCE("NVN: texture format 0x%x (target %u) has no deko3d image; such textures are not "
              "drawn",
              t->format, t->target);
@@ -8233,6 +8277,17 @@ static uint32_t tex_init(NvnCall *c)
     }
     c->a[1] = dkImageLayoutGetSize(&l);
     c->a[2] = 0;
+    if (c->a[4]) { /* a native camera image */
+        if (!blank_native_image(h, &l, c->a[1])) {
+            tex_free(slot);
+            return k_fail;
+        }
+        c->a[2] = h->gpu;
+        NvnCensus *census = nvn_census(NULL);
+        census->tex++;
+        census->tex_bytes += h->bytes;
+        return 0;
+    }
     /* Levels left out (texture_size): the image is the chain from the cut
        on, lead bytes into the storage; the game keeps the whole chain's
        size (c->a[1]). */

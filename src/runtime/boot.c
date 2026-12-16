@@ -42,6 +42,7 @@
 #include "o2n/vdec.h"
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
+#include "o2n/nvn_fmt.h"
 #include "o2n/rewrite.h"
 #include "o2n/pack.h"
 #include "o2n/packcard.h"
@@ -2533,6 +2534,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     const bool look = gi->memory == O2N_MEMORY_LAZY && !gi->has_heap_free && !gi->heap_free_off;
     uint32_t frees = 0;
     O2nPatch free_at = {.note = "found by its code"};
+    int32_t nvn_api_minor = O2N_NVN_API_MINOR_DEFAULT;
+    uint32_t chat_room_bytes = 0;
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
         size_t len;
@@ -2548,6 +2551,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         free(file);
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
+        }
+        if (np->switch2 && !strcmp(ml->name, "sdk")) {
+            nvn_api_minor = o2n_nvn_sdk_api_minor(ml->hdr.module_id);
+            chat_room_bytes = o2n_sdk_chat_room_bytes(ml->hdr.module_id);
         }
         char bid[33];
         o2n_build_id_hex(ml->hdr.module_id, bid);
@@ -2663,12 +2670,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
+            o2n_gfx_set_create_system_event(find_sym(O2N_GFX_CREATE_SYSTEM_EVENT, false));
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
         bool hooked[O2N_HOOK_TABLE_MAX] = {false};
+        o2n_gfx_set_chat_room_bytes(chat_room_bytes);
+        for (uint32_t i = 0; i < g_o2n_gfx_hook_count; i++) {
+            hooked[i] = !o2n_gfx_hook_enabled(i);
+        }
         bool vdec_on = wrc == 0 && vdec_complete(false);
         for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
@@ -3973,6 +3985,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("memory = real: the game gets the real heap");
     }
     o2n_logfile_pump();
+
+    log_memory("after heap setup");
+    o2n_nvn_set_api_minor(nvn_api_minor);
+    O2N_INFO("NVN: guest API %d.%d (%s)", O2N_NVN_API_MAJOR, nvn_api_minor,
+             nvn_api_minor == O2N_NVN_API_MINOR_DEFAULT ? "default" : "matched SDK build");
 
     /* 6. Enter. */
     int prio = np->main_priority;

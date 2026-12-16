@@ -44,6 +44,7 @@
 #include "o2n/rpace.h"
 #include "o2n/staledesc.h"
 #include "o2n/util.h"
+#include "o2n/s2only.h"
 
 NvnState g_nvn;
 NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
@@ -3440,6 +3441,15 @@ static void nvnDeviceGetInteger(const NvnDev *d, int what, int *out)
     if (!o2n_nvn_device_info((uint32_t)what, &v)) {
         O2N_ERR("NVN: nvnDeviceGetInteger item 0x%x has no answer here; returning 0", what);
         v = 0;
+    } else if ((unsigned)what < 2) {
+        static bool logged[2];
+        if (!__atomic_exchange_n(&logged[what], true, __ATOMIC_RELAXED)) {
+            char caller[48];
+            o2n_gate_describe((uint64_t)(uintptr_t)__builtin_return_address(0), caller,
+                              sizeof(caller));
+            O2N_INFO("NVN: nvnDeviceGetInteger API %s -> %d from %s",
+                     what == 0 ? "major" : "minor", v, caller);
+        }
     } else {
         O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d", what, v);
     }
@@ -4877,6 +4887,66 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     if (pkg_watched(&rec)) {
         pkg_init(&rec, skip);
     }
+    return true;
+}
+
+/* NVN2 native images. Mario Kart World's offline GameChat makes its local
+   camera textures from them; there is no camera here, so each one is a
+   zeroed texture of the size the camera storage gave its handle (s2only.c).
+   Ported from kbdfh98uv/Ounce2NX-MKW (MIT), without its video path. */
+#define NVN_NATIVE_IMAGE_MAGIC NVN_MAGIC('O', 'N', 'I', 'M')
+
+bool o2n_nvn_native_initialize(NvnNativeImage *image, const NvnNativeImageBuilder *b)
+{
+    NvnNativeImage value = {0};
+    if (!image || !b || !b->dev) {
+        ONCE("NVN: nvnNativeImageInitialize needs an image, a builder and a device");
+        return false;
+    }
+    if (!o2n_s2_chat_image_size(b->handle, &value.width, &value.height)) {
+        ONCE("NVN: nvnNativeImageInitialize: handle 0x%x is no camera image (format 0x%x)",
+             b->handle, b->format);
+        return false;
+    }
+    value.dev = b->dev;
+    value.format = b->format;
+    value.magic = NVN_NATIVE_IMAGE_MAGIC;
+    o2n_memcpy(image, &value, sizeof(value));
+    ONCE("NVN: native camera image %dx%d, format 0x%x", value.width, value.height,
+         value.format);
+    return true;
+}
+
+void o2n_nvn_native_finalize(NvnNativeImage *image)
+{
+    if (image) {
+        image->magic = 0;
+    }
+}
+
+bool o2n_nvn_native_texture(NvnTex *tex, const NvnNativeImage *image)
+{
+    if (!tex || !image || image->magic != NVN_NATIVE_IMAGE_MAGIC) {
+        return false;
+    }
+    ensure_device();
+    const NvnTexBuilder b = {.dev = image->dev, .target = NVN_TARGET_2D,
+                             .format = image->format, .width = image->width,
+                             .height = image->height, .depth = 1, .levels = 1, .samples = 0};
+    NvnTex rec;
+    tex_from_builder(&rec, &b);
+    NvnCall c = {.op = NC_TEX_INIT,
+                 .a = {0, 0, 0, (uint64_t)(uintptr_t)__builtin_return_address(0), 1},
+                 .p = {&rec, NULL}};
+    if (rpc(&c) != 0) {
+        o2n_memset(tex, 0, sizeof(*tex));
+        return false;
+    }
+    rec.magic = NVN_TEX_MAGIC;
+    rec.slot = (uint32_t)c.a[0];
+    rec.storage_size = c.a[1];
+    rec.gpu = c.a[2];
+    o2n_memcpy(tex, &rec, sizeof(rec));
     return true;
 }
 
