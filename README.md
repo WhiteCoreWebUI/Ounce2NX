@@ -23,23 +23,29 @@ The desktop app shows experimental games. To hide them, set
 
 ## Zelda: Ocarina of Time (this fork)
 
-This fork works toward the Switch 2's Zelda: Ocarina of Time. The latest
-tested build is EVT178 (2026-12-14).
+This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
+2026-12-16 (EVT203):
 
-<img src="docs/zelda-evt/evt167.jpg" width="480" alt="EVT167: the Spirit Temple on a Switch 1, on battery">
-
-- **Works:** the game boots, plays its movies and loads saves. The menus and
-  the 3D picture are right.
-- **Speed:** on battery, with the GPU at 614 MHz, the rooms of the Spirit
-  Temple run at 20 to 24 fps and its entrance hall at about 16. The target
-  is a steady 20 fps on battery, then 30.
-- **Memory:** since EVT173 the game drops the scenes it has left. A long run
-  through two temples, with a warp by ocarina, ended with memory to spare.
-- **Does not work yet:** the Sacred Forest Meadow is slow, and its picture
-  still has defects (main is on upstream's 0.1.5 since EVT180; EVT184 leaves out the plants: 30 fps on the charger in most places; EVT185 makes the Sacred Forest Meadow fast; EVT187 brings its leaves back; EVT188 tests upstream's render-target barriers in Lake Hylia; EVT189 trades picture for speed: fewer lights, environment map and fog, 38.6 ms a frame on battery against EVT188's 45.6; EVT190 builds the whole shader pack in one step; EVT191 turns the target barrier off; EVT192 draws a part of the rain, leaves and plants (gpu_mesh_thin); EVT193 cut too much (objects went missing); EVT194 cuts only rain, plants and shadow maps; EVT195 leaves the plants out instead of thinning them, which made them flicker; EVT196 left out too many depth targets, EVT197 only the 1000x1000 shadow maps (gpu_skip_shadow = 1000); not tested yet). The Temple of
-  Time stopped for up to 2.6 s at times (EVT175 has a fix, not tried there yet).
-  A texture flickers now and then.
-- **By hand:** the desktop app does not make all of its files yet.
+- **Works:** the game boots, plays its movies, loads saves and plays. The
+  menus and the 3D picture are right; `language = pt-BR` in its game.ini
+  gives Brazilian Portuguese. Memory holds over long runs; since EVT199 the
+  runtime leaves its own memory out of what the game is told (from
+  WhiteCoreWebUI's fork), so no fixed trim is needed.
+- **Speed:** too slow to enjoy in the heavier places. On battery (GPU at 614
+  MHz) temples and the desert reach 20 to 60 fps, but Kakariko takes 60 ms
+  or more a frame. The cost is spread over about a thousand draws a pass and
+  the emulated mesh shaders, not the pixels: a smaller picture (EVT198) gave
+  nothing. The vertex and pixel shaders with raw memory reads save 3.5 to 5
+  ms a frame with the mesh shaders' quicker reads (EVT203: a fix pack from
+  `tools/shaders/o2n_rawflat.py`), not enough to feel.
+- **Cut for speed:** grass, plants and ivy, rain, the 1000x1000 shadow maps;
+  fewer lights, fog cells and environment map faces. The trees' leaves are
+  drawn. The settings app has Object detail and Foliage distance rows
+  (EVT200, EVT201); keep them at Lower and Game's choice, as Lowest loses
+  water.
+- **The author's research ideas are done for now.** What is left untried is
+  listed at the end of [PROGRESS.md](games/oot-test/PROGRESS.md#where-this-stands-12-16).
+  Pull requests are welcome.
 
 More about it:
 
@@ -166,8 +172,9 @@ Nintendo. Game names belong to their owners.
   byte order when the game fills them without a flush (EVT178)
   ([issue #1](https://github.com/arthur-moebios/Ounce2NX/issues/1)); and
   memory brought in for a thread that faults inside a preemption-free
-  section, outside the exception, and packed memory moved to a file on the
-  SD card
+  section, outside the exception, packed memory moved to a file on the
+  SD card, and the runtime's own memory left out of what the game is told
+  (EVT199)
   ([2e96055](https://github.com/WhiteCoreWebUI/Ounce2NX/commit/2e96055))
 - [robbcocco](https://github.com/robbcocco): the IPC buffers a request in
   flight keeps from memory passes

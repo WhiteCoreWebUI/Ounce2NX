@@ -15,7 +15,7 @@ with another build were last measured in that one.
 | Boot, title, movies, HD Rumble | Works |
 | New save and existing save | Works |
 | Menus | Works, with the right picture |
-| Plants (grass, bushes, leaves) | Left out on purpose since EVT183, for speed. Without the leaves round the meadow and its ivy the sky showed through as white shapes (EVT184 to EVT186); EVT187 draws the leaves again, EVT188 the ivy |
+| Plants (grass, bushes, leaves) | Grass left out on purpose since EVT183, the plants and ivy since EVT202 (they were out from EVT195 to EVT199 too), for speed. The trees' leaves are drawn since EVT200 |
 | Most places, on the charger (GPU at 922 MHz) | 27 to 37 ms a frame, 30 fps (EVT184); 55 to 75 before (EVT182). The Sacred Forest Meadow: 36 ms (EVT185). Kakariko in the rain: 42 ms. The graveyard: 55 to 61 ms. Lake Hylia: 66 to 69 ms, 24 of them outside the passes (EVT187). The meadow with its leaves: 47 ms |
 | Picture in play | In the temples whole and clean: no black blink in 4461 frames (EVT167). A texture flickers now and then. In the Sacred Forest Meadow many leaves are missing and the sky glows through (EVT176). EVT177 brought most of them back, with defects left. EVT178 also corrects textures there; nobody has looked at that closely yet |
 | Rooms of the Spirit Temple, on battery | 40 to 50 ms a frame, 20 to 24 fps (EVT167) |

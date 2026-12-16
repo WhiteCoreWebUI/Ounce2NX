@@ -432,15 +432,19 @@ static uint64_t raw_info(uint32_t id);
    lazy memory it is left out of the used and total memory the game is told
    (lazy_info), so the game sees what it uses itself, as on a Switch 2 where
    there is no runtime; total minus used, which games size their heap from,
-   stays the same. A title that checks its code and data against a budget at
-   boot (one compared UsedNonSystemMemorySize, 294 MiB with the runtime's 176
-   in it, against 137 MiB) stops otherwise. Not reset with the gate. */
+   stays the same. Zelda stops at boot once the used memory it is told passes
+   about 250 MiB (EVT114, EVT181: 257), which took memory_used_trim_mib up to
+   EVT198. From WhiteCoreWebUI's switch1-4gb fork (2e96055, EVT199). Not
+   reset with the gate. */
 static uint64_t g_own_used7, g_own_used22;
 
 void o2n_gate_note_own_use(void)
 {
     g_own_used7 = raw_info(7);
     g_own_used22 = raw_info(22);
+    O2N_INFO("lazy memory: the runtime's own use before the game loads, %lu MiB (%lu MiB "
+             "non-system), is left out of the used and total memory the game is told",
+             (unsigned long)(g_own_used7 >> 20), (unsigned long)(g_own_used22 >> 20));
 }
 
 static uint64_t less_own(uint64_t v, uint64_t own)
@@ -1019,14 +1023,10 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
         uint64_t raw = raw_info(id), mapped = o2n_commit_bytes(&g_o2n_commit);
         v = (raw > mapped ? raw - mapped : 0) + HEAP_HEADROOM +
             __atomic_load_n(&g_o2n_commit.limit, __ATOMIC_ACQUIRE);
-        v = less_own(v, id == 7 ? g_own_used7 : g_own_used22);
         v = v > g->used_trim ? v - g->used_trim : 0; /* memory_used_trim_mib */
         if (g->own_budget) {
             O2nGatePhys *p = &g_o2n_gate_phys;
-            /* o2n-local: the total as cases 6 and 21 give it (less_own). */
-            const uint64_t total =
-                               less_own((id == 7 ? g->lazy_used7 : g->lazy_used22) + g->lazy_heap,
-                                        id == 7 ? g_own_used7 : g_own_used22),
+            const uint64_t total = (id == 7 ? g->lazy_used7 : g->lazy_used22) + g->lazy_heap,
                            was = v;
             v = o2n_budget_used(total, v, __atomic_load_n(&p->mapped, __ATOMIC_RELAXED),
                                 g->own_budget);
@@ -1037,6 +1037,8 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
                 }
             }
         }
+        /* Last, as for the totals above: the free memory told stays the same. */
+        v = less_own(v, id == 7 ? g_own_used7 : g_own_used22);
         break;
     }
     default:

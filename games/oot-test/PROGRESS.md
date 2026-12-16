@@ -2531,3 +2531,128 @@ No frame was timed with the D-pad in this run.
 frame in Kakariko (EVT195).
 
 **Result.** Not tested yet.
+
+### EVT198 (12-16)
+
+**Change.** The output picture goes from 1280x720 to 1024x576 and the 3D's largest size from
+1280x720 to 960x540 (`patches/50-output-720p.ini`: the output at main+0x1202ee0/e4 and its copy at
+main+0x31f39f4/f8; the float constants at main+0xe8303c/44 and the base copy at main+0x31f3a00/04).
+The runtime stretches the picture to the screen. Donkey Kong Bananza's upstream profile runs
+smoothly at 1024x576 with its scene down to 960x540, through its `scene_size` lines and NDSR rate
+hook; Zelda has neither its renderer size getters nor that controller, so these sizes are the
+nearest knobs. Up to EVT197 the game drew its scene at 569x320 inside the 1280x720 targets. The
+questions: does the scene follow the smaller sizes down, what does that give in fps, and does the
+picture still fill the screen. Only the profile changed: no new runtime, title or shader pack.
+
+**Result.** The console run (frames 1-4216, handheld, GPU at 614 MHz): the scene followed the smaller size
+down, 427x240 in every summary after the first (569x320 up to EVT197). It did not get faster in
+play: 32 to 52 ms between presents in the busy summaries, with the GPU busy 22 to 43 ms a frame,
+as before. The mesh shaders alone took about 10 ms a frame (7821 batched mesh draws at 471 us and
+3616 alone at 240 us in the last summary's 452 frames). Zelda's GPU time goes to work that does
+not follow the pixels (emulated mesh shaders, the light lists and fog volumes in compute, vertex
+work), as WhiteCoreWebUI's test at 285x160 showed in #1; Bananza's does.
+
+### EVT199 (12-16)
+
+**Change.** The runtime notes its own used memory (GetInfo 7 and 22) right before the game's
+modules load, and lazy memory leaves it out of the used and total memory the game is told
+(`o2n_gate_note_own_use` and `less_own` in `src/runtime/gate.c`, from WhiteCoreWebUI's
+switch1-4gb fork, 2e96055). The game then sees only its own use, as on a Switch 2; the free
+memory it is told stays the same. `memory_used_trim_mib` goes back to 0: with the fixed 8 MiB,
+any growth of the runtime before the game sizes its heap could stop the boot again (WhiteCoreWebUI
+needed 64 with his own changes). The sizes stay as in EVT198.
+
+**Result.** Not tested yet.
+
+### EVT200 (12-16)
+
+**Change.** Two things, in the profile only (no new runtime, title or shader pack):
+- The leaves and plants are drawn again (fed302d7 + d98076e4, edeefae4 + a934ed1a, left out
+  since EVT195): the trees were bare without them. The rain, acf47e25, the grass of EVT183 and
+  the shadow-map-only mesh shaders stay out.
+- The Object detail row (new, `asm/80-object-detail.s`): Game's choice, Lower (default) or
+  Lowest. Models take their coarser levels from half or a quarter of the distance: the start
+  distance coefficient of each model (LodStartDistCoefForConsole, +0x44 of its model info) is
+  scaled where the game's eight inlined level picks read it. The sites are those of Hookshot's
+  Object detail slider (`nx2/oot_gfx.py`, from hotoni's Graphics-Menu), which raises it for more
+  detail; their words match this dump. The distance where a model reaches its last level is left
+  alone, so nothing is hidden sooner.
+
+Why not the depth prepass. The frame's passes (EVT198's log): the prepass draws about 960 draws
+into the scene's depth (3305) with depth written; the game copies that depth (3931) for the colour
+pass, which repeats the draws with an equal test and no depth write. Between the two, the light
+volumes and shadow masks test against 3305 (the 0x25 target), the 213x120 and 106x60 passes
+read it, and after the colour pass the transparencies test and write 3305 again. Without the
+prepass all of those read an empty depth, and the equal test is what keeps out the geometry
+that EVT144's `lequal` drew as black boxes. Its depth-only draws (vertex shader ab00a715 with
+the empty pixel shader 00ce4088, and the mesh shaders with ea1bf96b) took about 5.6 ms of
+EVT198's timed frame.
+
+**Result.** The trees are back, and the player found it still slow. Handheld on battery (GPU at
+614 MHz), Object detail at Lower: from frame 1801 to 14994 one place held 78 to 80 ms a frame, the
+GPU busy 78 ms. In its timed frames the colour pass took 36 ms and the depth prepass 24, with
+1100 draws each; the mesh draws 32 ms of it. The leaves and plants drawn again are 19 ms a frame:
+fed302d7 7.2 ms and its depth twin d98076e4 5.5 (115,000 vertices each), edeefae4 4.4 and
+a934ed1a 2.3 (101,000 each). They are the foliage system's, not models with levels, so Object
+detail does not reach them; the terrain's mesh draw (101ecb32) showed 7.4 ms for 1248 vertices.
+Next: the foliage distance and grass density of hotoni's Graphics-Menu (Hookshot's
+`host/oot_gfx.c`: the foliage parameters' eight floats at +0x38 and the grass density at +0x68).
+
+The same place (Kakariko, as the five runs before) with Object detail at Lowest: 34 to 48 ms a
+frame over the windows (GPU busy 35 to 50), against 78 to 80 at Lower. In the timed frames each
+scene pass had about 600 draws (1100 at Lower) and the leaves' mesh draw 46,600 vertices (115,000),
+the plants' 23,800 (101,000). The camera was not still this time, so part of it may be the view.
+
+### EVT201 (12-16)
+
+**Change.** The Foliage distance row (`patches/85-foliage-distance.ini`, plain patches): Game's
+choice, Half (default) or Quarter. The foliage's LOD setting (game__foliage__ResLodSetting, eight
+floats at +0x38..+0x54: Dist_LowTree and the other distances of trees, leaves, ornaments and
+undergrowth) gets its defaults from its constructor (main+0xfea770), as move-wide immediates
+(135, 40, 30, 35, 40, 60, 10, 45); the patches lower each immediate's exponent. A scene's foliage
+file (Foliage/ResFoliageScene in Pack/Foliage.pack.zs) may set some of them in LodSetting and
+LodSetting_hh; Kakariko's sets none, so these are its distances. Kokiri Forest's own handheld
+setting (with HandheldAggressive) is about half of them already; Graveyard, Hyrule Castle and the
+Zora places set their own too, which stay. These are the objects Hookshot's Foliage distance slider
+scales every frame (host/oot_gfx.c, from hotoni's Graphics-Menu); there the defaults are enough.
+
+**Result.** Kakariko, handheld on battery, Object detail at Lowest and Foliage distance at Quarter
+(Half had felt slow): 63 to 100 ms a frame. The colour pass 26.6 ms (14 of it mesh draws), the
+prepass 12.5. The plants (edeefae4 + a934ed1a) still drew 79,000 vertices each, 8.5 ms a frame;
+the leaves 41,600. In the player's two prints the canal by the windmill has no water and the tree
+before the windmill has no leaves. The water came back with Object detail at Lower (EVT200), so
+Lowest most likely takes some models to a level that draws nothing; the tree may be either row.
+Use Lower and Game's choice until that is sorted out.
+
+### EVT202 (12-16)
+
+**Change.** The plants and ivy (edeefae4 + a934ed1a) are left out again; the trees' leaves stay.
+Foliage distance defaults to Game's choice. Profile only.
+
+**Result.** Not tested yet.
+
+### EVT203 (12-16)
+
+**Change.** The vertex and pixel shaders with raw memory reads get the mesh shaders' `flat_raw`
+(EVT172) over EVT164's `compact_raw`: their loads go out without waiting on the test of the one
+before. New tool, `tools/shaders/o2n_rawflat.py`: it rebuilds them from a work dir into a fix pack
+over the card's. 119 of the shaders Kakariko loads (69 vertex, 50 pixel) were on the card for the
+run; the tool also takes a 120th that the run's list missed (5ad65c0e, pixel). Their entries: 13.0
+MB down to 11.7 MB. Same runtime (EVT199 NSP), same profile.
+
+**Result**, on battery, Kakariko: the picture is as before. The rebuilt shaders' vertices cost 0.17
+to 0.22 us each, 0.25 to 0.26 before, in every window of the log: 3.5 to 5 ms of a 60 to 80 ms
+frame. Not felt in play. The waits were part of their cost; most of it is the reads themselves and
+the rest of the frame.
+
+## Where this stands (12-16)
+
+The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame
+of GPU time, spread over about a thousand draws a pass and the emulated mesh shaders; no single cut
+of EVT183 to EVT203 changed that. What is left, untried:
+
+- Compute shaders with raw memory reads still have EVT164's helpers; EVT203 gave the vertex and
+  pixel shaders `flat_raw` (3.5 to 5 ms a frame) and left them out.
+- The foliage distances of scenes that set their own (LodSetting_hh in their ResFoliageScene file)
+  and the grass density (+0x68 of the foliage object, 50.0) are not reached by EVT201's patches.
+- The depth prepass cannot simply go (EVT200's notes).
