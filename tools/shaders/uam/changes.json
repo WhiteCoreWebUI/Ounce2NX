@@ -96,6 +96,11 @@
       "id": "f285b2e5483e516e",
       "what": "the uam the fork's Ocarina of Time packs were built with since EVT168 to EVT172: --o2n-fast (dependency barriers kept in flight across blocks, the flushes of o2n_mesh.py's pure_flush seen through) and the global loads of o2n_mesh.py's flat_raw. It gave the same modules as that uam for 240 compiles of the game's pixel, mesh and vertex shaders, plain and --o2n-fast. Every shader is compiled again",
       "rule": [{"glsl": "^"}]
+    },
+    {
+      "id": "50ab618b54604395",
+      "what": "aligned raw global vector loads (o2nGlobalLoad2 and o2nGlobalLoad4, from hardware-aligned 64/128-bit Switch 2 LDG instructions over page-aligned gmem entries) emit 64/128-bit OP_LOAD directly in handleLOAD so compute, task and mesh shaders emit LDG.E.64 / LDG.E.128 instead of 2 or 4 scalar 32-bit loads (MemoryOpt::combineLd still rejects generic indirect compute SSBOs)",
+      "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
     }
   ]
 }

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -10,15 +11,33 @@ ROOT = Path(__file__).resolve().parents[1]
 UAM = Path(os.environ.get('O2N_TEST_UAM', ROOT / 'external/bin/o2n-uam'))
 
 
+def decode_gm107_ldg(binary, stage='comp'):
+    """Return GM107 LDG widths ('32', '64', '128', ...) emitted in a dksh binary."""
+    _, _, ctrl_sz, code_sz, _, _ = struct.unpack_from('<IIIIII', binary, 0)
+    start = ctrl_sz + (0 if stage == 'comp' else 0x50)
+    szname = {0: 'U8', 1: 'S8', 2: 'U16', 3: 'S16', 4: '32', 5: '64', 6: '128'}
+    out = []
+    for idx, off in enumerate(range(start, ctrl_sz + code_sz, 8)):
+        if idx % 4 == 0:
+            continue
+        word = struct.unpack_from('<Q', binary, off)[0]
+        if (word >> 51) == (0xeed0 >> 3):
+            ext = '.E' if ((word >> 45) & 1) else ''
+            out.append(szname.get((word >> 48) & 7, '?') + ext)
+    return out
+
+
 @unittest.skipUnless(UAM.is_file(), 'build the patched uam first')
 class UamGlobal(unittest.TestCase):
-    def compile(self, source, stage='comp'):
+    def compile(self, source, stage='comp', extra_args=()):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             glsl, tgsi, binary = directory / 'shader.glsl', directory / 'shader.tgsi', directory / 'shader.dksh'
             glsl.write_text(source)
-            result = subprocess.run([str(UAM), '-s', stage, '-t', str(tgsi), '-o', str(binary), str(glsl)],
-                                    capture_output=True, text=True)
+            result = subprocess.run(
+                [str(UAM), *extra_args, '-s', stage, '-t', str(tgsi), '-o', str(binary), str(glsl)],
+                capture_output=True, text=True,
+            )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertGreater(binary.stat().st_size, 0x100)
             return tgsi.read_text(), binary.read_bytes()
@@ -76,6 +95,60 @@ void main(){t.result=o2nGlobalLoad(uvec2(4096u,HIGH_WORD));}
         self.assertRegex(first_tgsi, r'LOAD .*MEMORY\[')
         self.assertRegex(second_tgsi, r'LOAD .*MEMORY\[')
         self.assertNotEqual(first, second, 'high 32 bits were discarded by code generation')
+
+    def test_compute_raw_vector_loads_emit_wide_ldg_and_respect_alignment(self):
+        tpl = '''#version 460
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) buffer Out { uint o[]; };
+layout(binding = 1, std430) readonly buffer In { uvec2 a[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    %s
+}
+'''
+        # First two 32.E LDGs are the uvec2 address load from SSBO `a[i]`.
+        cases = [
+            ('load4_xyzw',
+             'uvec4 v = o2nGlobalLoad4(a[i]); o[i] = v.x ^ v.y ^ v.z ^ v.w;',
+             ['32.E', '32.E', '128.E']),
+            ('load2_xy',
+             'uvec2 v = o2nGlobalLoad2(a[i]); o[i] = v.x ^ v.y;',
+             ['32.E', '32.E', '64.E']),
+            ('load4_xyz_dead_w',
+             'uvec4 v = o2nGlobalLoad4(a[i]); o[i] = v.x ^ v.y ^ v.z;',
+             ['32.E', '32.E', '64.E', '32.E']),
+            ('load4_zw_aligned8',
+             'uvec4 v = o2nGlobalLoad4(a[i]); o[i] = v.z ^ v.w;',
+             ['32.E', '32.E', '64.E']),
+            ('load4_yz_unaligned4',
+             'uvec4 v = o2nGlobalLoad4(a[i]); o[i] = v.y ^ v.z;',
+             ['32.E', '32.E', '32.E', '32.E']),
+            ('two_independent_scalars',
+             'uvec2 p = a[i]; uvec2 q = uvec2(p.x + 4u, p.y + (p.x + 4u < p.x ? 1u : 0u)); '
+             'o[i] = o2nGlobalLoad(p) ^ o2nGlobalLoad(q);',
+             ['32.E', '32.E', '32.E', '32.E']),
+        ]
+        for extra in ((), ('--o2n-fast',)):
+            for name, body, expected in cases:
+                with self.subTest(case=name, extra=extra):
+                    _, binary = self.compile(tpl % body, 'comp', extra)
+                    self.assertEqual(decode_gm107_ldg(binary, 'comp'), expected)
+
+    def test_generic_compute_ssbo_uvec4_stays_scalar(self):
+        source = '''#version 460
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) buffer Out { uint o[]; };
+layout(binding = 1, std430) readonly buffer In { uvec4 d[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uvec4 v = d[i];
+    o[i] = v.x ^ v.y ^ v.z ^ v.w;
+}
+'''
+        for extra in ((), ('--o2n-fast',)):
+            with self.subTest(extra=extra):
+                _, binary = self.compile(source, 'comp', extra)
+                self.assertEqual(decode_gm107_ldg(binary, 'comp'), ['32.E', '32.E', '32.E', '32.E'])
 
 
 if __name__ == '__main__':
