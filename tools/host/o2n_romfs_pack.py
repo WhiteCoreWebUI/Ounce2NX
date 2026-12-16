@@ -20,6 +20,7 @@ pack that stopped part way has no index and is never taken for a whole one.
 The pack is a copy of the dump: game data, keep it outside the tree.
 Exits 0 when done, 1 on an error, 2 on wrong usage."""
 
+import bisect
 import hashlib
 import json
 import os
@@ -118,6 +119,85 @@ def up_to_date(out, entries, sizes):
         return False
     return all(os.path.getsize(os.path.join(out, str(k))) == s if os.path.isfile(
         os.path.join(out, str(k))) else False for k, s in enumerate(sizes))
+
+
+def plan(src, skip=()):
+    """What a pack of src (without the files named in skip) holds, without
+    writing it: (part sizes, index bytes, the parts as PackPart)."""
+    if not os.path.isdir(src):
+        raise Error("%s is not a folder" % src)
+    entries = tree(src, skip)
+    offs, total, sizes = layout(entries)
+    files = [(os.path.join(src, rel), size, off)
+             for (rel, size, _, is_dir), off in zip(entries, offs) if not is_dir and size]
+    parts = [PackPart(files, k * PART_SIZE, s) for k, s in enumerate(sizes)]
+    return sizes, index_bytes(entries, offs, total, sizes), parts
+
+
+class PackPart:
+    """One part of a pack read straight from the RomFS folder, as build
+    would write it: the files at their offsets, zeros between them. For a
+    copy that needs no room for the pack (scripts/o2n_card.py reads it as a
+    file)."""
+
+    def __init__(self, files, start, size):
+        self.files, self.start, self.size = files, start, size
+        self.starts = [off for _, _, off in files]
+
+    def __repr__(self):
+        return "<pack part at %d, %d bytes>" % (self.start, self.size)
+
+    def open(self):
+        return PackPartReader(self)
+
+
+class PackPartReader:
+    def __init__(self, part):
+        self.p, self.pos, self.f, self.fi = part, 0, None, -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.f:
+            self.f.close()
+            self.f = None
+
+    def seek(self, pos, whence=0):
+        self.pos = pos if whence == 0 else self.pos + pos if whence == 1 else self.p.size + pos
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def read(self, n=-1):
+        left = self.p.size - self.pos
+        n = left if n is None or n < 0 else min(n, left)
+        out = bytearray()
+        while n > 0:
+            at = self.p.start + self.pos
+            i = bisect.bisect_right(self.p.starts, at) - 1
+            path, size, off = self.p.files[i] if i >= 0 else (None, 0, 0)
+            if i >= 0 and at < off + size:
+                if self.fi != i:
+                    self.close()
+                    self.f, self.fi = open(path, "rb"), i
+                k = min(n, off + size - at)
+                self.f.seek(at - off)
+                b = self.f.read(k)
+                if len(b) != k:
+                    raise Error("%s changed while it was sent" % path)
+            else:
+                nxt = self.p.starts[i + 1] if i + 1 < len(self.p.starts) else self.p.start + self.p.size
+                k = min(n, nxt - at)
+                b = bytes(k)
+            out += b
+            self.pos += k
+            n -= k
+        return bytes(out)
 
 
 def build(src, out, log=print, skip=()):

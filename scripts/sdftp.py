@@ -178,6 +178,7 @@ import posixpath
 import re
 import struct
 import sys
+import tempfile
 import time
 from ftplib import Error as FtpError, error_temp
 
@@ -298,22 +299,55 @@ def put_retrying(card, path, dest, full, base, size, done, total, what):
     return 0
 
 
+def romfs_pack_room(src, local, need):
+    """Whether the pack can be written to local, beside src: a folder there
+    may be made and has room for need bytes, less a pack already there."""
+    parent = os.path.dirname(os.path.normpath(local))
+    if not os.access(local if os.path.isdir(local) else parent, os.W_OK):
+        return False
+    have = 0
+    if os.path.isdir(local):
+        have = sum(os.path.getsize(os.path.join(local, n)) for n in os.listdir(local))
+    st = os.statvfs(parent)
+    return st.f_bavail * st.f_frsize + have >= need + (1 << 30)
+
+
 def push_romfs_pack(card, src, dest, full, skip=()):
     """Packs the RomFS folder src next to itself (romfs.o2n-pack, made again
     only when the folder changed) and copies the pack to the card: its parts,
     then its index (a pack without one is never served), then takes the
-    folder form of this version off the card, which it replaces."""
+    folder form of this version off the card, which it replaces. With no
+    room or no write access beside src, the parts are read straight from
+    the folder as they are copied (a copy to an FTP or mounted card)."""
     pk = romfs_pack_mod()
     local = os.path.join(os.path.dirname(os.path.normpath(src)), ROMFS_PACK_DIR)
     try:
-        sizes, written = pk.build(src, local, log=lambda m: print(m, flush=True), skip=skip)
+        sizes, index_data, stream_parts = pk.plan(src, skip=skip)
     except (pk.Error, OSError) as e:
         die("packing %s: %s" % (src, e))
-    if not written:
-        print("romfs pack: %s is up to date" % local, flush=True)
+    stream = None
+    if not romfs_pack_room(src, local, sum(sizes)):
+        if isinstance(card, o2n_card.GioCard):
+            die("no room or no write access for the packed RomFS beside %s (%.1f GiB); free "
+                "some, or copy over FTP or to a mounted card, which need none" %
+                (src, sum(sizes) / (1 << 30)))
+        print("romfs pack: no room or no write access beside %s: its parts are read from the "
+              "folder as they are copied" % src, flush=True)
+        stream = stream_parts
+    else:
+        try:
+            sizes, written = pk.build(src, local, log=lambda m: print(m, flush=True), skip=skip)
+        except (pk.Error, OSError) as e:
+            die("packing %s: %s" % (src, e))
+        if not written:
+            print("romfs pack: %s is up to date" % local, flush=True)
     pdest = dest + ROMFS_PACK_SUFFIX
     index = pdest + "/" + ROMFS_PACK_INDEX
     local_index = os.path.join(local, ROMFS_PACK_INDEX)
+    if stream:
+        fd, local_index = tempfile.mkstemp(prefix="o2n-romfs-index-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(index_data)
     # An index that does not describe the new parts goes first: a copy that
     # stops part way then leaves no index, and the runtime serves nothing.
     if card.exists(index) and not card.same(local_index, 0, os.path.getsize(local_index), index,
@@ -326,12 +360,15 @@ def push_romfs_pack(card, src, dest, full, skip=()):
     t_start = time.time()
     done = 0
     for k, size in enumerate(sizes):
-        done += put_retrying(card, os.path.join(local, str(k)), "%s/%d" % (pdest, k), full, 0,
-                             size, done, total, "part %d" % k)
+        part = stream[k] if stream else os.path.join(local, str(k))
+        done += put_retrying(card, part, "%s/%d" % (pdest, k), full, 0, size, done, total,
+                             "part %d" % k)
     for name in card.list(pdest):
         if name.isdigit() and int(name) >= len(sizes):
             card.remove("%s/%s" % (pdest, name))  # a part of an earlier, larger pack
     card.put(local_index, index, full=True)
+    if stream:
+        os.unlink(local_index)
     if card.is_dir(dest):
         print("  removing the RomFS folder %s (the pack replaces it)" % dest, flush=True)
         card.remove_tree(dest)
