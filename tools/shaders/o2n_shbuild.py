@@ -1744,6 +1744,7 @@ def mesh_build(opts):
     args = ["--" + w for w in words] + [MESH_LISTS[n] + conf[n] for n in sorted(MESH_LISTS) if n in conf]
     here = os.path.dirname(os.path.abspath(__file__))
     stamp = {"uam": opts.tools["uam"], "xlate": opts.tools["xlate"], "args": args,
+             "host": file_hash([opts.host]) if opts.host else "",
              "lists": {n: file_hash([conf[n]]) for n in sorted(MESH_LISTS) if n in conf},
              "tools": file_hash([os.path.join(here, f) for f in (
                  "o2n_mesh.py", "o2n_meshbuild.py", "o2n_hidden.py", "o2n_probe.py")]),
@@ -1765,7 +1766,8 @@ def mesh_build(opts):
         f.writelines(s + "\n" for s in skipped)
     print("o2n_shbuild: %d task and mesh shaders (%d left out, mesh/skipped.txt): translating" % (
         len(jobs), len(skipped)), flush=True)
-    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd], capture_output=True, text=True)
+    r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
+                       ([opts.host] if opts.host else []), capture_output=True, text=True)
     failed = [line.split("\t")[1] for line in r.stderr.splitlines() if line.startswith("FAIL\t")]
     if r.returncode not in (0, 1) and not failed:
         die("the translator failed on the task and mesh shaders: %s" % r.stderr.strip()[-500:])
