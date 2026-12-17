@@ -101,6 +101,11 @@
       "id": "50ab618b54604395",
       "what": "aligned raw global vector loads (o2nGlobalLoad2 and o2nGlobalLoad4, from hardware-aligned 64/128-bit Switch 2 LDG instructions over page-aligned gmem entries) emit 64/128-bit OP_LOAD directly in handleLOAD so compute, task and mesh shaders emit LDG.E.64 / LDG.E.128 instead of 2 or 4 scalar 32-bit loads (MemoryOpt::combineLd still rejects generic indirect compute SSBOs)",
       "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
+    },
+    {
+      "id": "70b55842b14915bf",
+      "what": "Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
+      "rule": [{"glsl": "\\bo2nGlobalLoad4\\s*\\("}]
     }
   ]
 }
