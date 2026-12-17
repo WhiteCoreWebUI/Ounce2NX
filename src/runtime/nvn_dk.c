@@ -31390,6 +31390,7 @@ static void ds_log(void)
     for (uint32_t i = 0; i < k; i++) {
         const O2nDrawEnt *e = &t->e[order[i]];
         char name[72];
+        fp_pass_name(e->pass, name, sizeof(name));
         uint64_t ms100 = e->ticks * 100 / nf / tpm, d10 = e->draws * 10 / nf;
         uint64_t w100 = e->wait_ticks * 100 / nf / tpm, w10 = e->waited * 10 / nf;
         O2N_INFO_LONG("frame pacing:   %s: %s %016lx ps %016lx: %lu.%02lu ms a frame (%lu%%), "

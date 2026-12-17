@@ -8859,6 +8859,7 @@ static void *put_defer(O2nNvnCmd *c, uint32_t op, size_t payload, size_t at, siz
 static void bind_handles_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, int n,
                                   const uint64_t *h)
 {
+    st = res_stage(st);
     o2n_nvn_cmd_split(c);
     for (int i = 0; h && i < n; i++) {
         RecHandle *r = put_defer(c, op, sizeof(RecHandle), 8, 8, &h[i]);
@@ -8873,6 +8874,7 @@ static void bind_handles_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, 
 static void bind_buffers_deferred(O2nNvnCmd *c, uint32_t op, int st, int first, int n,
                                   const NvnBufferRange *b)
 {
+    st = res_stage(st);
     o2n_nvn_cmd_split(c);
     for (int i = 0; b && i < n; i++) {
         RecBuffer *r = put_defer(c, op, sizeof(RecBuffer), 8, 16, &b[i]); /* addr, size */
