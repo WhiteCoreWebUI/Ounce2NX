@@ -104,7 +104,9 @@ Retries, each reported in results.tsv:
     translated again reading those as uniform buffers;
   - a uam crash or timeout: compiled again without 'precise' (which only
     forbids fusing and reordering float operations). Such modules are
-    marked in results.tsv and summary.txt.
+    marked in results.tsv and summary.txt. A crashing uam writes no core
+    file (the build's core size limit is 0): with hundreds of crashes,
+    systemd-coredump filled the swap and stalled the computer.
 Every shader that still has no module is in failed.txt with its error.
 
 Second version: one translator step (short predicated blocks run before
@@ -1797,6 +1799,10 @@ def mesh_build(opts):
 
 def main():
     opts = Opts(sys.argv[1:])
+    # No core files from crashing uam runs (inherited by every child).
+    with contextlib.suppress(ImportError, ValueError, OSError):
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)
     rows = load_extract(opts.extract)
