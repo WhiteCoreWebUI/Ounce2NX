@@ -1,8 +1,8 @@
-"""Rebuilds the vertex and pixel shaders that read memory through raw addresses with the mesh
-shaders' raw helpers (o2n_mesh.raw_body: compact_raw, then flat_raw), into a fix pack.
+"""Rebuilds vertex, pixel, and compute shaders with the mesh shaders' raw helpers
+(o2n_mesh.flat_raw after compact_raw) and/or --o2n-fast (+ o2n_mesh.pure_flush), into a fix pack.
 
 usage: o2n_rawflat.py --work DIR --base PACK --out PACK [--keys FILE ...] [--uam PATH]
-                      [--gfx-scratch-max N] [-j N]
+                      [--fast] [--maxregs FILE] [--gfx-scratch-max N] [-j N]
 
 --work DIR   an o2n_shbuild.py work dir: the translation, glsl/<key>.glsl(.gz) and <key>.json
 --base PACK  the pack the card runs now (its shaders.fix.pack, or shaders.pack when it has none)
@@ -13,26 +13,23 @@ usage: o2n_rawflat.py --work DIR --base PACK --out PACK [--keys FILE ...] [--uam
 --keys FILE  only these keys (the first word of each line: the game's logs/shaders-loaded.txt);
              may be given more than once. Default: every shader of the work dir
 --uam PATH   default external/bin/o2n-uam
+--fast       compile with uam --o2n-fast and o2n_mesh.pure_flush (rebuilds VS/PS/CS even without
+             raw helpers; falls back to plain uam if --o2n-fast fails on a shader)
+--maxregs FILE  '<key> <n>' register caps (e.g. ps-maxregs.txt), passed via O2N_UAM_MAXREG
 --gfx-scratch-max N   as o2n_shpack.py's (Ocarina of Time: 0xe000, see there)
 -j N         uam processes at once (default: every CPU thread but two)
 
-A shader is rebuilt when it is a vertex or pixel shader, its translation has raw helpers
-(LoadMultiRaw*) and flat_raw takes every one of them. One that does not compile keeps its entry.
-In EVT164 the same shaders got compact_raw alone, from a script outside the tree; flat_raw came in
-EVT172 for the mesh and task shaders only. Its loads all go out without waiting on the test of the
-one before. Needs a runtime whose table has the chunk index (include/o2n/gmem.h, o2n_gmem_index;
-Zelda, EVT172): with an older one these shaders' raw loads fault.
-
-Ocarina of Time (EVT203): 119 of the shaders it loads in Kakariko (69 vertex, 50 pixel), 13.0 MB of
-entries down to 11.7 MB. Their vertices cost 0.17 to 0.22 us each instead of 0.25 to 0.26: 3.5 to
-5 ms of a 60 to 80 ms frame. The shaders' other passes are where they were. Compute shaders with raw
-helpers are left out: not tried.
+Without --fast, a shader is rebuilt when it is a vertex, pixel, or compute shader, its translation
+has raw helpers (LoadMultiRaw*) and flat_raw takes every one of them. With --fast, every VS/PS/CS
+shader is also rebuilt with --o2n-fast + pure_flush (in addition to flat_raw where applicable).
+One that does not compile keeps its entry.
 """
 import argparse
 import concurrent.futures as cf
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -42,7 +39,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "host"))
 import o2n_mesh as om  # noqa: E402
 import o2n_shpack as sp  # noqa: E402
 
-UAM_STAGE = {"vs": "vert", "ps": "frag"}
+UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp"}
 
 
 def flat_text(glsl):
@@ -53,6 +50,33 @@ def flat_text(glsl):
         return None, 0
     text, n = om.flat_raw(om.compact_raw(glsl))
     return (text, n) if n == helpers else (None, 0)
+
+
+def transform_glsl(glsl, fast=False):
+    """(rebuilt GLSL text or None, raw helper count, pure_flush count).
+    Without fast: rebuilds only when flat_raw takes all raw helpers.
+    With fast: applies flat_raw where it takes all raw helpers, then pure_flush, and always
+    returns text so uam --o2n-fast runs on the shader."""
+    ft, n_raw = flat_text(glsl)
+    if ft is None and not fast:
+        return None, 0, 0
+    text = ft if ft is not None else glsl
+    n_flush = 0
+    if fast:
+        text, n_flush = om.pure_flush(text)
+    return text, n_raw, n_flush
+
+
+def read_maxregs(path):
+    caps = {}
+    if not path:
+        return caps
+    with open(path) as f:
+        for line in f:
+            w = line.split("#", 1)[0].split()
+            if len(w) == 2 and re.fullmatch(r"[0-9a-f]{16}", w[0]) and w[1].isdigit():
+                caps[w[0]] = int(w[1])
+    return caps
 
 
 def read_glsl(work, key):
@@ -80,19 +104,38 @@ def one(opts, out, key):
     meta = json.load(open(mp))
     st = meta.get("stage")
     if st not in UAM_STAGE:
-        return key, st, None, "not a vertex or pixel shader"
+        return key, st, None, "not a vertex, pixel, or compute shader"
     glsl = read_glsl(opts.work, key)
-    text, n = flat_text(glsl) if glsl else (None, 0)
+    fast = getattr(opts, "fast", False)
+    text, n_raw, n_flush = transform_glsl(glsl, fast=fast) if glsl else (None, 0, 0)
     if text is None:
         return key, st, None, "no raw helpers flat_raw takes"
     src, dst = os.path.join(out, "glsl", key + ".glsl"), os.path.join(out, "dksh", key + ".dksh")
     with open(src, "w") as f:
         f.write(text)
-    r = subprocess.run([opts.uam, "-s", UAM_STAGE[st], "-o", dst, src], capture_output=True, text=True)
+    env = dict(os.environ)
+    env.setdefault("UAM_RA_RETRIES", "16")
+    cap = getattr(opts, "maxregs_map", {}).get(key, 0)
+    if cap:
+        env["O2N_UAM_MAXREG"] = str(cap)
+    cmd = [opts.uam, "-s", UAM_STAGE[st]] + (["--o2n-fast"] if fast else []) + ["-o", dst, src]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    used_fast = fast
+    if r.returncode != 0 and fast:
+        r = subprocess.run([opts.uam, "-s", UAM_STAGE[st], "-o", dst, src],
+                           capture_output=True, text=True, env=env)
+        used_fast = False
     if r.returncode != 0:
         return key, st, None, "uam: " + (r.stdout + r.stderr).strip().replace("\n", " | ")[:300]
+    parts = []
+    if n_raw:
+        parts.append("%d helpers" % n_raw)
+    if used_fast:
+        parts.append("fast")
+    if n_flush:
+        parts.append("%d flush" % n_flush)
     with open(dst, "rb") as f:
-        return key, st, sp.entry(meta, f.read())[0], "%d helpers" % n
+        return key, st, sp.entry(meta, f.read())[0], ", ".join(parts) or "rebuilt"
 
 
 def main():
@@ -102,9 +145,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--keys", action="append")
     ap.add_argument("--uam", default=os.path.join(HERE, "..", "..", "external", "bin", "o2n-uam"))
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--maxregs")
     ap.add_argument("--gfx-scratch-max", type=lambda s: int(s, 0))
     ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 3) - 2))
     opts = ap.parse_args()
+    opts.maxregs_map = read_maxregs(opts.maxregs)
     sp.GFX_SCRATCH_MAX = opts.gfx_scratch_max
     base, _ = sp.read_pack(opts.base)
     out = os.path.join(os.path.dirname(os.path.abspath(opts.out)), "rawflat")
