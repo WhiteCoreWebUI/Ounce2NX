@@ -20710,20 +20710,43 @@ static void copy_image(NvnQueueHost *q, const RecTarget *src, DkImageView *sv, D
 #include "upnnedge_csh_dksh.h"
 #define NN_ALONG 1.0f /* smoothing along an edge, 0 to 1 */
 #define NN_SHARP 1.0f /* sharpening, 0 to 1.5 */
-static const uint64_t k_nn_up[] = {
-    0x0253bd17deceee79ull, 0x028bd0b187f7342cull, 0x04135bb812a0d66eull, 0x14c10aa70b81f04eull,
-    0x17c6bd35f159a957ull, 0x18f53257e4a46245ull, 0x196dfe02185a7518ull, 0x1de2a54f4b81e4e0ull,
-    0x2f9bca45ef842a3bull, 0x37121447f861a7d3ull, 0x3bed6a425f72e4d6ull, 0x3fe6b091bb8c40ceull,
-    0x45f7364945aff920ull, 0x48d00da84b3484dfull, 0x49e67caae643e42aull, 0x4aa7eec58d2fa656ull,
-    0x4acef5afefba098bull, 0x54c6b94ddf539d9full, 0x57cdcd5913bd385full, 0x6160882513197af3ull,
-    0x725bcf5c3f4bb3f3ull, 0x7a5a51af95b27ae5ull, 0x7c511cc23ff85d14ull, 0x87bdc29ac7ce9adbull,
-    0x8df148d58b7cbe8eull, 0x927ceaf3cf1be240ull, 0x9327ea56aafa15b9ull, 0xa326e7353ec81e2cull,
-    0xaa1243f635baa8e8ull, 0xaad7ea7e5c02f41dull, 0xabef20ad0d9a9b12ull, 0xadd52a00627e7e84ull,
-    0xaec4dfce7ab3cefaull, 0xb106afba1a18faa9ull, 0xbdb298c6aa71a298ull, 0xc16ce0c879c981a3ull,
-    0xc78798281d3519c1ull, 0xc8b20adc9d4978e0ull, 0xcaf3a6e1b2f70605ull, 0xd8fffc05afaaa981ull,
-    0xd99fbeeb53d38847ull, 0xe16733ed9a14fc7aull, 0xe30678db92cf66ffull, 0xe4b49569547e3d47ull,
-    0xe9213c7fba8ccf93ull, 0xf0c1f33f84b619dcull, 0xf407ab4429b8eae6ull, 0xf54f031dbc6f65f5ull,
-    0xfa3033d05c0a41d6ull, 0xfb5038f1befcd03bull, 0xfbe679b956a85e1full, 0xfdeb898427db8562ull,
+enum {
+    NN_XFER_ID = 0,     /* unchanged (linear->linear or sRGB->sRGB) */
+    NN_XFER_SQ = 1,     /* sqrt(linear) E5BGR9 input -> linear RG11B10F output (c * c) */
+    NN_XFER_S2L = 2,    /* sRGB input -> linear output */
+    NN_XFER_SQ_L2S = 3, /* sqrt(linear) input -> sRGB output (lin_to_srgb(c * c)) */
+};
+typedef struct {
+    uint64_t key;
+    uint8_t xfer;
+} NnUpEntry;
+static const NnUpEntry k_nn_up[] = {
+    {0x0253bd17deceee79ull, NN_XFER_S2L},    {0x028bd0b187f7342cull, NN_XFER_ID},
+    {0x04135bb812a0d66eull, NN_XFER_SQ},     {0x14c10aa70b81f04eull, NN_XFER_SQ_L2S},
+    {0x17c6bd35f159a957ull, NN_XFER_SQ},     {0x18f53257e4a46245ull, NN_XFER_S2L},
+    {0x196dfe02185a7518ull, NN_XFER_ID},     {0x1de2a54f4b81e4e0ull, NN_XFER_ID},
+    {0x2f9bca45ef842a3bull, NN_XFER_SQ_L2S}, {0x37121447f861a7d3ull, NN_XFER_ID},
+    {0x3bed6a425f72e4d6ull, NN_XFER_SQ},     {0x3fe6b091bb8c40ceull, NN_XFER_ID},
+    {0x45f7364945aff920ull, NN_XFER_SQ_L2S}, {0x48d00da84b3484dfull, NN_XFER_SQ_L2S},
+    {0x49e67caae643e42aull, NN_XFER_SQ_L2S}, {0x4aa7eec58d2fa656ull, NN_XFER_SQ},
+    {0x4acef5afefba098bull, NN_XFER_ID},     {0x54c6b94ddf539d9full, NN_XFER_S2L},
+    {0x57cdcd5913bd385full, NN_XFER_SQ},     {0x6160882513197af3ull, NN_XFER_SQ_L2S},
+    {0x725bcf5c3f4bb3f3ull, NN_XFER_S2L},    {0x7a5a51af95b27ae5ull, NN_XFER_SQ},
+    {0x7c511cc23ff85d14ull, NN_XFER_SQ},     {0x87bdc29ac7ce9adbull, NN_XFER_S2L},
+    {0x8df148d58b7cbe8eull, NN_XFER_SQ},     {0x927ceaf3cf1be240ull, NN_XFER_SQ_L2S},
+    {0x9327ea56aafa15b9ull, NN_XFER_SQ_L2S}, {0xa326e7353ec81e2cull, NN_XFER_S2L},
+    {0xaa1243f635baa8e8ull, NN_XFER_ID},     {0xaad7ea7e5c02f41dull, NN_XFER_SQ},
+    {0xabef20ad0d9a9b12ull, NN_XFER_ID},     {0xadd52a00627e7e84ull, NN_XFER_S2L},
+    {0xaec4dfce7ab3cefaull, NN_XFER_SQ},     {0xb106afba1a18faa9ull, NN_XFER_SQ},
+    {0xbdb298c6aa71a298ull, NN_XFER_SQ_L2S}, {0xc16ce0c879c981a3ull, NN_XFER_SQ_L2S},
+    {0xc78798281d3519c1ull, NN_XFER_S2L},    {0xc8b20adc9d4978e0ull, NN_XFER_SQ},
+    {0xcaf3a6e1b2f70605ull, NN_XFER_SQ},     {0xd8fffc05afaaa981ull, NN_XFER_SQ_L2S},
+    {0xd99fbeeb53d38847ull, NN_XFER_SQ},     {0xe16733ed9a14fc7aull, NN_XFER_S2L},
+    {0xe30678db92cf66ffull, NN_XFER_SQ},     {0xe4b49569547e3d47ull, NN_XFER_SQ_L2S},
+    {0xe9213c7fba8ccf93ull, NN_XFER_ID},     {0xf0c1f33f84b619dcull, NN_XFER_SQ},
+    {0xf407ab4429b8eae6ull, NN_XFER_SQ},     {0xf54f031dbc6f65f5ull, NN_XFER_S2L},
+    {0xfa3033d05c0a41d6ull, NN_XFER_SQ},     {0xfb5038f1befcd03bull, NN_XFER_ID},
+    {0xfbe679b956a85e1full, NN_XFER_S2L},    {0xfdeb898427db8562ull, NN_XFER_ID},
 };
 static uint64_t g_nn_runs, g_nn_refused;
 static DkShader g_upnn[2];      /* 0 the bilinear resize, 1 the edge-following one */
@@ -21680,14 +21703,14 @@ static void bw_window_log(uint64_t frames)
     g_cs_aged = g_cs_rebinds = g_cs_oldest = 0;
 }
 
-static bool nn_upscale_key(uint64_t key)
+static const NnUpEntry *nn_upscale_entry(uint64_t key)
 {
     for (size_t i = 0; i < sizeof(k_nn_up) / sizeof(k_nn_up[0]); i++) {
-        if (k_nn_up[i] == key) {
-            return true;
+        if (k_nn_up[i].key == key) {
+            return &k_nn_up[i];
         }
     }
-    return false;
+    return NULL;
 }
 
 /* A texture's level as a rectangle. */
@@ -21707,7 +21730,7 @@ static DkImageRect nn_rect(const NvnTexHost *h, const NvnView *v)
    (EVT164's frame 1366, before the resize). */
 static DkGpuAddr nn_params(DkCmdBuf cb, const uint32_t *w)
 {
-    static uint32_t have[C0_RING_KEPT / MESH_PAR][4];
+    static uint32_t have[C0_RING_KEPT / MESH_PAR][8];
     if (!g_c0_ring) {
         return 0;
     }
@@ -21716,7 +21739,7 @@ static DkGpuAddr nn_params(DkCmdBuf cb, const uint32_t *w)
         i++;
     }
     if (i == C0_RING_KEPT / MESH_PAR) {
-        return mesh_params(cb, w, 4);
+        return mesh_params(cb, w, 8);
     }
     if (i == g_nn_npar) {
         uint8_t *cpu = (uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) + i * MESH_PAR;
@@ -21732,7 +21755,7 @@ static DkGpuAddr nn_params(DkCmdBuf cb, const uint32_t *w)
 /* True when the dispatch of cs ran as the runtime's resize; false to run it.
    The texture is bound by the game's handle as it is (its size is read on
    the GPU); the image must be registered, for the dispatch's size. */
-static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
+static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs, uint32_t xfer)
 {
     uint32_t ns = 0;
     for (; ns < NVN_STAGES && k_dk_stage[ns] != DkStage_Compute; ns++) {
@@ -21767,11 +21790,11 @@ static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
     DkGpuAddr par = 0;
     if (!why) {
         dr = nn_rect(dh, &de->view);
-        uint32_t w[4] = {dr.width, dr.height, 0, 0};
+        uint32_t w[8] = {dr.width, dr.height, 0, 0, xfer, 0, 0, 0};
         if (kind) {
             const float f[4] = {1.0f / (float)dr.width, 1.0f / (float)dr.height, NN_ALONG,
                                 NN_SHARP};
-            memcpy(w, f, sizeof(w));
+            memcpy(w, f, sizeof(f));
         }
         par = nn_params(q->cb, w);
         if (!par) {
@@ -21807,12 +21830,12 @@ static bool nn_up(NvnQueueHost *q, NvnReplayState *rs, const NvnShader *cs)
         memcpy(pc, rs->push_cs + 64, sizeof(pc));
         float inv[2];
         memcpy(inv, rs->push_cs + 104, sizeof(inv));
-        O2N_INFO_LONG("NVN: the neural upscaler's dispatch (shader %016lx) is %s resize (sampler %u: "
+        O2N_INFO_LONG("NVN: the neural upscaler's dispatch (shader %016lx, xfer %u) is %s resize (sampler %u: "
                  "%08x %08x): "
                  "texture %u (tex %u, %ux%u, NVN format 0x%x) to image %u (tex %u, %ux%u, NVN "
                  "format 0x%x), at present %lu; its push constants 4-6: %08x %08x %08x %08x / "
                  "%08x %08x %08x %08x / %08x %08x %08x %08x (6.zw: 1/%u, 1/%u)",
-                 (unsigned long)cs->key, kind ? "an edge-following" : "a bilinear",
+                 (unsigned long)cs->key, xfer, kind ? "an edge-following" : "a bilinear",
                  (unsigned)(th >> 20) & 0xFFFu, sw[0], sw[1],
                  (unsigned)(th & 0xFFFFFu), se ? se->slot : 0u,
                  sr.width, sr.height, sh ? sh->format : 0u, (unsigned)(ih & 0xFFFFFu),
@@ -26068,7 +26091,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             fog_fill(q, cs);
         }
         compute_wait(q, CW_DISPATCH);
-        if (cs && nn_upscale_key(cs->key) && nn_up(q, rs, cs)) {
+        const NnUpEntry *nne = cs ? nn_upscale_entry(cs->key) : NULL;
+        if (nne && nn_up(q, rs, cs, nne->xfer)) {
             q->draws++;
             break;
         }
