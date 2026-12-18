@@ -248,7 +248,7 @@ static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 static uint64_t g_res_want, g_res_held, g_res_given, g_res_taken;
 static uint32_t g_res_gives;
 
-static bool arena_grow(size_t need)
+static bool arena_grow(size_t need, bool quiet)
 {
     if (!__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
         return false; /* the game owns the heap's end */
@@ -260,26 +260,29 @@ static bool arena_grow(size_t need)
     }
     void *base = NULL;
     Result rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held);
-    if (R_FAILED(rc) && g_res_held >= add) {
-        /* No memory to grow by: the reserve lies right past the arena, so
-           its front becomes arena. The heap keeps its size, nothing new is
-           mapped; o2n_nvn_reserve_take fills the reserve again later. */
-        const uint64_t held = g_res_held - add;
+    if (R_FAILED(rc) && g_res_held > 0) {
+        /* No memory to grow by: the reserve lies right past the arena, so its
+           front (up to all of g_res_held if add > g_res_held) becomes arena.
+           o2n_nvn_reserve_take fills the reserve again later. */
+        const uint64_t take = g_res_held >= add ? add : g_res_held;
+        const uint64_t held = g_res_held - take;
         const Result was = rc;
         rc = svcSetHeapSize(&base, g_o2n_gate.heap_reserve + g_arena_size + add + held);
         if (R_SUCCEEDED(rc)) {
             g_res_held = held;
-            g_res_given += add;
+            g_res_given += take;
             g_res_gives++;
             O2N_INFO("memory reserve: %lu MiB turned into GPU arena, SetHeapSize to grow failed "
                      "(0x%x) (%lu MiB held now; %u times, %lu MiB in all)",
-                     (unsigned long)(add >> 20), was, (unsigned long)(held >> 20), g_res_gives,
+                     (unsigned long)(take >> 20), was, (unsigned long)(held >> 20), g_res_gives,
                      (unsigned long)(g_res_given >> 20));
         }
     }
     if (R_FAILED(rc)) {
-        O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
-                (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held), rc);
+        if (!quiet) {
+            O2N_ERR("NVN: GPU arena: SetHeapSize(0x%lx) failed: 0x%x",
+                    (unsigned long)(g_o2n_gate.heap_reserve + g_arena_size + add + g_res_held), rc);
+        }
         return false;
     }
     uint8_t *start = (uint8_t *)base + g_o2n_gate.heap_reserve;
@@ -304,7 +307,7 @@ static bool arena_grow(size_t need)
    decoder on game threads and its worker); allocations run meanwhile. */
 static O2nSpin g_arena_lock = O2N_SPIN_INIT;
 
-static void *arena_alloc(size_t align, size_t size)
+static void *arena_alloc_opt(size_t align, size_t size, bool quiet)
 {
     if (align > O2N_SLAB_PAGE) {
         return NULL;
@@ -318,11 +321,57 @@ static void *arena_alloc(size_t align, size_t size)
     o2n_spin_lock(&g_arena_lock);
     /* Another thread may have grown it meanwhile. */
     p = g_arena_up ? o2n_slab_alloc(&g_arena, align, size) : NULL;
-    if (!p && arena_grow(size)) {
+    if (!p && arena_grow(size, quiet)) {
         p = o2n_slab_alloc(&g_arena, align, size);
     }
     o2n_spin_unlock(&g_arena_lock);
     return p;
+}
+
+static void *arena_alloc(size_t align, size_t size)
+{
+    return arena_alloc_opt(align, size, false);
+}
+
+/* Graphics service thread only (dk_alloc, table_block): when the GPU arena
+   cannot grow during a scene-load RAM spike (e.g. 40 MiB MESH_RING or a 4 MiB
+   shader code block at 0 MiB free), drop packed card chunks / reclaim and wait
+   for the supervisor just as gpu_map does, instead of failing dkMemBlockCreate
+   with deko3d error 0x767 or permanently dropping a shader. */
+static void *arena_alloc_reclaim(size_t align, size_t size)
+{
+    void *p = arena_alloc_opt(align, size, true);
+    if (p || align > O2N_SLAB_PAGE || !__atomic_load_n(&g_o2n_gate.lazy, __ATOMIC_ACQUIRE)) {
+        return p;
+    }
+    uint64_t add = size > GPU_ARENA_STEP ? (size + GPU_ARENA_STEP - 1) & ~(GPU_ARENA_STEP - 1)
+                                         : GPU_ARENA_STEP;
+    if (__atomic_load_n(&g_arena_size, __ATOMIC_RELAXED) + add > GPU_ARENA_MAX) {
+        return NULL;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    const uint64_t limit_ns = O2N_COMMIT_OOM_TRIES * O2N_COMMIT_OOM_WAIT_NS;
+    o2n_reclaim_now(add + (32ull << 20), true);
+    p = arena_alloc_opt(align, size, true);
+    uint32_t waits = 0;
+    for (uint64_t el = 0; !p && el < limit_ns; el = armTicksToNs(armGetSystemTick() - t0)) {
+        if (o2n_commit_oom_wake()) {
+            (void)o2n_commit_oom_wait(&g_o2n_commit);
+        } else {
+            svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
+        }
+        waits++;
+        (void)o2n_pack_card_drop(add);
+        p = arena_alloc_opt(align, size, true);
+    }
+    if (p) {
+        O2N_INFO("NVN: GPU arena: recovered 0x%lx-byte allocation after reclaim (%u wait(s), "
+                 "%lu ms)",
+                 (unsigned long)size, waits,
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull));
+        return p;
+    }
+    return arena_alloc_opt(align, size, false);
 }
 
 /* A block of the program or texture table (never freed): from the GPU
@@ -334,7 +383,7 @@ static uint32_t g_tbl_blocks[2], g_tbl_arena;
 
 static void *table_block(size_t size, uint32_t which)
 {
-    void *p = arena_alloc(64, size);
+    void *p = arena_alloc_reclaim(64, size);
     if (p) {
         memset(p, 0, size);
         g_tbl_arena++;
@@ -583,7 +632,7 @@ static uint64_t g_heap_spills;
 static void *heap_or_arena(size_t align, size_t size)
 {
     void *p = memalign(align < 16 ? 16 : align, size);
-    if (!p && (p = arena_alloc(align, size)) != NULL) {
+    if (!p && (p = arena_alloc_reclaim(align, size)) != NULL) {
         const uint64_t n = __atomic_add_fetch(&g_heap_spills, 1, __ATOMIC_RELAXED);
         if (n <= 4 || !(n & (n - 1))) {
             O2N_INFO("NVN: the runtime heap had no room for 0x%lx bytes: they are in the GPU arena "
@@ -602,7 +651,7 @@ static DkResult dk_alloc(void *user, size_t align, size_t size, void **out)
         p = side_alloc(size);
     }
     if (!p && size >= BIG_ALLOC && align <= O2N_SLAB_PAGE) {
-        p = arena_alloc(align, size);
+        p = arena_alloc_reclaim(align, size);
     }
     if (!p) {
         p = heap_or_arena(align, size);
