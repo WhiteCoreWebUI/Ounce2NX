@@ -20943,26 +20943,29 @@ static bool target_is_depth(const RecTarget *t)
     return f && (f->flags & O2N_FMT_DEPTH);
 }
 
-/* The views of a render target record: the colour targets bound (the list
-   ends at the first target without an image: deko3d dereferences every
-   entry, so later targets are not bound) and the depth target, only if its
-   texture has a depth or stencil format. A record names textures by slot,
-   so one kept as the bound targets (put back after a texture clear) can
-   name a slot that a finalized depth texture left and another texture
-   took. A colour format bound as depth fails the GPU channel (method 0x3fa
-   DepthTargetFormat), and every later command of the list is lost. The
-   put-back leaves out a target whose slot holds another texture
-   (last_rt_gen); this test stays behind it. */
+/* The views of a render target record: the colour targets bound (gaps where a
+   slot is NULL or has no image are filled with a valid sibling view for deko3d
+   and returned in *null_mask so rt_bind() disables those slots on Maxwell via
+   SET_COLOR_TARGET_FORMAT[i] = 0, allowing sparse MRTs such as slot 0 + slot 2
+   with slot 1 NULL) and the depth target, only if its texture has a depth or
+   stencil format. A record names textures by slot, so one kept as the bound
+   targets (put back after a texture clear) can name a slot that a finalized
+   depth texture left and another texture took. A colour format bound as depth
+   fails the GPU channel (method 0x3fa DepthTargetFormat), and every later
+   command of the list is lost. The put-back leaves out a target whose slot
+   holds another texture (last_rt_gen); this test stays behind it. */
 static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkImageView *pc[8],
-                         DkImageView *dv, bool *has_depth)
+                         DkImageView *dv, bool *has_depth, uint8_t *null_mask)
 {
     uint32_t n = 0;
+    uint32_t first_valid = 8;
+    uint8_t missing = 0;
     for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
         if (!target_view(&r->color[i], &cv[i])) {
             if (r->color[i].tex) {
                 const NvnTexHost *h = nvn_tex_host(r->color[i].tex);
                 ONCE("NVN: render target %u (texture %u, NVN format 0x%x, %ux%u, pool %u: %s) "
-                     "has no image; it and later targets are not bound",
+                     "has no image; it is left unbound",
                      i, r->color[i].tex, h ? h->format : 0u, h ? h->width : 0u,
                      h ? h->height : 0u, h ? h->pool : 0u,
                      !h         ? "no such texture"
@@ -20970,7 +20973,11 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
                      : !h->ok   ? "its image was not made"
                                 : "the view asked for could not be made");
             }
-            break;
+            pc[i] = NULL;
+            continue;
+        }
+        if (first_valid == 8) {
+            first_valid = i;
         }
         pc[i] = &cv[i];
         n = i + 1;
@@ -20980,6 +20987,18 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
                           "colour target %u (%ux%u, NVN format 0x%x)", i, th->width, th->height,
                           th->format);
         }
+    }
+    /* Fill any NULL slots before the last valid target with a valid sibling view
+       so dkCmdBufBindRenderTargets does not dereference NULL and keeps exact
+       dimensions / MSAA; rt_bind() immediately disables each bit in *null_mask. */
+    for (uint32_t i = 0; i < n; i++) {
+        if (!pc[i]) {
+            pc[i] = &cv[first_valid];
+            missing |= (uint8_t)(1u << i);
+        }
+    }
+    if (null_mask) {
+        *null_mask = missing;
     }
     *has_depth = target_view(&r->depth, dv);
     if (*has_depth && !target_is_depth(&r->depth)) {
@@ -21003,10 +21022,14 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
    none is bound or one is a 3D texture (its slices are not counted here).
    The geometry shader fold sends no copy to a layer past it. */
 static uint32_t rt_layers(const RecRenderTargets *r, const DkImageView *cv, uint32_t n,
-                          const DkImageView *dv)
+                          uint8_t null_mask, const DkImageView *dv)
 {
     uint32_t least = 0xFFFF;
+    bool any = false;
     for (uint32_t i = 0; i <= n; i++) {
+        if (i < n && ((null_mask >> i) & 1u)) {
+            continue;
+        }
         const RecTarget *t = i < n ? &r->color[i] : dv ? &r->depth : NULL;
         const DkImageView *v = i < n ? &cv[i] : dv;
         if (!t) {
@@ -21027,9 +21050,10 @@ static uint32_t rt_layers(const RecRenderTargets *r, const DkImageView *cv, uint
                 : h->layers > v->layerOffset ? h->layers - v->layerOffset
                                              : 0;
         }
+        any = true;
         least = l < least ? l : least;
     }
-    return n || dv ? least : 0;
+    return any ? least : 0;
 }
 
 /* The GPU memory block and offset of a GPU address in a game pool (a whole
@@ -21081,13 +21105,24 @@ void o2nCmdBufSetColorTargetLayer(DkCmdBuf obj, uint32_t id, uint32_t first, uin
    and never writes a target's base layer register; this writes the first
    slice and the slice count of r's 3D targets (o2n-deko3d-zcull.patch) and
    puts the base layer back to 0 where an earlier bind of the queue set one.
-   r is NULL for the runtime's own targets. */
+   Slots marked in null_mask (sparse MRT gaps) are disabled on Maxwell via
+   SET_COLOR_TARGET_FORMAT[i] = 0 (method 0x204 + i*0x10, matching deko3d's
+   own loop for slots n..7). r is NULL for the runtime's own targets. */
 static void rt_bind(DkCmdBuf cb, NvnReplayState *rs, const RecRenderTargets *r,
-                    const DkImageView *const *pc, uint32_t n, const DkImageView *dv)
+                    const DkImageView *const *pc, uint32_t n, uint8_t null_mask,
+                    const DkImageView *dv)
 {
     dkCmdBufBindRenderTargets(cb, pc, n, dv);
+    for (uint32_t i = 0; i < n; i++) {
+        if ((null_mask >> i) & 1u) {
+            o2nCmdBufSetMethod3D(cb, 0x204u + i * 0x10u, 0);
+        }
+    }
     uint8_t set = 0;
     for (uint32_t i = 0; r && i < n; i++) {
+        if ((null_mask >> i) & 1u) {
+            continue;
+        }
         uint32_t s = view_slice(&r->color[i]);
         if (s) {
             uint32_t k = r->color[i].view.nlayers;
@@ -22588,7 +22623,7 @@ static bool clear_slices(NvnQueueHost *q, const DkImageView *v, uint32_t fmt, ui
                 }
                 dkCmdBufBarrier(cb, DkBarrier_Full, 0);
             }
-            rt_bind(cb, &q->rs, NULL, &pv, 1, NULL);
+            rt_bind(cb, &q->rs, NULL, &pv, 1, 0, NULL);
             dkCmdBufSetScissors(cb, 0, &sc, 1);
             dkCmdBufClearColor(cb, 0, mask & 0xF, rgba);
             /* Rendered before the copy engine reads it. */
@@ -22725,7 +22760,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
                      ch, first, nsl);
     } else {
         const DkImageView *pv = &v;
-        rt_bind(cb, rs, NULL, &pv, 1, NULL);
+        rt_bind(cb, rs, NULL, &pv, 1, 0, NULL);
         DkScissor sc = {(uint32_t)r->r.x, (uint32_t)r->r.y, (uint32_t)r->r.width,
                         (uint32_t)r->r.height};
         dkCmdBufSetScissors(cb, 0, &sc, 1);
@@ -22755,8 +22790,9 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         DkImageView cv[8], dv;
         const DkImageView *pc[8];
         bool has_depth;
-        uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
-        rt_bind(cb, rs, &back, pc, n, has_depth ? &dv : NULL);
+        uint8_t null_mask = 0;
+        uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth, &null_mask);
+        rt_bind(cb, rs, &back, pc, n, null_mask, has_depth ? &dv : NULL);
     }
     /* No scissor set yet: deko3d's initial one, 0 to 0xFFFF (its queue
        setup also makes clears follow the scissor). */
@@ -22982,8 +23018,9 @@ static bool drawfix_pre(NvnQueueHost *q, DkCmdBuf cb, NvnReplayState *rs, const 
         DkImageView cv[8], dv;
         const DkImageView *pc[8];
         bool has_depth;
-        uint32_t n = rt_views(&t, cv, pc, &dv, &has_depth);
-        rt_bind(cb, rs, &t, pc, n, has_depth ? &dv : NULL);
+        uint8_t null_mask = 0;
+        uint32_t n = rt_views(&t, cv, pc, &dv, &has_depth, &null_mask);
+        rt_bind(cb, rs, &t, pc, n, null_mask, has_depth ? &dv : NULL);
     }
     if ((g_drawfix & 64) && rs->have_rt) {
         const NvnTexHost *th = nvn_tex_host(rs->last_rt.color[0].tex);
@@ -23013,7 +23050,7 @@ static bool drawfix_pre(NvnQueueHost *q, DkCmdBuf cb, NvnReplayState *rs, const 
             DkImageView v;
             dkImageViewDefaults(&v, &g_fx_rt);
             const DkImageView *pv = &v;
-            rt_bind(cb, rs, NULL, &pv, 1, NULL);
+            rt_bind(cb, rs, NULL, &pv, 1, 0, NULL);
         }
     }
     if (g_drawfix & 4) {
@@ -23093,8 +23130,9 @@ static void drawfix_post(DkCmdBuf cb, NvnReplayState *rs, const RecDrawIdx *r)
         DkImageView cv[8], dv;
         const DkImageView *pc[8];
         bool has_depth;
-        uint32_t n = rt_views(&rs->last_rt, cv, pc, &dv, &has_depth);
-        rt_bind(cb, rs, &rs->last_rt, pc, n, has_depth ? &dv : NULL);
+        uint8_t null_mask = 0;
+        uint32_t n = rt_views(&rs->last_rt, cv, pc, &dv, &has_depth, &null_mask);
+        rt_bind(cb, rs, &rs->last_rt, pc, n, null_mask, has_depth ? &dv : NULL);
     }
     if (g_drawfix & 16) {
         rast_bind(cb, rs);
@@ -26042,7 +26080,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         DkImageView cv[8], dv;
         const DkImageView *pc[8];
         bool has_depth;
-        uint32_t n = rt_views(r, cv, pc, &dv, &has_depth);
+        uint8_t null_mask = 0;
+        uint32_t n = rt_views(r, cv, pc, &dv, &has_depth, &null_mask);
         tc_flush(cb, rs);
         /* The game drew into the targets bound until now and binds others
            with no barrier between; the draws after may sample what those
@@ -26057,13 +26096,16 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         rs->rt_written = 0;
         bw_bind(q);
         lc_restore(q);
-        rt_bind(cb, rs, r, pc, n, has_depth ? &dv : NULL);
-        rs->rt_layers = (uint16_t)rt_layers(r, cv, n, has_depth ? &dv : NULL);
+        rt_bind(cb, rs, r, pc, n, null_mask, has_depth ? &dv : NULL);
+        rs->rt_layers = (uint16_t)rt_layers(r, cv, n, null_mask, has_depth ? &dv : NULL);
         if (has_depth) {
             depth_seen_note(q, r->depth.tex);
             wlog_tex(q, W_DEPTH, r->depth.tex, &r->depth.view, NULL);
         }
         for (uint32_t i = 0; i < n; i++) {
+            if ((null_mask >> i) & 1u) {
+                continue;
+            }
             color_seen_note(q, r->color[i].tex, &r->color[i].view);
             wlog_tex(q, W_COLOR, r->color[i].tex, &r->color[i].view, NULL);
             static bool slice_noted;
@@ -26103,9 +26145,21 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             g_cs_bound = true;
         }
-        target_size(n ? &r->color[0] : &r->depth, &g_rt_w, &g_rt_h);
-        g_rt_scene = n != 0 && has_depth;
-        for (uint32_t i = 1; i < n; i++) {
+        const RecTarget *first_c = NULL;
+        uint32_t first_ci = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!((null_mask >> i) & 1u)) {
+                first_c = &r->color[i];
+                first_ci = i;
+                break;
+            }
+        }
+        target_size(first_c ? first_c : &r->depth, &g_rt_w, &g_rt_h);
+        g_rt_scene = first_c != NULL && has_depth;
+        for (uint32_t i = first_ci + 1; i < n; i++) {
+            if ((null_mask >> i) & 1u) {
+                continue;
+            }
             uint32_t w, h;
             target_size(&r->color[i], &w, &h);
             if (w != g_rt_w || h != g_rt_h) {
@@ -29800,7 +29854,7 @@ static void present_frame(NvnQueueHost *q, NvnWinHost *w, uint32_t idx, uint64_t
         mk_present(q, 2);
     } else {
         ONCE("NVN: a presented window texture has no image; presenting dark grey instead");
-        rt_bind(q->cb, &q->rs, NULL, (const DkImageView *[]){&dv}, 1, NULL);
+        rt_bind(q->cb, &q->rs, NULL, (const DkImageView *[]){&dv}, 1, 0, NULL);
         float grey[4] = {0.1f, 0.1f, 0.1f, 1.0f};
         dkCmdBufClearColor(q->cb, 0, DkColorMask_RGBA, grey);
     }
