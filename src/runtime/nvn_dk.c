@@ -6631,6 +6631,53 @@ static void shader_seen(uint64_t addr, uint64_t size)
 static uint64_t g_cut_tex, g_cut_bytes, g_cut_given;
 static uint32_t g_cut_refused, g_cut_over;
 
+static uint64_t cut_drop_lazy_pages(const NvnPoolHost *h, uint64_t p_lo, uint64_t p_hi)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!c->holes || p_lo >= p_hi) {
+        return 0;
+    }
+    uint64_t chunk = 1ull << c->shift, got = 0;
+    while (p_lo < p_hi) {
+        uint64_t cend = (p_lo & ~(chunk - 1)) + chunk;
+        uint64_t end = p_hi < cend ? p_hi : cend;
+        if (!o2n_commit_mapped(c, p_lo)) {
+            p_lo = end;
+            continue;
+        }
+        bool hit = false;
+        for (const NvnRange *e = h->ranges; !hit && e; e = e->next) {
+            uint64_t elo = (uint64_t)(uintptr_t)h->cpu + e->lo;
+            uint64_t ehi = (uint64_t)(uintptr_t)h->cpu + e->hi;
+            hit = !(end <= elo || p_lo >= ehi);
+        }
+        if (hit) {
+            p_lo = end;
+            continue;
+        }
+        uint64_t at = p_lo;
+        while (at < end) {
+            MemoryInfo mi;
+            u32 pi;
+            if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+                break;
+            }
+            uint64_t mend = mi.addr + mi.size < end ? mi.addr + mi.size : end;
+            if (mi.type == 0x05 && mi.perm == Perm_Rw && mi.attr == 0) {
+                uint64_t rlo = (at + O2N_COMMIT_PAGE - 1) & ~(uint64_t)(O2N_COMMIT_PAGE - 1);
+                uint64_t rhi = mend & ~(uint64_t)(O2N_COMMIT_PAGE - 1);
+                if (rlo < rhi &&
+                    o2n_commit_drop_pages(c, rlo, rhi - rlo, o2n_heap_unmap) == 0) {
+                    got += rhi - rlo;
+                }
+            }
+            at = mend;
+        }
+        p_lo = end;
+    }
+    return got;
+}
+
 static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
 {
     const O2nCommit *c = &g_o2n_commit;
@@ -6666,6 +6713,16 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
         if (run) {
             got += o2n_gb_drop(&g_o2n_gb, run_lo, run, &k_gb_ops);
             run = 0;
+        }
+    }
+    if (lazy) {
+        uint64_t p_lo = (a + O2N_COMMIT_PAGE - 1) & ~(uint64_t)(O2N_COMMIT_PAGE - 1);
+        uint64_t p_hi = (a + lead) & ~(uint64_t)(O2N_COMMIT_PAGE - 1);
+        if (lo > hi) {
+            got += cut_drop_lazy_pages(h, p_lo, p_hi);
+        } else {
+            got += cut_drop_lazy_pages(h, p_lo, lo);
+            got += cut_drop_lazy_pages(h, hi, p_hi);
         }
     }
     if (!h->cut_hi) {
