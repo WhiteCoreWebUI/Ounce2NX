@@ -2827,13 +2827,28 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### EVT214 (12-19)
+
+**Change.** Texture blocks of their own (texture_size) go with their textures, and new nvmap
+handles and GPU mappings are refused before nvdrv's 24 MiB runs out (o2n/nvroom.h);
+`memory_pack_burst = on` again.
+
+**Result.** Not tested yet.
+
 ### EVT213 (12-19)
 
 **Change.** `memory_pack_burst = auto` is the default: bursts by what packing costs (see "Burst
 packing by what it costs" below); Texture memory loses its 512 MiB choice (GPU errors, no gain,
 fork issue #11).
 
-**Result.** Not tested yet.
+**Result.** The console crashed entering the Spirit Temple (child, after an ocarina warp to the
+Colossus): the scene went black with white placeholders, then Atmosphère's fatal screen (0x34,
+std::abort). nvdrv's memory for the process (24 MiB, GetStatus) fell from 24503 KiB at boot to
+85 KiB: one nvmap handle per texture block of its own in pool 129, kept until the pool went, and
+the temple's ~2000 more pools on top; the first 0x235c (SharedMemoryTooSmall, nvdrv 0x1000) then
+7373 failed deko3d blocks. EVT210c had been at 4308 KiB, close already. `o2n_nv_out_of_memory`
+waited for an error word nvdrv never set. Auto packing: in a thrash nearly the whole run (churn
+30-70%, card reads up to 52% of a window), no gain.
 
 ### EVT212 (12-19)
 

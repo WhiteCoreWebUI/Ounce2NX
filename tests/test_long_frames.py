@@ -61,7 +61,7 @@ class CardIni(unittest.TestCase):
         self.assertIn('\ncaller_priority = own\n',ini)
         self.assertIn('\ngpu_readback_cached = on\n',ini)
         self.assertIn('\ngpu_map_quick = on\n',ini)
-        self.assertIn('\nmemory_pack_burst = auto\n',ini)
+        self.assertIn('\nmemory_pack_burst = on\n',ini)
 
 
 if __name__=='__main__':unittest.main()
