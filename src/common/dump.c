@@ -15,16 +15,20 @@ static bool is_dir(const char *p)
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-/* A romfs folder, or the packed RomFS beside its name (o2n/romfs.h). */
+/* A romfs folder, or the packed RomFS or RomFS image beside its name (o2n/romfs.h). */
+static bool has_beside(const char *cand, const char *suffix)
+{
+    char p[O2N_PATH_MAX];
+    return snprintf(p, sizeof(p), "%s%s", cand, suffix) < (int)sizeof(p) && is_dir(p);
+}
+
 static bool has_sub(const char *cand, const char *sub)
 {
     if (is_dir(cand)) {
         return true;
     }
-    char pack[O2N_PATH_MAX];
     return strcmp(sub, "romfs") == 0 &&
-           snprintf(pack, sizeof(pack), "%s%s", cand, O2N_ROMFS_PACK_SUFFIX) < (int)sizeof(pack) &&
-           is_dir(pack);
+           (has_beside(cand, O2N_ROMFS_PACK_SUFFIX) || has_beside(cand, O2N_ROMFS_IMAGE_SUFFIX));
 }
 
 static bool is_file(const char *p)
