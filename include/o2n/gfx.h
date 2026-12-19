@@ -593,6 +593,10 @@ uint32_t o2n_nvn_window_flush(void *ctx);
 void o2n_nvn_idle(void);
 /* The graphics service thread's handle (0 before it starts). */
 uint32_t o2n_gfx_service_handle(void);
+/* The graphics service thread's TLS address (0 before it starts): a restore of
+   packed memory tells by it that it runs there (defined in pack.c; no SVC
+   needed). */
+extern uint64_t g_o2n_gfx_service_tls;
 
 /* The GPU driver's memory for this process (gfx_service.c): the transfer
    memory nvdrv got at its Initialize. nvdrv's GetStatus (command 6) answers

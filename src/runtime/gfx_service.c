@@ -339,6 +339,7 @@ static Result serve(uint32_t op, const uint64_t a[2])
 static void service_main(void *arg)
 {
     (void)arg;
+    __atomic_store_n(&g_o2n_gfx_service_tls, (uint64_t)(uintptr_t)armGetTls(), __ATOMIC_RELEASE);
     for (;;) {
         bool overlay = g_o2n_gfx.nvn_window && g_o2n_gfx.overlay;
         uint32_t bell = o2n_gfx_bell();

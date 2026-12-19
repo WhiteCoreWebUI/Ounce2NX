@@ -1287,7 +1287,28 @@ static void kept_put(uint8_t *to, uint32_t n)
    held, so no pack pause stops this thread in the middle.
    entry: from the exception entry itself, which then sends the thread to
    o2n_pack_section_fault for anything that waits (O2N_COMMIT_ASIDE). */
+/* Restores on the graphics service thread, and their ticks (frame pacing). */
+static uint64_t g_svc_restores, g_svc_restore_ticks;
+/* The graphics service thread's TLS address (o2n/gfx.h), set by that thread
+   (gfx_service.c); defined here so the host tests of pack.c link without it. */
+uint64_t g_o2n_gfx_service_tls;
+
+static uint32_t restore_chunk(uint64_t chunk, bool fault, bool quiet, bool entry);
+
 static uint32_t restore(uint64_t chunk, bool fault, bool quiet, bool entry)
+{
+    const uint64_t svc = __atomic_load_n(&g_o2n_gfx_service_tls, __ATOMIC_RELAXED);
+    if (!svc || (uint64_t)(uintptr_t)armGetTls() != svc) {
+        return restore_chunk(chunk, fault, quiet, entry);
+    }
+    const u64 t0 = armGetSystemTick();
+    const uint32_t rc = restore_chunk(chunk, fault, quiet, entry);
+    __atomic_add_fetch(&g_svc_restores, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_svc_restore_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+    return rc;
+}
+
+static uint32_t restore_chunk(uint64_t chunk, bool fault, bool quiet, bool entry)
 {
     O2nCommit *c = &g_o2n_commit;
     Where w;
@@ -1880,6 +1901,8 @@ void o2n_pack_frame_totals(O2nPackFrameTotals *t)
     t->card_reads = __atomic_load_n(&g_st.card_reads, __ATOMIC_RELAXED);
     t->card_read_ticks = __atomic_load_n(&g_st.card_read_ticks, __ATOMIC_RELAXED);
     t->card_write_ticks = __atomic_load_n(&g_st.card_write_ticks, __ATOMIC_RELAXED);
+    t->svc_restores = __atomic_load_n(&g_svc_restores, __ATOMIC_RELAXED);
+    t->svc_restore_ticks = __atomic_load_n(&g_svc_restore_ticks, __ATOMIC_RELAXED);
 }
 
 uint64_t o2n_pack_take_card_read_max(void)

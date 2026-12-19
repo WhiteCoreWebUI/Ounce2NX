@@ -31457,6 +31457,7 @@ static struct {
         uint64_t cb_cmd, cb_ctl, cb_ticks, cb_max, recs, rec_bytes; /* (FpFrame) */
         /* Waits no service call shows (FpFrame pk, gmw_*, sup_*). */
         uint64_t pk_restores, pk_held, pk_reads, pk_read, pk_write, gmw_n, gmw, sup_log, sup_rec;
+        uint64_t pk_svc_n, pk_svc; /* restores on the graphics service thread, ticks */
         /* Each probe's hits, and the frames with one (FpFrame probe). */
         uint64_t probe[O2N_PROBE_SLOTS];
         uint32_t probe_frames[O2N_PROBE_SLOTS];
@@ -33934,16 +33935,19 @@ static void fp_window_log(void)
     {
         uint64_t kr = armTicksToNs(g_fp.w.pk_read) / n / 100000ull;
         uint64_t kh = armTicksToNs(g_fp.w.pk_held) / n / 100000ull;
+        uint64_t ks = armTicksToNs(g_fp.w.pk_svc) / n / 100000ull;
         uint64_t kw = armTicksToNs(g_fp.w.pk_write) / n / 100000ull;
         uint64_t gw = armTicksToNs(g_fp.w.gmw) / n / 100000ull;
         uint64_t sl = armTicksToNs(g_fp.w.sup_log) / n / 100000ull;
         uint64_t sr = armTicksToNs(g_fp.w.sup_rec) / n / 100000ull;
         O2N_INFO_LONG("frame pacing: waits no service call shows, ms a frame: card reads %lu.%lu "
                       "(%lu reads in all), the game paused for restores %lu.%lu (%lu chunks), "
+                      "restores on the graphics service thread %lu.%lu (%lu chunks), "
                       "card writes %lu.%lu; GPU maps waiting for the memory headroom %lu.%lu "
                       "(%lu maps); the supervisor's log writes %lu.%lu, its memory reclaim %lu.%lu",
                       X10(kr), (unsigned long)g_fp.w.pk_reads, X10(kh),
-                      (unsigned long)g_fp.w.pk_restores, X10(kw), X10(gw),
+                      (unsigned long)g_fp.w.pk_restores, X10(ks), (unsigned long)g_fp.w.pk_svc_n,
+                      X10(kw), X10(gw),
                       (unsigned long)g_fp.w.gmw_n, X10(sl), X10(sr));
     }
     extern uint32_t g_o2n_nvn_cb_skipped;
@@ -34444,6 +34448,8 @@ static void fp_read(uint64_t r)
     uint64_t d_pk_reads = b->pk.card_reads - a->pk.card_reads;
     uint64_t d_pk_read = b->pk.card_read_ticks - a->pk.card_read_ticks;
     uint64_t d_pk_write = b->pk.card_write_ticks - a->pk.card_write_ticks;
+    uint64_t d_pk_svc_n = b->pk.svc_restores - a->pk.svc_restores;
+    uint64_t d_pk_svc = b->pk.svc_restore_ticks - a->pk.svc_restore_ticks;
     uint64_t d_gmw_n = b->gmw_n - a->gmw_n, d_gmw = b->gmw_ticks - a->gmw_ticks;
     uint64_t d_sup_log = b->sup_log - a->sup_log, d_sup_rec = b->sup_rec - a->sup_rec;
     uint64_t d_svc_all = b->svc_all - a->svc_all, d_svc[FP_SVC_KINDS];
@@ -34572,6 +34578,8 @@ static void fp_read(uint64_t r)
     g_fp.w.pk_reads += d_pk_reads;
     g_fp.w.pk_read += d_pk_read;
     g_fp.w.pk_write += d_pk_write;
+    g_fp.w.pk_svc_n += d_pk_svc_n;
+    g_fp.w.pk_svc += d_pk_svc;
     g_fp.w.gmw_n += d_gmw_n;
     g_fp.w.gmw += d_gmw;
     g_fp.w.sup_log += d_sup_log;
@@ -34697,11 +34705,13 @@ static void fp_read(uint64_t r)
            card's writes, the GPU maps' headroom waits, and the supervisor,
            whose passes give memory back, in a long log write or pass. */
         O2N_INFO_LONG("frame pacing: frame %lu: waits no service call shows: %lu packed chunks "
-                      "restored (the game paused %lu ms for them), %lu card reads took %lu ms "
+                      "restored (the game paused %lu ms for them; %lu of them on the graphics "
+                      "service thread, %lu ms), %lu card reads took %lu ms "
                       "(the longest %lu ms), card writes %lu ms; %lu GPU maps waited %lu ms for "
                       "the memory headroom; the supervisor wrote the log %lu ms and ran memory "
                       "reclaim %lu ms, and at the present had been in \"%s\" for %lu ms",
                       (unsigned long)r, (unsigned long)d_pk_rest, (unsigned long)fp_ms(d_pk_held),
+                      (unsigned long)d_pk_svc_n, (unsigned long)fp_ms(d_pk_svc),
                       (unsigned long)d_pk_reads, (unsigned long)fp_ms(d_pk_read),
                       (unsigned long)fp_ms(b->pk_read_max), (unsigned long)fp_ms(d_pk_write),
                       (unsigned long)d_gmw_n, (unsigned long)fp_ms(d_gmw),

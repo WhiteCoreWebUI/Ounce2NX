@@ -203,6 +203,10 @@ void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store);
    longest card read since the last call (ticks), taken: one reader. */
 typedef struct {
     uint64_t restores, held_ticks, card_reads, card_read_ticks, card_write_ticks;
+    /* Restores on the graphics service thread (its replay of a submit reads
+       the game's memory) and their ticks, the waits for the lock and the
+       card included. */
+    uint64_t svc_restores, svc_restore_ticks;
 } O2nPackFrameTotals;
 void o2n_pack_frame_totals(O2nPackFrameTotals *t);
 uint64_t o2n_pack_take_card_read_max(void);
