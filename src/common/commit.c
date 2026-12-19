@@ -439,6 +439,36 @@ void o2n_commit_drop_range(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommit
     __atomic_fetch_add(&c->dropped, out->dropped, __ATOMIC_RELAXED);
 }
 
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size, O2nCommitMapFn unmap)
+{
+    uint64_t chunk = 1ULL << c->shift;
+    if (!size || ((addr | size) & (O2N_COMMIT_PAGE - 1)) || addr + size < addr ||
+        !o2n_commit_inside(c, addr) || !o2n_commit_inside(c, addr + size - 1) ||
+        ((addr - c->base) >> c->shift) != ((addr + size - 1 - c->base) >> c->shift)) {
+        return 1;
+    }
+    if (size == chunk) {
+        return o2n_commit_drop(c, addr, unmap);
+    }
+    if (!c->holes) {
+        return 1;
+    }
+    uint64_t idx = (addr - c->base) >> c->shift;
+    if (!bit_set(c, idx)) {
+        return 0;
+    }
+    if (zrec(c, idx)) {
+        return 1;
+    }
+    mark_hole(c, idx);
+    uint32_t rc = unmap(addr, size);
+    if (rc) {
+        return rc;
+    }
+    mark_hole(c, idx);
+    return 0;
+}
+
 int32_t o2n_commit_zero_runs(const O2nCommit *c, uint64_t addr, uint32_t min_pages,
                              O2nAllZeroFn all_zero, O2nCommitRunFn cb, void *ctx)
 {
