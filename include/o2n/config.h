@@ -1027,6 +1027,16 @@ typedef struct {
        mesh_batch_ind_bad_line; the boot refuses. */
     uint32_t mesh_batch_ind;
     uint32_t mesh_batch_ind_bad_line;
+    /* gpu_mesh_cond_ind = off | on | alternate (off): gpu_mesh_cond for the
+       indirect mesh draws without a task shader. The limit meshfix clamps the
+       game's count with starts at 0 and the real one is pushed under the
+       game's condition, so a rejected draw runs one mesh workgroup and draws
+       nothing instead of all its workgroups (nvn_dk.c mesh_draw, mb_draw).
+       O2N_MESH_BATCH_* values; alternate switches with every frame pacing
+       summary. An invalid value sets mesh_cond_ind_bad_line; the boot
+       refuses. */
+    uint32_t mesh_cond_ind;
+    uint32_t mesh_cond_ind_bad_line;
     /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
        texture after nvnTextureInitialize and never flushes is put in the X1's
        order when a command binds the texture (nvn.c raw_bound). An invalid

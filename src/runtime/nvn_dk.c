@@ -13698,6 +13698,25 @@ void o2n_nvn_set_mesh_cond(bool on)
     g_mesh_cond = on;
 }
 
+/* gpu_mesh_cond_ind (o2n/config.h): gpu_mesh_cond for the indirect mesh draws
+   without a task shader. Their parameter word 2, the room meshfix clamps the
+   game's count with, starts at 0, and the room is pushed under the game's
+   condition the same way: a rejected draw runs one mesh workgroup (meshfix
+   never dispatches none) and draws no indices, where it ran every workgroup
+   of its record. The mode, whether it is on now (alternate switches it in
+   fp_window_log), and since the last frame pacing summary: such draws held
+   back, those that ran everything with it off, and of the held back ones
+   read in the mesh trail, those the condition let go. */
+static uint32_t g_mcond_ind_mode;
+static bool g_mcond_ind;
+static uint64_t g_mcond_ind_draws, g_mcond_ind_off, g_mcond_ind_seen, g_mcond_ind_go;
+
+void o2n_nvn_set_mesh_cond_ind(uint32_t mode)
+{
+    g_mcond_ind_mode = mode;
+    g_mcond_ind = mode != O2N_MESH_BATCH_OFF;
+}
+
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_pass_first; /* the pass summaries' start (below, pass_frame) */
@@ -15245,7 +15264,9 @@ typedef struct {
     uint64_t par, tpar, tb, out; /* GPU addresses: parameters, task parameters, payloads+map, outputs */
     uint32_t present, prog, out_size, tb_size, n, tn;
     uint8_t task, copy;
-    uint8_t cond; /* gpu_mesh_cond: its tasks wait for the game's condition */
+    /* gpu_mesh_cond: its tasks wait for the game's condition (TT_COND_TASK),
+       gpu_mesh_cond_ind: its meshfix run does (TT_COND_IND). */
+    uint8_t cond;
     /* gpu_mesh_batch: TT_BATCH, the slot of a batch (n: its draws; its steps'
        marks: reached, then after the wait that ends its tasks, its mesh
        workgroups and, copy set, its primitive checks; closed: n, task and
@@ -15257,6 +15278,7 @@ typedef struct {
     uint64_t par_at; /* g_c0_ring_total when its parameter block was written */
 } TtDraw;
 enum { TT_BATCH = 1, TT_BATCHED = 2 };
+enum { TT_COND_TASK = 1, TT_COND_IND = 2 };
 static DkMemBlock g_tt_mb;
 static DkGpuAddr g_tt_gpu;
 static volatile TtMark *g_tt_cpu;
@@ -15327,7 +15349,10 @@ static uint32_t tt_take(void)
         g_tt_cpu[d * TT_STEPS + s].value = 0;
         g_tt_cpu[d * TT_STEPS + s].ts = 0;
     }
-    if (g_tt_d[d].cond) {
+    if (g_tt_d[d].cond == TT_COND_IND) {
+        g_mcond_ind_seen++;
+        g_mcond_ind_go += *tt_go(d) != 0;
+    } else if (g_tt_d[d].cond) {
         g_mcond_seen++;
         g_mcond_go += *tt_go(d) != 0;
     }
@@ -16250,6 +16275,9 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         return 0;
     }
     const bool gate = ts && g_mesh_cond && rs->render_cond;
+    /* gpu_mesh_cond_ind (mesh_draw): the room of an indirect draw without
+       tasks pushed under the game's condition, in the pushes step. */
+    const bool gate_ind = !ts && r->ind && rs->render_cond && g_mcond_ind;
     /* gpu_mesh_batch_ind: an indirect draw is one step of each kind, its
        counts from the game's record (meshfix, in the batch's MB_FIX step),
        with the room of its largest count, as mesh_draw gives it. */
@@ -16281,7 +16309,8 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
                 mb_close(q, MB_WHY_MANY);
             } else if (q->mesh_off + size > MESH_RING) {
                 mb_close(q, MB_WHY_ROOM);
-            } else if (gate && (o->blind || rcw_need(qi, rs->rc_addr) < RCW_WHY_N)) {
+            } else if ((gate || gate_ind) &&
+                       (o->blind || rcw_need(qi, rs->rc_addr) < RCW_WHY_N)) {
                 /* Its counters may have been reported among the batch's
                    draws, which run after its steps. */
                 mb_close(q, MB_WHY_COND);
@@ -16300,8 +16329,8 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         const DkGpuAddr tb = out + osz;
         DkCmdBuf mc = mb_buf(q, MB_MESH);
         /* The parameter blocks (o2n_mesh.py; mesh_draw has the same). */
-        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv, ts ? n : cap,
-                                         gpu_n ? 0u : n};
+        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv,
+                                         ts ? n : gate_ind ? 0u : cap, gpu_n ? 0u : n};
         w[7] = (indexed ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         w[13] = tpw;
         w[14] = tn;
@@ -16359,7 +16388,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
                 dkCmdBufPushData(pc, tpar + 8, &tn, 4);
                 if (td < TT_SLOTS) {
                     dkCmdBufPushData(pc, g_tt_gpu + TT_GO_AT + td * 4u, &k_go, 4);
-                    g_tt_d[td].cond = 1;
+                    g_tt_d[td].cond = TT_COND_TASK;
                 }
                 o2n_dkCmdBufSetRenderEnable(pc, 1, 0);
                 g_mcond_draws++;
@@ -16408,6 +16437,22 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
             dkCmdBufBindStorageBuffers(mc, DkStage_Compute, ML_SB, &blight, 1);
         }
         if (ind && !ts) {
+            if (gate_ind) {
+                /* As a task-fed draw's limit of tasks: the room lands only
+                   if the condition holds, before the wait that ends the
+                   pushes (meshfix reads it in the step after). */
+                static const uint32_t k_go = 1;
+                const uint32_t room = cap;
+                DkCmdBuf pc = mb_buf(q, MB_PUSH);
+                o2n_dkCmdBufSetRenderEnable(pc, rs->rc_mode, rs->rc_addr);
+                dkCmdBufPushData(pc, par + 8, &room, 4);
+                if (td < TT_SLOTS) {
+                    dkCmdBufPushData(pc, g_tt_gpu + TT_GO_AT + td * 4u, &k_go, 4);
+                    g_tt_d[td].cond = TT_COND_IND;
+                }
+                o2n_dkCmdBufSetRenderEnable(pc, 1, 0);
+                g_mcond_ind_draws++;
+            }
             /* The game's record {workgroups, first} to the arguments. */
             meshfix_run(mb_buf(q, MB_FIX), r->ind, par);
             b->fixes = true;
@@ -16681,6 +16726,10 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     }
     /* gpu_mesh_task_args: the task shader writes the mesh arguments. */
     const bool targs = ts && g_mesh_task_args;
+    /* gpu_mesh_cond_ind: an indirect draw without tasks under the game's
+       condition, its room pushed under it (mb_draw does the same). */
+    const bool gate_ind = !ts && r->ind && rs->render_cond && g_mcond_ind;
+    g_mcond_ind_off += !ts && r->ind && rs->render_cond && !g_mcond_ind;
     if (ms->scratch > q->scratch || vs->scratch > q->scratch || (ps && ps->scratch > q->scratch) ||
         (ts && ts->scratch > q->scratch)) {
         mesh_skip(q, p, "it needs more shader scratch than the queue has");
@@ -16764,7 +16813,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
             ents += LIST_ENTS_INDIRECT; /* its light step */
         }
         list_ents(q, ents);
-        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv, cap, n};
+        uint32_t w[ML_AT + ML_WORDS] = {gpu_n ? 0u : r->first + done, pv, gate_ind ? 0u : cap, n};
         if (hidden) {
             memcpy(&w[MH_AT], hidden, MH_WORDS * 4u);
         }
@@ -16863,7 +16912,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                 dkCmdBufPushData(cb, tpar + 8, &nt, 4);
                 if (td < TT_SLOTS) {
                     dkCmdBufPushData(cb, g_tt_gpu + TT_GO_AT + td * 4u, &k_go, 4);
-                    g_tt_d[td].cond = 1;
+                    g_tt_d[td].cond = TT_COND_TASK;
                 }
                 rc_end(q, rcg);
                 g_rc_draws--; /* not one of the game's */
@@ -16940,6 +16989,25 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
                 g_mesh_tasks += r->ind ? 0u : tn;
             }
         } else if (r->ind) {
+            if (gate_ind) {
+                /* gpu_mesh_cond_ind: the room meshfix clamps the count with
+                   lands only if the game's condition holds; the full barrier
+                   lets meshfix read it (the push goes through the 3D
+                   engine). */
+                static const uint32_t k_go = 1;
+                const uint32_t room = cap;
+                bool rcg = rc_begin(q);
+                dkCmdBufPushData(cb, par + 8, &room, 4);
+                if (td < TT_SLOTS) {
+                    dkCmdBufPushData(cb, g_tt_gpu + TT_GO_AT + td * 4u, &k_go, 4);
+                    g_tt_d[td].cond = TT_COND_IND;
+                }
+                rc_end(q, rcg);
+                g_rc_draws--; /* not one of the game's */
+                g_mcond_ind_draws++;
+                shader_inval(cb, DkBarrier_Full, 0);
+                rcw_clear(qi);
+            }
             /* The game's record {workgroups, first} to the arguments. */
             meshfix_run(cb, r->ind, par);
             tt_mark(cb, td, 2);
@@ -33812,6 +33880,19 @@ static void fp_window_log(void)
                  (unsigned long)g_mcond_go, (unsigned long)(g_mcond_seen - g_mcond_go));
         g_mcond_draws = g_mcond_seen = g_mcond_go = 0;
     }
+    if (g_mcond_ind_draws || g_mcond_ind_off || g_mcond_ind_seen ||
+        g_mcond_ind_mode == O2N_MESH_BATCH_ALTERNATE) {
+        O2N_INFO("frame pacing: gpu_mesh_cond_ind %s%s: %lu indirect mesh draws without a task "
+                 "shader under the game's condition held their workgroups back, %lu ran them all; "
+                 "of the %lu held back read in the trail, %lu ran their workgroups and %lu were "
+                 "rejected",
+                 g_mcond_ind_mode == O2N_MESH_BATCH_ALTERNATE ? "alternate, now " : "",
+                 g_mcond_ind ? "on" : "off", (unsigned long)g_mcond_ind_draws,
+                 (unsigned long)g_mcond_ind_off, (unsigned long)g_mcond_ind_seen,
+                 (unsigned long)g_mcond_ind_go,
+                 (unsigned long)(g_mcond_ind_seen - g_mcond_ind_go));
+        g_mcond_ind_draws = g_mcond_ind_off = g_mcond_ind_seen = g_mcond_ind_go = 0;
+    }
     mb_window_log(n);
     mh_window_log(n);
     ml_window_log(n);
@@ -34550,6 +34631,9 @@ static void fp_window_log(void)
     }
     if (g_mb_ind_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
         g_mb_ind = !g_mb_ind;
+    }
+    if (g_mcond_ind_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
+        g_mcond_ind = !g_mcond_ind;
     }
 #undef ALT_FLIP
 }

@@ -2117,7 +2117,9 @@ static void pass(NvnQueueHost *q, uint32_t draws, uint32_t mesh_share)
                 bind_buf(q, OP_SSBO, NVN_STAGE_TESS_CONTROL, rnd(g, 2), store_only(0));
             }
             RecMeshDraw r = {rnd(g, 100), ts ? 1 + rnd(g, rnd(g, 8) ? 8 : 90) : 1 + rnd(g, 80), 0};
-            if (!rnd(g, 25)) {
+            /* Indirect: one in 25, one in 4 of those without tasks (the
+               draws gpu_mesh_cond_ind holds back under a condition). */
+            if (!rnd(g, ts ? 25 : 4)) {
                 r.ind = g_fixed->gpu + FX_IND + rnd(g, 64) * 16u;
             }
             g_mesh_recs++;
@@ -2206,7 +2208,7 @@ static void give_up(uint32_t qi)
 typedef struct {
     uint64_t errors, nlog[2], waits[2], idle[2], mesh, batches, batched, most_pend, splits, spills,
         soft, launched[2], counted[2], over, harvested, go, ran[8], cs_rounds, ended[16], forgot,
-        given_up, hidden, copies, light1, light2;
+        given_up, hidden, copies, light1, light2, condind[3];
 } Result_;
 
 static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list, FILE *out)
@@ -2220,6 +2222,9 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     o2n_nvn_set_mesh_indexed(true);
     o2n_nvn_set_mesh_cull(seed % 3 != 0);
     o2n_nvn_set_mesh_cond(true);
+    /* gpu_mesh_cond_ind: in two seeds of three, indirect draws without tasks
+       under a condition hold their workgroups back too. */
+    o2n_nvn_set_mesh_cond_ind(seed % 3 != 1 ? O2N_MESH_BATCH_ON : O2N_MESH_BATCH_OFF);
     o2n_nvn_set_cond_wait(O2N_COND_WAIT_STORES);
     o2n_nvn_set_data_invalidate(seed & 1 ? O2N_DATA_INVALIDATE_ON : O2N_DATA_INVALIDATE_OFF);
     o2n_nvn_set_bind_cache(O2N_BIND_CACHE_ON);
@@ -2298,6 +2303,14 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     res.copies = g_depth_copies;
     res.light1 = g_light1;
     res.light2 = g_light2;
+    /* gpu_mesh_cond_ind: the draws held back, and of those still in the
+       trail, the ones the condition let go and the ones it rejected. */
+    res.condind[0] = g_mcond_ind_draws;
+    for (uint32_t d = 0; g_tt_state == 1 && d < TT_SLOTS; d++) {
+        if (g_tt_d[d].cond == TT_COND_IND) {
+            res.condind[*tt_go(d) ? 1 : 2]++;
+        }
+    }
     res.spills = g_spill_takes;
     res.soft = g_soft;
     res.cs_rounds = g_c0_ring_rounds;
@@ -2361,6 +2374,14 @@ int main(int argc, char **argv)
         printf("  %lu mesh dispatches read %lu copies of the depth\n", (unsigned long)x->hidden,
                (unsigned long)x->copies);
         printf("  %lu of them put off the light of seen vertices\n", (unsigned long)x->light1);
+        printf("  %lu indirect draws without tasks held back under a condition; in the trail %lu "
+               "let go, %lu rejected\n",
+               (unsigned long)x->condind[0], (unsigned long)x->condind[1],
+               (unsigned long)x->condind[2]);
+        if (seed % 3 != 1 && (!x->condind[1] || !x->condind[2])) {
+            printf("too few indirect draws held back by gpu_mesh_cond_ind\n");
+            fail = 1;
+        }
         if (x->light1 != x->light2 || x->light1 < 5) {
             printf("%lu light steps for %lu mesh dispatches\n", (unsigned long)x->light2,
                    (unsigned long)x->light1);

@@ -97,7 +97,8 @@ FAULTS={
         ('        *why = MB_WHY_COMPUTE;\n        return false;\n    case OP_BARRIER:\n'
          '        *why = MB_WHY_BARRIER;\n        return false;','    case OP_BARRIER:\n        return true;'),
     'a condition reported in the batch does not end it':
-        ('} else if (gate && (o->blind || rcw_need(qi, rs->rc_addr) < RCW_WHY_N)) {','} else if (false) {'),
+        ('} else if ((gate || gate_ind) &&\n                       (o->blind || rcw_need(qi, rs->rc_addr) < RCW_WHY_N)) {',
+         '} else if (false) {'),
     'a wait inside the batch hides such a condition':
         ('(o->blind || rcw_need(','(rcw_need('),
     'a draw that stores does not end it':
@@ -132,6 +133,18 @@ FAULTS={
          '            dkCmdBufBindStorageBuffers(cb, DkStage_Compute, MESH_SB_PARAM, &blpar, 1);'),
     'the notes come round inside a batch':
         ('    if (m->used + skip + size > ML_BYTES) {','    if (false) {'),
+    'no wait between a held-back room and the meshfix run that reads it (gpu_mesh_cond_ind, alone)':
+        ('                shader_inval(cb, DkBarrier_Full, 0);\n                rcw_clear(qi);\n            }\n'
+         '            /* The game\'s record {workgroups, first} to the arguments. */',
+         '            }\n            /* The game\'s record {workgroups, first} to the arguments. */'),
+    'a held-back room is pushed in the meshfix step (gpu_mesh_cond_ind, in a batch)':
+        ('                DkCmdBuf pc = mb_buf(q, MB_PUSH);\n                o2n_dkCmdBufSetRenderEnable(pc, rs->rc_mode, rs->rc_addr);\n'
+         '                dkCmdBufPushData(pc, par + 8, &room, 4);',
+         '                DkCmdBuf pc = mb_buf(q, MB_FIX);\n                o2n_dkCmdBufSetRenderEnable(pc, rs->rc_mode, rs->rc_addr);\n'
+         '                dkCmdBufPushData(pc, par + 8, &room, 4);'),
+    'a held-back room lands whatever the condition says (gpu_mesh_cond_ind, alone)':
+        ('                bool rcg = rc_begin(q);\n                dkCmdBufPushData(cb, par + 8, &room, 4);',
+         '                bool rcg = false;\n                dkCmdBufPushData(cb, par + 8, &room, 4);'),
     'the mesh ring comes round inside a batch':
         ('            } else if (q->mesh_off + size > MESH_RING) {\n                mb_close(q, MB_WHY_ROOM);',
          '            } else if (q->mesh_off + size > MESH_RING) {\n                q->mesh_off = 0;'),
