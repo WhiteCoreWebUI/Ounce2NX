@@ -2747,6 +2747,20 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### EVT210 (12-19)
+
+**Change.**
+
+- Render targets, clears and copies through an uncompressed view of a block-compressed texture
+  (the game encodes a 64x64 BC4, texture 588, by drawing 16x16 RGBA16_Uint over it) are drawn
+  through an alias of that level instead of being skipped, after a boot self-test. Whether that
+  texture is the terrain's, and whether Hyrule Field's ridged ground goes, is for this run.
+- Language row in the settings app (`language` in settings.ini, over game.ini's).
+- EVT209's charging profiles worked on the console: `handheld_charging_official at boot` with the
+  official charger (psm opens in the game process).
+
+**Result.** Not tested yet.
+
 ### EVT209 (12-19)
 
 **Change.** Charging profiles as sys-clk has them: `[handheld_charging]`, `[handheld_charging_usb]`
