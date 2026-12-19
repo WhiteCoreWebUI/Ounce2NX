@@ -138,6 +138,11 @@
       "id": "ce2cf37fe60d815e",
       "what": "WhiteCoreWebUI's b57cdf8 (his id 50ab618b54604395): an aligned raw global vector load (o2nGlobalLoad2, o2nGlobalLoad3, o2nGlobalLoad4; from size-aligned Switch 2 LDG.64/LDG.128 over page-aligned gmem entries) is one 64- or 128-bit load in handleLOAD, not two to four 32-bit ones that MemoryOpt::combineLd had to merge again. combineLd refuses indirect loads in compute programs, so compute shaders and the emulated task and mesh shaders got LDG.E.32 x4 where they now get LDG.E.128 (the gain). The change is in the converter for every stage, so vertex and pixel shaders with these loads are compiled again too",
       "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
+    },
+    {
+      "id": "f7c8162127dce762",
+      "what": "WhiteCoreWebUI's 06040cc (his id 70b55842b14915bf): Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
+      "rule": [{"glsl": "\\bo2nGlobalLoad4\\s*\\("}]
     }
   ]
 }

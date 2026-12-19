@@ -11,7 +11,7 @@ index 8a69c35..6d68afa 100644
  	'nv50_ir_print.cpp',
  	'nv50_ir_ra.cpp',
 diff --git a/mesa-imported/codegen/nv50_ir.cpp b/mesa-imported/codegen/nv50_ir.cpp
-index a7adec0..64edd0a 100644
+index a7adec0..501e074 100644
 --- a/mesa-imported/codegen/nv50_ir.cpp
 +++ b/mesa-imported/codegen/nv50_ir.cpp
 @@ -59,7 +59,7 @@ Modifier Modifier::operator*(const Modifier m) const
@@ -32,7 +32,21 @@ index a7adec0..64edd0a 100644
  {
     set(ref);
     usedAsPtr = ref.usedAsPtr;
-@@ -1177,6 +1177,10 @@ void Program::releaseValue(Value *value)
+@@ -778,6 +778,13 @@ Instruction::clone(ClonePolicy<Function>& pol, Instruction *i) const
+    for (int s = 0; srcExists(s); ++s) {
+       i->setSrc(s, pol.get(getSrc(s)));
+       i->src(s).mod = src(s).mod;
++      /* Ounce2NX change: keep the indirect sources (the same source indices in
++       * the clone) and usedAsPtr. DeadCodeElim::checkSplitLoad clones a partly
++       * dead load; without them the second half of a 128-bit raw global load
++       * lost its 64-bit address and emitLDG crashed on getIndirect(0). */
++      i->src(s).indirect[0] = src(s).indirect[0];
++      i->src(s).indirect[1] = src(s).indirect[1];
++      i->src(s).usedAsPtr = src(s).usedAsPtr;
+    }
+ 
+    i->cc = cc;
+@@ -1177,6 +1184,10 @@ void Program::releaseValue(Value *value)
  }
  
  
@@ -43,7 +57,7 @@ index a7adec0..64edd0a 100644
  } // namespace nv50_ir
  
  extern "C" {
-@@ -1207,8 +1211,62 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
+@@ -1207,8 +1218,62 @@ nv50_ir_init_prog_info(struct nv50_ir_prog_info *info)
     info->io.backFaceColor[0] = info->io.backFaceColor[1] = 0xff;
  }
  

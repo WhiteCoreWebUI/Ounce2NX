@@ -134,6 +134,37 @@ void main() {
                     _, binary = self.compile(tpl % body, 'comp', extra)
                     self.assertEqual(decode_gm107_ldg(binary, 'comp'), expected)
 
+    def test_split_raw_vector_load_keeps_its_address(self):
+        # A channel the backend finds dead (v.y & 0u: GLSL keeps it, nv50_ir's
+        # AlgebraicOpt drops it) makes DeadCodeElim::checkSplitLoad split the
+        # 128-bit load by cloning it; the clone must keep the 64-bit address
+        # (Instruction::clone dropped indirect sources: emitLDG crashed on
+        # getIndirect(0), uam SIGSEGV in Zelda's vertex shaders).
+        tpl = '''#version 460
+layout(binding = 1, std430) readonly buffer In { uvec2 a[]; };
+void main() {
+    uvec4 v = o2nGlobalLoad4(a[uint(gl_VertexID)]);
+    gl_Position = vec4(float(%s));
+}
+'''
+        cases = [
+            ('late_dead_y', 'v.x ^ (v.y & 0u) ^ v.z ^ v.w', ['64.E', '32.E', '64.E']),
+            ('late_dead_w', 'v.x ^ v.y ^ v.z ^ (v.w & 0u)', ['64.E', '64.E', '32.E']),
+            ('all', 'v.x ^ v.y ^ v.z ^ v.w', ['64.E', '128.E']),
+        ]
+        for name, expr, expected in cases:
+            with self.subTest(case=name):
+                _, binary = self.compile(tpl % expr, 'vert')
+                _, _, ctrl_sz, code_sz, _, _ = struct.unpack_from('<IIIIII', binary, 0)
+                widths = []
+                for off in range(ctrl_sz, ctrl_sz + code_sz, 8):
+                    word = struct.unpack_from('<Q', binary, off)[0]
+                    if (word >> 51) == (0xeed0 >> 3):
+                        widths.append({4: '32', 5: '64', 6: '128'}.get((word >> 48) & 7, '?')
+                                      + ('.E' if (word >> 45) & 1 else ''))
+                # The first 64.E is the address, read from the SSBO.
+                self.assertEqual(widths, expected)
+
     def test_generic_compute_ssbo_uvec4_stays_scalar(self):
         source = '''#version 460
 layout(local_size_x = 32) in;
