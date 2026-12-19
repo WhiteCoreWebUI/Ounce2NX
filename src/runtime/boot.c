@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include "o2n/arena.h"
+#include "o2n/modeplan.h"
+#include "o2n/modeprof.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/diagfile.h"
@@ -1692,6 +1694,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     uint32_t rc;
     memset(&g_b, 0, sizeof(g_b));
     err[0] = 0;
+    /* The per-mode profile of the console's mode now (o2n/modeprof.h): the
+       boot runs with those settings; base keeps the file's for the live
+       switch (o2n_modeprof_init copies both). */
+    static O2nConfig mode_cfg;
+    const O2nConfig *base_cfg = cfg;
+    uint32_t boot_mode = o2n_modeprof_boot(base_cfg, &mode_cfg);
+    cfg = &mode_cfg;
     if (!envIsNso()) {
         /* Under hbloader the heap and the NPDM belong to the host process. */
         snprintf(err, errsz, "the runtime needs the game's installed NSP (this is the NRO build)");
@@ -1712,6 +1721,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_log_set_level(cfg->log_level);
     o2n_logfile_set_mirror(hooks ? hooks->print : NULL);
     log_header(cfg, game);
+    o2n_modeprof_log_boot(base_cfg, boot_mode);
     o2n_logfile_pump();
 
     /* 1. Self-test. */
@@ -3433,15 +3443,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME, gi->mesh_thin_n);
     }
     if (gi->skip_n) {
-        /* The keys of lines whose option is off stay in. */
+        /* The keys of lines whose option is off stay in (and come back with
+           a mode profile that turns it on: o2n_modeprof_poll). */
         uint64_t skip[64];
-        uint32_t n = 0, by_opt = 0;
-        for (uint32_t i = 0; i < gi->skip_n; i++) {
-            if (!gi->skip_opt[i] || o2n_option_on(gi, cfg, gi->skip_opt[i] - 1u, NULL)) {
-                by_opt += gi->skip_opt[i] != 0;
-                skip[n++] = gi->skip[i];
-            }
-        }
+        uint32_t by_opt = 0;
+        uint32_t n = o2n_mode_skip_keys(gi, cfg, skip, &by_opt);
         if (n) {
             o2n_nvn_set_skip(skip, n);
         }
@@ -3781,6 +3787,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
+    /* Before the service thread, which polls it at each present. */
+    o2n_modeprof_init(gi, base_cfg, cfg, boot_mode);
     g_o2n_gfx.draw_timing = cfg->draw_timing || gi->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;

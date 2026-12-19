@@ -765,8 +765,10 @@ typedef struct {
        listed, else 2 + its position in the list. */
     uint16_t bisect;
     /* gpu_skip (nvn_dk.c skip_shader): 0 not looked up yet, 1 not listed,
-       2 listed. */
+       2 listed; the answer holds while skip_gen is the list's generation
+       (the per-mode profiles change the list while the game runs). */
     uint8_t skip;
+    uint16_t skip_gen;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;

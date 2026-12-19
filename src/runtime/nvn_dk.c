@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "nvn_priv.h"
+#include "o2n/modeprof.h"
 #include "o2n/rpace.h"
 #include "o2n/arena.h"
 #include "o2n/boot.h"
@@ -2897,6 +2898,9 @@ static uint32_t g_skip_n, g_skip_logged;
 static uint64_t g_skip_left_out, g_skip_draws_left_out; /* dispatches, draws */
 static uint64_t g_skip_mesh_left_out; /* mesh draws (EVT183) */
 static bool g_skip_last; /* draw_ready refused the draw for gpu_skip */
+/* Bumped at each change of the list: a shader's answer (NvnShader skip)
+   holds while its skip_gen is this. */
+static uint16_t g_skip_gen;
 void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n)
 {
     if (n > O2N_SKIP_MAX) {
@@ -2904,11 +2908,13 @@ void o2n_nvn_set_skip(const uint64_t *keys, uint32_t n)
     }
     memcpy(g_skip_keys, keys, n * sizeof(keys[0]));
     g_skip_n = n;
+    g_skip_gen++;
 }
 
 static bool skip_shader(NvnShader *s)
 {
-    if (!s->skip) {
+    if (!s->skip || s->skip_gen != g_skip_gen) {
+        s->skip_gen = g_skip_gen;
         s->skip = 1;
         for (uint32_t i = 0; i < g_skip_n; i++) {
             if (g_skip_keys[i] == s->key) {
@@ -30323,6 +30329,8 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     w->presents++;
     g_shown_gen++;
     bisect_tick(w->presents);
+    /* A dock change: the mode profile's live settings, between frames. */
+    o2n_modeprof_poll();
     g_sc_nimg = w->nimg;
     fp_present(qslot);
     ts_poll();

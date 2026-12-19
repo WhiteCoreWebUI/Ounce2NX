@@ -6991,17 +6991,72 @@ uint64_t o2n_nvn_live_addr(void)
     return (uint64_t)(uintptr_t)&g_live_word;
 }
 
+static uint32_t g_live_sw, g_live_sh;
+
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
                         uint32_t sh, bool dynamic)
 {
+    g_live_sw = sw;
+    g_live_sh = sh;
     o2n_live_init(&g_live, rw, rh, dynamic ? fw : rw, dynamic ? fh : rh, sw, sh);
     __atomic_store_n(&g_live_word, o2n_live_size(&g_live), __ATOMIC_RELEASE);
     __atomic_store_n(&g_live_on, g_live.steps ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
+/* A new render size and floor for the live scene size (the per-mode
+   profiles): written by one thread at a time (the service thread) under a
+   sequence count, odd while it writes; the presenting game thread, which
+   alone moves g_live, takes it at its next present (live_retarget_take). */
+static struct {
+    uint32_t seq;
+    uint32_t rw, rh, fw, fh, dyn;
+} g_live_req;
+
+void o2n_nvn_live_retarget(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, bool dynamic)
+{
+    uint32_t q = __atomic_load_n(&g_live_req.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.seq, q + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_live_req.rw, rw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.rh, rh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.fw, fw, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.fh, fh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.dyn, dynamic ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_live_req.seq, q + 2u, __ATOMIC_RELEASE);
+}
+
+/* The presenting game thread: a retarget not taken yet starts the live
+   size again from the new render size. */
+static void live_retarget_take(void)
+{
+    static uint32_t taken;
+    uint32_t q = __atomic_load_n(&g_live_req.seq, __ATOMIC_ACQUIRE);
+    if (q == taken || (q & 1u)) {
+        return;
+    }
+    uint32_t rw = __atomic_load_n(&g_live_req.rw, __ATOMIC_RELAXED);
+    uint32_t rh = __atomic_load_n(&g_live_req.rh, __ATOMIC_RELAXED);
+    uint32_t fw = __atomic_load_n(&g_live_req.fw, __ATOMIC_RELAXED);
+    uint32_t fh = __atomic_load_n(&g_live_req.fh, __ATOMIC_RELAXED);
+    bool dyn = __atomic_load_n(&g_live_req.dyn, __ATOMIC_RELAXED) != 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_live_req.seq, __ATOMIC_RELAXED) != q) {
+        return; /* written meanwhile: the next present takes it */
+    }
+    taken = q;
+    o2n_live_init(&g_live, rw, rh, dyn ? fw : rw, dyn ? fh : rh, g_live_sw, g_live_sh);
+    uint64_t sz = o2n_live_size(&g_live);
+    __atomic_store_n(&g_live_word, sz, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_live_on, g_live.steps ? 1u : 0u, __ATOMIC_RELEASE);
+    O2N_INFO("NVN: live scene size: %ux%u now, %s (mode profile)", (unsigned)(sz & 0xFFFFFFFFu),
+             (unsigned)(sz >> 32),
+             g_live.steps ? "dynamic resolution moves it to the new floor" : "fixed");
+}
+
 /* The presenting game thread, at each present. */
 static void live_step(void)
 {
+    live_retarget_take();
     if (!__atomic_load_n(&g_live_on, __ATOMIC_ACQUIRE)) {
         return;
     }
@@ -7301,7 +7356,10 @@ bool nvn_ft_active(void)
 static void present_limit(int32_t interval)
 {
     static O2nFpsLimit lim;
-    uint32_t fps = g_o2n_gfx.fps_limit;
+    static uint32_t lim_fps;
+    /* The per-mode profiles change the limit while the game runs
+       (src/runtime/modeprof.c, from the service thread). */
+    uint32_t fps = __atomic_load_n(&g_o2n_gfx.fps_limit, __ATOMIC_RELAXED);
     if (!fps || ((g_pg_on || g_fs_on) && __atomic_exchange_n(&g_pg_seen, 0u, __ATOMIC_ACQ_REL))) {
         return;
     }
@@ -7309,9 +7367,11 @@ static void present_limit(int32_t interval)
         __atomic_load_n(&g_nvn_post.on, __ATOMIC_ACQUIRE)) {
         return;
     }
-    if (!lim.interval) {
+    if (fps != lim_fps) {
         lim.interval = armGetSystemTickFreq() / fps;
+        lim.next = 0;
         O2N_INFO("NVN: frames limited to %u a second (fps_limit)", fps);
+        lim_fps = fps;
     }
     uint64_t wait = o2n_fps_limit_wait(&lim, armGetSystemTick());
     if (wait) {

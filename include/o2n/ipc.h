@@ -303,6 +303,13 @@ void o2n_ipc_log_busiest(void);
    before the game asked. The game asks again when am tells it the mode
    changed. */
 int o2n_ipc_operation_mode(void);
+/* The console's real operation mode: 0 handheld, 1 docked, -1 unknown. From
+   am's GetOperationMode answers to the game before console_mode or
+   game_mode rewrite them (the game asks again after am's "operation mode
+   changed" message), and until the first one the mode boot seeds. Any
+   thread. */
+int o2n_ipc_real_operation_mode(void);
+void o2n_ipc_seed_real_operation_mode(int mode);
 /* game_mode = handheld (o2n/config.h): the game reads handheld in both am
    answers; o2n_ipc_operation_mode still gives the console's mode. Boot,
    before the game starts. */

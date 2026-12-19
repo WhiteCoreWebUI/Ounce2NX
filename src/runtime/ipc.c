@@ -1638,6 +1638,34 @@ int o2n_ipc_operation_mode(void)
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
 }
 
+/* The console's own operation mode (am's GetOperationMode answer before
+   console_mode or game_mode rewrite it): the per-mode profiles follow it
+   (src/runtime/modeprof.c). Boot seeds it from the launcher's applet. */
+static int g_real_op_mode = -1;
+
+int o2n_ipc_real_operation_mode(void)
+{
+    return __atomic_load_n(&g_real_op_mode, __ATOMIC_ACQUIRE);
+}
+
+void o2n_ipc_seed_real_operation_mode(int mode)
+{
+    __atomic_store_n(&g_real_op_mode, mode, __ATOMIC_RELEASE);
+}
+
+/* GetOperationMode's answer as am gave it, before anything rewrites it. */
+static void am_note_real(const O2nIpcCall *c, const O2nIpcMsg *resp)
+{
+    if (c->iface != O2N_IF_AM_COMMON_STATE || c->local || !c->req.cmif || c->req.control ||
+        c->req.cmd != 5 || !resp || resp->result || !resp->payload || resp->payload_size < 1) {
+        return;
+    }
+    int v = resp->payload[0];
+    if (v == 0 || v == 1) {
+        __atomic_store_n(&g_real_op_mode, v, __ATOMIC_RELEASE);
+    }
+}
+
 void o2n_ipc_set_console_mode(int mode)
 {
     if (mode != O2N_CONSOLE_HANDHELD && mode != O2N_CONSOLE_DOCKED) {
@@ -3362,6 +3390,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
 
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
+        /* The console's own mode, for the per-mode profiles: before
+           am_force_mode rewrites it. */
+        am_note_real(c, have_resp ? &resp : NULL);
         /* game_mode = handheld (game.ini, the fork's key) wins over the
            settings' console_mode: with it the console's own answers reach
            am_note (o2n_ipc_operation_mode stays the console's mode) and

@@ -300,6 +300,10 @@ void o2n_nvn_scene_gpu_time(uint64_t *reg);
 uint64_t o2n_nvn_live_addr(void);
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
                         uint32_t sh, bool dynamic);
+/* While the game runs (the per-mode profiles, one thread at a time): a new
+   render size and floor for the live scene size, taken by the presenting
+   game thread at its next present (the steps stay the setup's). */
+void o2n_nvn_live_retarget(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, bool dynamic);
 
 /* nvn_discard_pool (o2n/config.h): the pool slot whose textures that are not
    render targets are discarded, 0 for none. Boot, before the game. */
@@ -463,7 +467,10 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
 /* gpu_skip: draws and compute dispatches that use one of these shaders are
-   left out (a diagnostic). Boot, before the first draw. */
+   left out (a diagnostic, or an option's effect). Boot, before the first
+   draw, or the graphics service thread between frames (the per-mode
+   profiles, src/runtime/modeprof.c): the replay that reads the list runs
+   on that thread. */
 #define O2N_SKIP_MAX 64u
 /* Waits up to ms while the replay thread writes a GPU fault report, so a
    game that stops on the failed GPU work does not cut it off. */
