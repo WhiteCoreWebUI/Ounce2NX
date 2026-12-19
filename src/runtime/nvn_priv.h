@@ -456,9 +456,10 @@ typedef struct NvnRange {
        (gfx_service.c). pinned: a buffer or game address was given in it, so
        it stays with its pool; dying: queued to go (lookups pass over it
        until a texture over it brings it back); ticket: its latest queue
-       entry's, so an older entry from before it came back passes over it. */
+       entry's, so an older entry from before it came back passes over it;
+       stuck: it could not go (nvn_dk.c fine_free) and stays with its pool. */
     uint32_t texrefs, ticket;
-    bool pinned, dying;
+    bool pinned, dying, stuck;
     struct NvnRange *next, *prev;
 } NvnRange;
 
@@ -1505,6 +1506,9 @@ struct NvnXImg;
 struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, uint64_t size,
                                     uint32_t flags);
 void o2n_nvn_ximg_destroy(struct NvnXImg *x);
+/* Block mb's destroy leaves its memory's CPU attribute as it is (nvn_vpool.c);
+   false if its nvmap object could not be checked. */
+bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
 const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *off, bool near);
 /* Logs the page kind changes in depth mappings over GPU address addr's
    page, newest first (the GPU fault report). */

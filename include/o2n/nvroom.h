@@ -18,14 +18,30 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Free bytes under which: textures share their window's block instead of
-   a block of their own each (LOW); no new nvmap handle or GPU mapping is
-   made (FLOOR); the game stops, as the Switch 1 SDK stops a game out of
-   that memory, since something the runtime does not gate is using it up
-   (STOP). The lowest free of EVT210c, which ran on, was 4.2 MiB. */
+/* Free bytes under which: textures with levels left out share their
+   window's block instead of a block of their own (LOW); no new nvmap handle
+   or GPU mapping is made for a texture (TEX_FLOOR); none for pools, buffers
+   and the rest (FLOOR); the game stops, as the Switch 1 SDK stops a game out
+   of that memory, since something the runtime does not gate is using it up
+   (STOP). The runtime's own blocks the graphics service cannot go on without
+   (a queue's command ring and its spill slices) are refused only there.
+   The lowest free of EVT210c, which ran on, was 4.2 MiB. EVT214 hung in the
+   Spirit Temple's loading: the floor refused a spill slice of queue 2's
+   command ring, so the service thread waited for queue 2's GPU, which
+   waited for an event queue 1 would set in work the game could not send
+   (its thread waited for the service). Textures are refused first now, so
+   about 1000 handles stay for the pools a scene makes. */
 #define O2N_NV_LOW_BYTES (6u << 20)
+#define O2N_NV_TEX_FLOOR_BYTES (9u << 19)
 #define O2N_NV_FLOOR_BYTES (3u << 20)
 #define O2N_NV_STOP_BYTES (1u << 20)
+
+/* What a new handle or mapping is for (o2n_nv_room_level). */
+enum {
+    O2N_NV_FOR_ANY,     /* pools, buffers, virtual pools, the runtime's other blocks */
+    O2N_NV_FOR_TEXTURE, /* a texture's block or image mappings */
+    O2N_NV_FOR_SERVICE, /* what the graphics service cannot go on without */
+};
 
 enum {
     O2N_NV_ROOM_OK,
@@ -34,9 +50,18 @@ enum {
     O2N_NV_ROOM_STOP,
 };
 
-/* What free bytes of that memory allow; known false (GetStatus failed, or
-   nvdrv is not up yet): OK. */
-static inline int o2n_nv_room_level(bool known, uint64_t free_bytes)
+/* The free bytes under which a handle or mapping for that is refused. */
+static inline uint64_t o2n_nv_floor(int what)
+{
+    return what == O2N_NV_FOR_TEXTURE ? O2N_NV_TEX_FLOOR_BYTES
+           : what == O2N_NV_FOR_SERVICE ? O2N_NV_STOP_BYTES
+                                        : O2N_NV_FLOOR_BYTES;
+}
+
+/* What free bytes of that memory allow for a handle or mapping for what
+   (O2N_NV_FOR_*); known false (GetStatus failed, or nvdrv is not up yet):
+   OK. */
+static inline int o2n_nv_room_level(bool known, uint64_t free_bytes, int what)
 {
     if (!known) {
         return O2N_NV_ROOM_OK;
@@ -44,7 +69,7 @@ static inline int o2n_nv_room_level(bool known, uint64_t free_bytes)
     if (free_bytes < O2N_NV_STOP_BYTES) {
         return O2N_NV_ROOM_STOP;
     }
-    if (free_bytes < O2N_NV_FLOOR_BYTES) {
+    if (free_bytes < o2n_nv_floor(what)) {
         return O2N_NV_ROOM_REFUSE;
     }
     return free_bytes < O2N_NV_LOW_BYTES ? O2N_NV_ROOM_LOW : O2N_NV_ROOM_OK;
@@ -90,4 +115,37 @@ static inline bool o2n_fineq_pop_aged(O2nFineQ *q, uint32_t now, uint32_t age, O
     q->head = (q->head + 1) % O2N_FINEQ_MAX;
     q->n--;
     return true;
+}
+
+/* The parts of [lo, hi) that none of the n spans [s[i][0], s[i][1]) cover,
+   in order, each passed to fn; returns how many. The spans may overlap
+   each other and reach outside [lo, hi). nvn_dk.c fine_free: when a
+   CPU-uncached texture block goes, only its memory no other block maps is
+   made cached again (libnx's nvMapClose would do all of it). */
+static inline uint32_t o2n_span_gaps(uint64_t lo, uint64_t hi, const uint64_t (*s)[2], uint32_t n,
+                                     void (*fn)(void *ctx, uint64_t lo, uint64_t hi), void *ctx)
+{
+    uint32_t gaps = 0;
+    uint64_t at = lo;
+    while (at < hi) {
+        /* A span over at moves it to that span's end; else the gap runs to
+           the next span's start. */
+        uint64_t next = hi;
+        bool covered = false;
+        for (uint32_t i = 0; i < n && !covered; i++) {
+            if (s[i][0] <= at && at < s[i][1]) {
+                covered = true;
+                at = s[i][1] < hi ? s[i][1] : hi;
+            } else if (s[i][0] > at && s[i][0] < next) {
+                next = s[i][0];
+            }
+        }
+        if (covered) {
+            continue;
+        }
+        fn(ctx, at, next);
+        gaps++;
+        at = next;
+    }
+    return gaps;
 }

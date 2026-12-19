@@ -22,6 +22,21 @@ typedef struct {
 
 static unsigned g_ticket;
 
+typedef struct {
+    uint64_t (*v)[2];
+    unsigned n;
+} GapLog;
+
+static void gap_note(void *ctx, uint64_t lo, uint64_t hi)
+{
+    GapLog *g = ctx;
+    if (g->n < 8) {
+        g->v[g->n][0] = lo;
+        g->v[g->n][1] = hi;
+    }
+    g->n++;
+}
+
 /* nvn_dk.c fine_unref, after the count went down. */
 static int unref(O2nFineQ *q, Block *b, unsigned now)
 {
@@ -55,21 +70,61 @@ static void reap(O2nFineQ *q, unsigned now, unsigned age)
 
 int main(void)
 {
-    /* Levels. */
-    CHECK(o2n_nv_room_level(false, 0) == O2N_NV_ROOM_OK);
-    CHECK(o2n_nv_room_level(true, 24u << 20) == O2N_NV_ROOM_OK);
-    CHECK(o2n_nv_room_level(true, O2N_NV_LOW_BYTES) == O2N_NV_ROOM_OK);
-    CHECK(o2n_nv_room_level(true, O2N_NV_LOW_BYTES - 1) == O2N_NV_ROOM_LOW);
-    CHECK(o2n_nv_room_level(true, O2N_NV_FLOOR_BYTES) == O2N_NV_ROOM_LOW);
-    CHECK(o2n_nv_room_level(true, O2N_NV_FLOOR_BYTES - 1) == O2N_NV_ROOM_REFUSE);
-    CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES) == O2N_NV_ROOM_REFUSE);
-    CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES - 1) == O2N_NV_ROOM_STOP);
-    CHECK(o2n_nv_room_level(true, 0) == O2N_NV_ROOM_STOP);
-    /* EVT213's last reading before the failures (85 KiB) stops; EVT210c's
-       lowest (4308 KiB) only shares windows. */
-    CHECK(o2n_nv_room_level(true, 85u << 10) == O2N_NV_ROOM_STOP);
-    CHECK(o2n_nv_room_level(true, 4308u << 10) == O2N_NV_ROOM_LOW);
-    CHECK(O2N_NV_STOP_BYTES < O2N_NV_FLOOR_BYTES && O2N_NV_FLOOR_BYTES < O2N_NV_LOW_BYTES);
+    /* Levels, for anything (pools, buffers) and for textures; the service's
+       own blocks are refused only where the game stops. */
+    for (int tex = O2N_NV_FOR_ANY; tex <= O2N_NV_FOR_TEXTURE; tex++) {
+        const uint64_t floor = o2n_nv_floor(tex);
+        CHECK(floor == (tex == O2N_NV_FOR_TEXTURE ? O2N_NV_TEX_FLOOR_BYTES : O2N_NV_FLOOR_BYTES));
+        CHECK(o2n_nv_room_level(false, 0, tex) == O2N_NV_ROOM_OK);
+        CHECK(o2n_nv_room_level(true, 24u << 20, tex) == O2N_NV_ROOM_OK);
+        CHECK(o2n_nv_room_level(true, O2N_NV_LOW_BYTES, tex) == O2N_NV_ROOM_OK);
+        CHECK(o2n_nv_room_level(true, O2N_NV_LOW_BYTES - 1, tex) == O2N_NV_ROOM_LOW);
+        CHECK(o2n_nv_room_level(true, floor, tex) == O2N_NV_ROOM_LOW);
+        CHECK(o2n_nv_room_level(true, floor - 1, tex) == O2N_NV_ROOM_REFUSE);
+        CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES, tex) == O2N_NV_ROOM_REFUSE);
+        CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES - 1, tex) == O2N_NV_ROOM_STOP);
+        CHECK(o2n_nv_room_level(true, 0, tex) == O2N_NV_ROOM_STOP);
+        /* EVT213's last reading before the failures (85 KiB) stops. */
+        CHECK(o2n_nv_room_level(true, 85u << 10, tex) == O2N_NV_ROOM_STOP);
+    }
+    /* EVT214 refused at 3071 KiB: textures are refused from 4.5 MiB, so
+       pools keep 1.5 MiB; EVT210c's lowest (4308 KiB) refuses textures
+       only. */
+    CHECK(o2n_nv_room_level(true, 3071u << 10, O2N_NV_FOR_ANY) == O2N_NV_ROOM_REFUSE);
+    CHECK(o2n_nv_room_level(true, 4308u << 10, O2N_NV_FOR_ANY) == O2N_NV_ROOM_LOW);
+    CHECK(o2n_nv_room_level(true, 4308u << 10, O2N_NV_FOR_TEXTURE) == O2N_NV_ROOM_REFUSE);
+    /* A spill slice of a command ring at EVT214's 3071 KiB: made. */
+    CHECK(o2n_nv_room_level(true, 3071u << 10, O2N_NV_FOR_SERVICE) == O2N_NV_ROOM_LOW);
+    CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES, O2N_NV_FOR_SERVICE) == O2N_NV_ROOM_LOW);
+    CHECK(o2n_nv_room_level(true, O2N_NV_STOP_BYTES - 1, O2N_NV_FOR_SERVICE) == O2N_NV_ROOM_STOP);
+    CHECK(o2n_nv_room_level(false, 0, O2N_NV_FOR_SERVICE) == O2N_NV_ROOM_OK);
+    CHECK(O2N_NV_STOP_BYTES < O2N_NV_FLOOR_BYTES && O2N_NV_FLOOR_BYTES < O2N_NV_TEX_FLOOR_BYTES &&
+          O2N_NV_TEX_FLOOR_BYTES < O2N_NV_LOW_BYTES);
+
+    /* Gaps: the parts of a block no other block covers. */
+    {
+        uint64_t got[8][2];
+        GapLog g = {got, 0};
+        const uint64_t none[1][2] = {{0, 0}};
+        CHECK(o2n_span_gaps(0x10000, 0x30000, none, 0, gap_note, &g) == 1);
+        CHECK(got[0][0] == 0x10000 && got[0][1] == 0x30000);
+        /* A window over all of it: nothing. */
+        const uint64_t win[1][2] = {{0, 0x200000}};
+        g.n = 0;
+        CHECK(o2n_span_gaps(0x10000, 0x30000, win, 1, gap_note, &g) == 0 && g.n == 0);
+        /* Spans out of order, overlapping, one outside, one over the start
+           and one over the end: [0x20000, 0x28000) and [0x50000, 0x60000)
+           stay. */
+        const uint64_t mix[5][2] = {{0x60000, 0x90000}, {0x28000, 0x40000}, {0x0, 0x20000},
+                                    {0x30000, 0x50000}, {0x100000, 0x110000}};
+        g.n = 0;
+        CHECK(o2n_span_gaps(0x10000, 0x70000, mix, 5, gap_note, &g) == 2);
+        CHECK(got[0][0] == 0x20000 && got[0][1] == 0x28000);
+        CHECK(got[1][0] == 0x50000 && got[1][1] == 0x60000);
+        /* Empty block. */
+        g.n = 0;
+        CHECK(o2n_span_gaps(0x10000, 0x10000, mix, 5, gap_note, &g) == 0);
+    }
 
     O2nFineQ *q = calloc(1, sizeof(*q));
     CHECK(q);

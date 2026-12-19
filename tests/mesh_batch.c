@@ -126,6 +126,14 @@ void dkMemBlockMakerDefaults(DkMemBlockMaker *m, DkDevice d, uint32_t size)
     *m = (DkMemBlockMaker){d, size, 0, NULL};
 }
 
+/* What the next nvmap handles are for (gfx_service.c): not modelled. */
+#include "o2n/nvroom.h"
+int o2n_nv_for(int what)
+{
+    (void)what;
+    return O2N_NV_FOR_ANY;
+}
+
 static DkMemBlock memblock_create(const DkMemBlockMaker *m)
 {
     if (g_nblock == BLOCKS) {

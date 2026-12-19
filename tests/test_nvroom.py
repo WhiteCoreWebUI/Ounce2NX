@@ -52,10 +52,29 @@ class NvRoom(unittest.TestCase):
         init = body(dk, 'static uint32_t tex_init(NvnCall *c)\n{')
         self.assertIn('e->texrefs++;', init)
         self.assertIn('h->frange_gen = g_range_gen[h->pool - 1];', init)
-        free_ = body(dk, 'static void fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)\n{')
+        free_ = body(dk, 'static bool fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)\n{')
         for step in ('o2n_nvn_gpu_span_remove(', 'o2n_nvn_ximg_destroy(e->ximg)',
                      'dkMemBlockDestroy(e->mb)', 'free(e)'):
             self.assertIn(step, free_)
+        # A CPU-uncached block: libnx is told to leave the attribute alone
+        # before the destroy, and only the uncovered parts are made cached.
+        self.assertLess(free_.index('o2n_nvn_block_keep_attr('), free_.index('dkMemBlockDestroy(e->mb)'))
+        self.assertLess(free_.index('dkMemBlockDestroy(e->mb)'), free_.index('o2n_span_gaps('))
+        # Only textures with levels left out get a block of their own.
+        self.assertIn('range_get_tex(h->pool, ioff, isize, lead != 0)', init)
+        tex = body(dk, 'static NvnRange *range_get_tex(')
+        self.assertIn('bool fine = cut &&', tex)
+        self.assertLess(tex.index('o2n_nv_for(O2N_NV_FOR_TEXTURE)'), tex.index('range_make('))
+        # A command ring's spill slice is the graphics service's own: refused
+        # last (EVT214 hung when the floor refused one).
+        spill = body(dk, 'static bool spill_take(QueueRing *r, DkMemBlock *mem, uint32_t *off)\n{')
+        self.assertLess(spill.index('o2n_nv_for(O2N_NV_FOR_SERVICE)'),
+                        spill.index('memblock_create(&mm)'))
+        # Every o2n_nv_for that changes it is set back.
+        for src in (dk,):
+            sets = re.findall(r'o2n_nv_for\(O2N_NV_FOR_\w+\)', src)
+            backs = re.findall(r'o2n_nv_for\((?:nv_)?was\)', src)
+            self.assertEqual(len(sets), len(backs))
 
 
 if __name__ == '__main__':

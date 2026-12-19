@@ -505,49 +505,80 @@ static void nv_peak(uint32_t *peak, uint32_t n)
     }
 }
 
+/* The thread that set what its next handles and mappings are for
+   (o2n_nv_for), and that; 0: none (O2N_NV_FOR_ANY). */
+static Handle g_nv_for_thread;
+static int g_nv_for_what;
+static uint32_t g_nv_refused_tex;
+
+int o2n_nv_for(int what)
+{
+    const Handle me = threadGetCurHandle();
+    const int was = __atomic_load_n(&g_nv_for_thread, __ATOMIC_RELAXED) == me ? g_nv_for_what
+                                                                              : O2N_NV_FOR_ANY;
+    g_nv_for_what = what;
+    __atomic_store_n(&g_nv_for_thread, what == O2N_NV_FOR_ANY ? 0 : me, __ATOMIC_RELEASE);
+    return was;
+}
+
+static int nv_for_now(void)
+{
+    Handle h = __atomic_load_n(&g_nv_for_thread, __ATOMIC_ACQUIRE);
+    return h && h == threadGetCurHandle() ? g_nv_for_what : O2N_NV_FOR_ANY;
+}
+
 /* GetStatus now: the free bytes (word 0; word 1 is the least so far), kept
    for o2n_nv_room_low. */
-static int nv_level_read(void)
+static int nv_level_read(int what)
 {
     uint32_t sz[4], err;
     if (o2n_nv_status(sz, &err) != 0) {
         return O2N_NV_ROOM_OK;
     }
     __atomic_store_n(&g_nv_free, (uint64_t)sz[0], __ATOMIC_RELAXED);
-    return o2n_nv_room_level(true, sz[0]);
+    return o2n_nv_room_level(true, sz[0], what);
 }
 
-static int nv_level_last(void)
+static int nv_level_last(int what)
 {
     uint64_t f = __atomic_load_n(&g_nv_free, __ATOMIC_RELAXED);
-    return o2n_nv_room_level(f != UINT64_MAX, f);
+    return o2n_nv_room_level(f != UINT64_MAX, f, what);
 }
 
 bool o2n_nv_room_low(void)
 {
-    return nv_level_last() >= O2N_NV_ROOM_LOW;
+    return nv_level_last(O2N_NV_FOR_ANY) >= O2N_NV_ROOM_LOW;
 }
 
 static void nv_stop_low(const char *what);
 
 /* Whether a new handle (read: GetStatus now) or mapping may be made. */
-static bool nv_room(bool read, const char *what)
+static bool nv_room(bool read, const char *why)
 {
-    int lv = read ? nv_level_read() : nv_level_last();
+    const int what = nv_for_now();
+    const bool tex = what == O2N_NV_FOR_TEXTURE;
+    int lv = read ? nv_level_read(what) : nv_level_last(what);
     if (lv < O2N_NV_ROOM_REFUSE) {
         return true;
     }
     uint32_t n = __atomic_add_fetch(&g_nv_refused, 1, __ATOMIC_RELAXED);
+    if (tex) {
+        __atomic_add_fetch(&g_nv_refused_tex, 1, __ATOMIC_RELAXED);
+    }
     if (n <= 4 || !(n & (n - 1))) {
-        O2N_ERR("gfx: %s refused: the GPU driver's memory for this process has %lu KiB free, "
-                "under the %u KiB kept so it never runs out (%u nvmap handles and %u GPU "
-                "mappings live; %u refused so far); what needs it is not drawn",
-                what, (unsigned long)(__atomic_load_n(&g_nv_free, __ATOMIC_RELAXED) >> 10),
-                O2N_NV_FLOOR_BYTES >> 10, __atomic_load_n(&g_nv_handles, __ATOMIC_RELAXED),
-                __atomic_load_n(&g_nv_maps, __ATOMIC_RELAXED), n);
+        O2N_ERR("gfx: %s%s refused: the GPU driver's memory for this process has %lu KiB free, "
+                "under the %lu KiB kept so it never runs out (%u nvmap handles and %u GPU "
+                "mappings live; %u refused so far, %u of them for textures); what needs it is "
+                "not drawn",
+                why, tex ? " for a texture" : what == O2N_NV_FOR_SERVICE ? " for the service" : "",
+                (unsigned long)(__atomic_load_n(&g_nv_free, __ATOMIC_RELAXED) >> 10),
+                (unsigned long)(o2n_nv_floor(what) >> 10),
+                __atomic_load_n(&g_nv_handles, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_nv_maps, __ATOMIC_RELAXED), n,
+                __atomic_load_n(&g_nv_refused_tex, __ATOMIC_RELAXED));
     }
     if (lv == O2N_NV_ROOM_STOP) {
-        nv_stop_low(what);
+        nv_stop_low(why);
     }
     return false;
 }
@@ -620,14 +651,17 @@ void o2n_nv_status_text(char *buf, size_t cap)
     __atomic_store_n(&g_nv_free, (uint64_t)sz[0], __ATOMIC_RELAXED);
     snprintf(buf, cap,
              "%u MiB, GetStatus %u/%u/%u/%u KiB%s; %u nvmap handles live (peak %u), %u GPU "
-             "mappings live (peak %u), %u refused under %u KiB free",
+             "mappings live (peak %u), %u refused (%u for textures, under %u KiB free; others "
+             "under %u)",
              __nx_nv_transfermem_size >> 20, sz[0] >> 10, sz[1] >> 10, sz[2] >> 10, sz[3] >> 10,
              err == O2N_NV_OUT_OF_MEMORY ? ", OUT OF MEMORY (0x1000)" : "",
              __atomic_load_n(&g_nv_handles, __ATOMIC_RELAXED),
              __atomic_load_n(&g_nv_handles_peak, __ATOMIC_RELAXED),
              __atomic_load_n(&g_nv_maps, __ATOMIC_RELAXED),
              __atomic_load_n(&g_nv_maps_peak, __ATOMIC_RELAXED),
-             __atomic_load_n(&g_nv_refused, __ATOMIC_RELAXED), O2N_NV_FLOOR_BYTES >> 10);
+             __atomic_load_n(&g_nv_refused, __ATOMIC_RELAXED),
+             __atomic_load_n(&g_nv_refused_tex, __ATOMIC_RELAXED), O2N_NV_TEX_FLOOR_BYTES >> 10,
+             O2N_NV_FLOOR_BYTES >> 10);
 }
 
 static int g_nv_stopped;

@@ -618,6 +618,11 @@ bool o2n_nv_out_of_memory(const char *what);
    last GetStatus (o2n/nvroom.h O2N_NV_LOW_BYTES or less free): make fewer
    nvmap handles (textures share their window's block). Any thread. */
 bool o2n_nv_room_low(void);
+/* What the calling thread's next nvmap handles and GPU mappings are for
+   (o2n/nvroom.h O2N_NV_FOR_*: a texture's are refused first, the graphics
+   service's own last); returns what it was, for the caller to set back.
+   One thread at a time (the graphics service). */
+int o2n_nv_for(int what);
 /* True while a caller holds the service mailbox, queued NVN work has not
    all run (a request now would wait for it), or the service is stuck; *op
    is the last operation posted. Any thread. */
