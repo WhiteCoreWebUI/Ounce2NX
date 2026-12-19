@@ -149,6 +149,19 @@ These rows of the settings app keep the game's own way by default:
   It is too fast at 60 fps: use it with `fps_limit = 30`.
 - Texture memory: 1024, 768 or 512 MiB for the game's texture heap instead of
   2400. Not tested on a console yet.
+- Resolution floor: the lowest size the game's own dynamic resolution may
+  pick, 512x288 or 640x360 instead of 427x240, or a fixed 720x405 or 960x540
+  (sizes for the 3D's largest size of 960x540 that `patches/50-output-720p.ini`
+  sets). On battery the game sat at 427x240 in nearly every frame of EVT206 and
+  EVT207. The runtime's `render` and `dynamic` settings do not reach Zelda's
+  scene (the profile has no `scene_size` lines); this row works on the game's
+  controller (`patches/55-resolution-floor.ini`). Zelda's GPU time follows
+  the pixels little (EVT198), so a higher floor should cost less than it
+  would in other games. Not tested on a console yet.
+- Fog density: the volumetric fog's near and far density at 75, 50 or 25 %
+  (BakedMountain92, issue #11: too heavy in handheld). The light, colours and
+  scattering stay the game's (`asm/88-fog-density.s`). Not tested on a console
+  yet. Volumetric fog Off still leaves the whole fog out.
 
 The patches in `patches/` are for this update only, and `profile.ini` pins
 all four modules' build IDs. The profile's title ID is not the original

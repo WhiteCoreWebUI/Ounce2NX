@@ -2706,6 +2706,47 @@ the runtime's list of 4096 (`dropped (list full)`); at `texture_size = 512`, 110
 
 **Result.** Not tested yet.
 
+### Resolution floor and Fog density rows (12-19, no run yet)
+
+**Before.** The runtime's scene size lines of EVT206 and EVT207 (handheld, on battery) gave
+427x240 in nearly every frame, 720x405 in a few at the start: the game's dynamic resolution sat at
+its floor. The runtime's own render size and dynamic resolution do nothing for Zelda, whose
+profile has no `scene_size` sites. BakedMountain92 asked for fog density presets in fork issue
+#11 (the fog too heavy in handheld; the row had only On and Off).
+
+**What the game does.** Its dynamic resolution is RomFS data read by a controller in main. In
+`System/GameGraphics/ModelSceneExtensionParam/Default` (Pack/Bootup), `DynamicResolutionParam`
+has two palettes of levels (ResolutionReduceScale by Priority), chosen by `ResolutionParam`'s
+ResolutionLevelPaletteType: 0.75, 0.71112, 0.66667, 0.62223, 0.58334, 0.53334, 0.5 and 0.4445
+for the 1920x1080 base (LoadThreshold 108, ReduceCounterMax 3, IncreaseCounterMax 30), on down
+to 0.37223 and 0.33334 for 2560x1440 (95, 2, 30). The share applies to the 3D's largest size
+(960x540 since EVT198): 720x405 to 427x240, as logged. main+0x31c3b30 loads the palette into a
+list of at most 16 levels when the mode changes and at start; each frame main+0x8065e0 estimates
+the GPU cost of each level and picks the largest share that fits under the budget, else the last
+level. On a Switch 1 that is always the last. Scene sites would not fit: the runtime's dynamic
+resolution needs a live scene size, a floor built in code or a frame budget in code, and Zelda
+has its floor and budget in data. So the row is plain patches on the controller.
+
+The fog's two layers are filled each frame by main+0x3ba300 from the environment's blended
+parameters (getter main+0x3ba5b0, ids from the game's list: 32 VolumeFog_NearDensity, 35
+VolumeFog_FarDensity, 123 VolumeFog_DensityScale). The palettes set them, VFDensityScale1/2 from
+0.1 to 2.0 in some places. Where the GPU reads them was not traced.
+
+**Change.** Two rows, game's choice by default:
+
+- Resolution floor (`patches/55-resolution-floor.ini`): the controller loads only the first 6, 3
+  or 1 levels (the list's capacity at main+0x31c3cc0 set by a mov): floor 512x288, 640x360, or a
+  fixed 720x405. A fixed 960x540 also loads 1.0 as that one level's share (main+0x31c3cb0), the
+  size the game uses with its dynamic resolution off.
+- Fog density (`asm/88-fog-density.s`, cave+0x120..0x160): the near and far density of both
+  layers times 0.75, 0.5 or 0.25 as main+0x3ba300 stores them (main+0x3ba448 and +0x3ba484).
+
+**Questions for a run.** Does the scene size line follow the floor (512x288, 640x360, 720x405,
+960x540), and what does it cost in ms a frame? Does the haze thin out with Fog density, with no
+change of colour or light, and does the fog area of a dungeon (VolumeFogAreaParam) thin out too?
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame
