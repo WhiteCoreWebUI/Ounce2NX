@@ -162,6 +162,11 @@ These rows of the settings app keep the game's own way by default:
   (BakedMountain92, issue #11: too heavy in handheld). The light, colours and
   scattering stay the game's (`asm/88-fog-density.s`). Not tested on a console
   yet. Volumetric fog Off still leaves the whole fog out.
+- Model meshlets: Vertex shaders draws every model with the game's own plain
+  vertex-shader path instead of mesh and task shaders, which the runtime only
+  emulates (`patches/56-model-meshlets.ini`). Foliage has no such path and stays
+  on mesh shaders. About 31 of the game's material set-ups have no plain twin
+  and may show wrong or not at all. A test row, not tried on a console yet.
 
 The patches in `patches/` are for this update only, and `profile.ini` pins
 all four modules' build IDs. The profile's title ID is not the original
