@@ -170,6 +170,17 @@ scene_fxaa = @aa:fxaa on
 If the game also has an anti-aliasing pass of its own, patch it off in the
 same choice, so the two don't both run.
 
+A choice can also leave out shaders' work (`gpu_skip`,
+[engine-switches.md](engine-switches.md)) while it is on. The keys of a
+`gpu_skip = @<name> ...` line count toward its 64 keys whether the choice
+is on or not:
+
+```
+option = fog:game on Volumetric fog: On (the game's)
+option = fog:off off Volumetric fog: Off
+gpu_skip = @fog:off 9e6b00b050e30801 6ad776ca0a3d72b4
+```
+
 ## Thread priorities after a graphics wait
 
 Over a long session, a game's background threads could end up with a higher

@@ -2210,8 +2210,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->kick_split_bad_line);
     }
     if (gi->skip_bad_line) {
-        FAIL("%s line %u: gpu_skip takes 16-digit shader keys (64 in all)", O2N_GAME_INFO_NAME,
-             gi->skip_bad_line);
+        FAIL("%s line %u: gpu_skip takes [@<option>] then 16-digit shader keys (64 in all; the "
+             "option declared above)",
+             O2N_GAME_INFO_NAME, gi->skip_bad_line);
     }
     if (gi->mesh_thin_bad_line) {
         FAIL("%s line %u: gpu_mesh_thin takes a number from 2 to 255, then 16-digit mesh shader "
@@ -3432,9 +3433,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME, gi->mesh_thin_n);
     }
     if (gi->skip_n) {
-        o2n_nvn_set_skip(gi->skip, gi->skip_n);
-        O2N_INFO("%s: gpu_skip: the work of %u shader(s) is left out", O2N_GAME_INFO_NAME,
-                 gi->skip_n);
+        /* The keys of lines whose option is off stay in. */
+        uint64_t skip[64];
+        uint32_t n = 0, by_opt = 0;
+        for (uint32_t i = 0; i < gi->skip_n; i++) {
+            if (!gi->skip_opt[i] || o2n_option_on(gi, cfg, gi->skip_opt[i] - 1u, NULL)) {
+                by_opt += gi->skip_opt[i] != 0;
+                skip[n++] = gi->skip[i];
+            }
+        }
+        if (n) {
+            o2n_nvn_set_skip(skip, n);
+        }
+        O2N_INFO("%s: gpu_skip: the work of %u shader(s) is left out (%u of them by options; "
+                 "%u listed in all)",
+                 O2N_GAME_INFO_NAME, n, by_opt, gi->skip_n);
     }
     if (gi->dither == O2N_DITHER_FLAT) {
         O2N_INFO("%s: ordered-dither tables in shader constants are flattened: screen-door "

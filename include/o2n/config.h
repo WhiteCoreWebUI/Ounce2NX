@@ -1146,10 +1146,13 @@ typedef struct {
     uint32_t bisect_n;
     uint32_t bisect_ms;
     uint32_t bisect_bad_line;
-    /* gpu_skip = <key> ... (lines add up, at most 64 keys): a diagnostic
-       that leaves out every draw and dispatch with a listed shader. A bad
-       line sets skip_bad_line; the boot refuses. */
+    /* gpu_skip = [@<option>] <key> ... (lines add up, at most 64 keys in
+       all): a diagnostic that leaves out every draw and dispatch with a
+       listed shader. With "@<option>" (declared above) the line's keys are
+       left out only while that option is on (skip_opt: its index + 1, 0 for
+       always). A bad line sets skip_bad_line; the boot refuses. */
     uint64_t skip[64];
+    uint8_t skip_opt[64];
     uint32_t skip_n;
     uint32_t skip_bad_line;
     /* gpu_mesh_thin = <n> <key> ... (lines add up, at most 64 keys; n from 2

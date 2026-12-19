@@ -1267,17 +1267,31 @@ def read_bisect(path):
     return keys, ms
 
 
-def read_skip(path):
-    """The profile's 'gpu_skip = <key> ...' keys (docs/profile.md); [] without."""
-    keys = []
+def read_skip(path, opts=()):
+    """The profile's 'gpu_skip = [@<option>] <key> ...' keys
+    (docs/engine-switches.md): (the keys without an option, {option: its
+    keys} in the order the options come); an option must be declared above.
+    64 keys at most in all."""
+    names = [o.split()[0] for o in opts]
+    keys, by_opt = [], {}
     for at, v in read_key_lines(path, "gpu_skip"):
-        for w in v.replace(",", " ").split():
+        words = v.replace(",", " ").split()
+        opt = None
+        if words and words[0].startswith("@"):
+            opt = words.pop(0)[1:]
+            if opt not in names:
+                die("%s: gpu_skip names option %s, which no option line above declares"
+                    % (at, opt))
+            if not words:
+                die("%s: gpu_skip = @%s takes one key at least" % (at, opt))
+        for w in words:
             if len(w) != 16 or any(c not in "0123456789abcdefABCDEF" for c in w):
-                die("%s: gpu_skip takes 16-digit shader keys" % at)
-            keys.append(w.lower())
-    if len(keys) > 64:
-        die("%s: gpu_skip lists %d keys (64 at most)" % (path, len(keys)))
-    return keys
+                die("%s: gpu_skip takes [@<option>] then 16-digit shader keys" % at)
+            (by_opt.setdefault(opt, []) if opt else keys).append(w.lower())
+    n = len(keys) + sum(len(k) for k in by_opt.values())
+    if n > 64:
+        die("%s: gpu_skip lists %d keys (64 at most)" % (path, n))
+    return keys, by_opt
 
 
 def read_mesh_thin(path):
@@ -2613,12 +2627,18 @@ def ini_text(profile, exefs=None):
             info += "gpu_bisect_ms = %d\n" % bms
         print("game.ini: gpu_bisect with %d shader(s)%s" %
               (len(bkeys), ", %d ms a phase" % bms if bms else ""))
-    skeys = read_skip(profile)
+    skeys, sopt = read_skip(profile, options)
     if skeys:
         info += "# A diagnostic: shaders whose work is left out (docs/profile.md).\n"
         info += "".join("gpu_skip = %s\n" % " ".join(skeys[i:i + 16])
                         for i in range(0, len(skeys), 16))
         print("game.ini: gpu_skip with %d shader(s)" % len(skeys))
+    if sopt:
+        info += "# Shaders whose work is left out while their option is on (docs/engine-switches.md).\n"
+        info += "".join("gpu_skip = @%s %s\n" % (o, " ".join(ks[i:i + 16]))
+                        for o, ks in sopt.items() for i in range(0, len(ks), 16))
+        print("game.ini: gpu_skip with %s" % ", ".join(
+            "%d shader(s) under option %s" % (len(ks), o) for o, ks in sopt.items()))
     thin = read_mesh_thin(profile)
     if thin:
         info += "# Mesh shaders that draw one of every n of their workgroups (docs/engine-switches.md).\n"

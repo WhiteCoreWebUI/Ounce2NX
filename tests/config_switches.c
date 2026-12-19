@@ -341,6 +341,31 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_fog_light_half = 2\n");
     CHECK(!gi->fog_light_half && gi->queue_bad_line == 1);
     free(gi);
+    /* gpu_skip: plain keys always, "@<option>" keys only while it is on. */
+    gi = load(dir, "option = fog:game on Fog: Game's\n"
+                   "option = fog:off off Fog: Off\n"
+                   "gpu_skip = 1111111111111111 2222222222222222\n"
+                   "gpu_skip = @fog:off 3333333333333333 4444444444444444\n");
+    CHECK(gi->skip_n == 4 && !gi->skip_bad_line);
+    CHECK(!gi->skip_opt[0] && !gi->skip_opt[1] && gi->skip_opt[2] == 2 && gi->skip_opt[3] == 2);
+    CHECK(gi->skip[3] == 0x4444444444444444ull);
+    {
+        O2nConfig cfg;
+        o2n_config_defaults(&cfg);
+        CHECK(!o2n_option_on(gi, &cfg, gi->skip_opt[2] - 1u, NULL));
+        CHECK(o2n_config_set_option(&cfg, "fog:off", true));
+        CHECK(o2n_option_on(gi, &cfg, gi->skip_opt[2] - 1u, NULL));
+    }
+    free(gi);
+    gi = load(dir, "gpu_skip = @fog:off 3333333333333333\n" /* line 1: not declared */
+                   "option = fog:off off Fog: Off\n"
+                   "gpu_skip = @fog:off\n");                /* line 3: no key */
+    CHECK(gi->skip_bad_line == 1 && !gi->skip_n);
+    free(gi);
+    gi = load(dir, "option = fog:off off Fog: Off\n"
+                   "gpu_skip = @fog:off\n"); /* line 2 */
+    CHECK(gi->skip_bad_line == 2 && !gi->skip_n);
+    free(gi);
     gi = load(dir, "gpu_flow_half = on\n");
     CHECK(gi->flow_half == 1 && !gi->queue_bad_line);
     free(gi);

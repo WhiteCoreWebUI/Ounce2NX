@@ -2026,7 +2026,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->kick_split_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_skip") == 0) {
-            if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
+            /* [@<option>] <key> ...: with an option, only while it is on. */
+            const char *v = val;
+            uint8_t opt = 0;
+            uint32_t from = gi->skip_n;
+            bool ok = parse_option_prefix(gi, &v, &opt) &&
+                      o2n_bisect_add_keys(v, gi->skip, &gi->skip_n, 64) &&
+                      (!opt || gi->skip_n > from);
+            for (uint32_t k = from; k < gi->skip_n; k++) {
+                gi->skip_opt[k] = opt;
+            }
+            if (!ok && !gi->skip_bad_line) {
                 gi->skip_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_mesh_thin") == 0) {
