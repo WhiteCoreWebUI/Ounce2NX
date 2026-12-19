@@ -631,11 +631,16 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz)
                 outsz);
 }
 
-/* --- settings per mode (the [handheld] and [docked] sections) --------------- */
+/* --- settings per mode (the profile sections, o2n/config.h O2N_MODE_*) ------ */
 
 bool o2n_per_mode_on(const O2nConfig *cfg)
 {
-    return o2n_config_mode_has(cfg, O2N_MODE_HANDHELD) || o2n_config_mode_has(cfg, O2N_MODE_DOCKED);
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        if (o2n_config_mode_has(cfg, m)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void o2n_per_mode_clear(O2nConfig *cfg)
@@ -657,23 +662,30 @@ bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
     return o2n_config_mode_store(cfg, gi, mode, view);
 }
 
-bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key)
+/* The profiles the console can be in (sys-clk's Board::GetProfile). */
+static const uint32_t k_real_profiles[4] = {O2N_MODE_HANDHELD, O2N_MODE_CHARGING_USB,
+                                            O2N_MODE_CHARGING_OFFICIAL, O2N_MODE_DOCKED};
+
+/* Whether mode's section is in profile p's chain. */
+static bool in_chain(uint32_t p, uint32_t mode)
 {
-    if (key == O2N_MODE_SET_TEXTURE) {
-        return true;
+    for (int m = (int)p; m >= 0; m = o2n_mode_parent((uint32_t)m)) {
+        if ((uint32_t)m == mode) {
+            return true;
+        }
     }
-    if (!gi || mode >= O2N_MODE_COUNT) {
-        return false;
-    }
-    if (key == O2N_MODE_SET_FPS && !o2n_mode_fps_live(gi)) {
-        return true;
-    }
-    /* From the other mode to this one: what the live switch would leave
-       as the other mode had it. */
+    return false;
+}
+
+/* Whether key stays as profile from had it when the console changes from
+   it to profile to (o2n_mode_live_plan). */
+static bool key_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t from_p,
+                      uint32_t to_p, uint32_t key)
+{
     static O2nConfig from, want, live;
     char later[8];
-    o2n_mode_view(gi, cfg, mode ^ 1u, &from);
-    o2n_mode_view(gi, cfg, mode, &want);
+    o2n_mode_view(gi, cfg, from_p, &from);
+    o2n_mode_view(gi, cfg, to_p, &want);
     o2n_mode_live_plan(gi, &from, &want, &live, later, sizeof(later));
     switch (key) {
     case O2N_MODE_SET_FPS:
@@ -691,6 +703,32 @@ bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mo
     }
 }
 
+bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key)
+{
+    if (key == O2N_MODE_SET_TEXTURE) {
+        return true;
+    }
+    if (!gi || mode >= O2N_MODE_COUNT) {
+        return false;
+    }
+    if (key == O2N_MODE_SET_FPS && !o2n_mode_fps_live(gi)) {
+        return true;
+    }
+    /* Each profile that takes this section's settings, reached from each
+       other profile the console can be in. */
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!in_chain(k_real_profiles[i], mode)) {
+            continue;
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            if (j != i && key_waits(gi, cfg, k_real_profiles[j], k_real_profiles[i], key)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row)
 {
     return !o2n_option_live(gi, row->group && row->none_member >= 0 ? (uint32_t)row->none_member
@@ -699,6 +737,69 @@ bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row)
 
 const char *o2n_mode_waits_note(uint32_t mode)
 {
-    return mode == O2N_MODE_DOCKED ? "Applies at the next start in docked mode"
-                                   : "Applies at the next start in handheld mode";
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Applies at the next start in docked mode";
+    case O2N_MODE_CHARGING:
+        return "Applies at the next start while charging";
+    case O2N_MODE_CHARGING_USB:
+        return "Applies at the next start on a USB charger";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Applies at the next start on the official charger";
+    default:
+        return "Applies at the next start in handheld mode";
+    }
+}
+
+/* The "Settings for" choices, in the app's order. */
+static const uint32_t k_mode_choices[O2N_MODE_COUNT] = {
+    O2N_MODE_HANDHELD, O2N_MODE_CHARGING, O2N_MODE_CHARGING_USB, O2N_MODE_CHARGING_OFFICIAL,
+    O2N_MODE_DOCKED,
+};
+
+uint32_t o2n_mode_choice_count(void)
+{
+    return O2N_MODE_COUNT;
+}
+
+uint32_t o2n_mode_choice(uint32_t index)
+{
+    return index < O2N_MODE_COUNT ? k_mode_choices[index] : O2N_MODE_HANDHELD;
+}
+
+uint32_t o2n_mode_choice_index(uint32_t mode)
+{
+    for (uint32_t i = 0; i < O2N_MODE_COUNT; i++) {
+        if (k_mode_choices[i] == mode) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+const char *o2n_mode_label(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Docked";
+    case O2N_MODE_CHARGING:
+        return "Handheld (charging)";
+    case O2N_MODE_CHARGING_USB:
+        return "Handheld (USB charger)";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Handheld (official charger)";
+    default:
+        return "Handheld";
+    }
+}
+
+void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size_t outsz)
+{
+    int f = o2n_mode_fallback(cfg, mode);
+    const char *to = f >= 0 ? o2n_mode_label((uint32_t)f) : "the shared settings";
+    if (!o2n_config_mode_has(cfg, mode)) {
+        o2n_snprintf(out, outsz, "No settings of its own: uses %s", to);
+    } else {
+        o2n_snprintf(out, outsz, "Rows it does not change follow %s", to);
+    }
 }

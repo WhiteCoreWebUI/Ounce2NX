@@ -382,7 +382,7 @@ static void test_store_and_prune(void)
     o2n_config_set_option(lv, "b", true);
     CHECK(o2n_config_mode_store(lines, NULL, O2N_MODE_HANDHELD, lv));
     CHECK(lines->mode[O2N_MODE_HANDHELD].option_count == 2);
-    CHECK(!o2n_config_mode_store(lines, NULL, 2, lv));
+    CHECK(!o2n_config_mode_store(lines, NULL, O2N_MODE_COUNT, lv));
 
     /* Pruning reaches the sections. */
     O2nConfig *p = load_settings("option = gone on\n[handheld]\noption = gone on\n"
@@ -605,6 +605,161 @@ static void test_per_mode_model(void)
     free(view);
 }
 
+/* sys-clk's profiles: the console's profile, the fallback chain, the
+   writer's order, section stores against the fallback and the app's
+   labels and notes. */
+static void test_charging_profiles(void)
+{
+    /* The console's profile (sys-clk Board::GetProfile). */
+    CHECK(o2n_mode_profile(1, O2N_CHARGER_NONE) == O2N_MODE_DOCKED);
+    CHECK(o2n_mode_profile(1, O2N_CHARGER_ENOUGH_POWER) == O2N_MODE_DOCKED);
+    CHECK(o2n_mode_profile(0, O2N_CHARGER_NONE) == O2N_MODE_HANDHELD);
+    CHECK(o2n_mode_profile(0, O2N_CHARGER_ENOUGH_POWER) == O2N_MODE_CHARGING_OFFICIAL);
+    CHECK(o2n_mode_profile(0, O2N_CHARGER_LOW_POWER) == O2N_MODE_CHARGING_USB);
+    CHECK(o2n_mode_profile(0, O2N_CHARGER_NOT_SUPPORTED) == O2N_MODE_HANDHELD);
+    CHECK(o2n_mode_profile(0, -1) == O2N_MODE_HANDHELD);
+    CHECK(o2n_mode_parent(O2N_MODE_CHARGING_USB) == O2N_MODE_CHARGING);
+    CHECK(o2n_mode_parent(O2N_MODE_CHARGING_OFFICIAL) == O2N_MODE_CHARGING);
+    CHECK(o2n_mode_parent(O2N_MODE_CHARGING) == O2N_MODE_HANDHELD);
+    CHECK(o2n_mode_parent(O2N_MODE_HANDHELD) == -1 && o2n_mode_parent(O2N_MODE_DOCKED) == -1);
+    CHECK(strcmp(o2n_mode_name(O2N_MODE_CHARGING), "handheld_charging") == 0);
+    CHECK(strcmp(o2n_mode_name(O2N_MODE_CHARGING_USB), "handheld_charging_usb") == 0);
+    CHECK(strcmp(o2n_mode_name(O2N_MODE_CHARGING_OFFICIAL), "handheld_charging_official") == 0);
+    CHECK(strcmp(o2n_mode_name(9), "?") == 0);
+
+    O2nGameInfo *gi = load_game(k_game);
+    O2nConfig *cfg = load_settings("fps_limit = 30\nrender = 1280x720\ntexture_size = full\n"
+                                   "[handheld]\n"
+                                   "fps_limit = 20\n"
+                                   "render = 960x540\n"
+                                   "option = fog:off on\n"
+                                   "option = leaves:off on\n"
+                                   "[handheld_charging]\n"
+                                   "fps_limit = 30\n"
+                                   "option = leaves:off off\n"
+                                   "[handheld_charging_official]\n"
+                                   "render = 1152x648\n"
+                                   "option = fog:off off\n"
+                                   "[docked]\n"
+                                   "fps_limit = 60\n");
+    CHECK(cfg->ignored_n == 0);
+    CHECK(o2n_config_mode_has(cfg, O2N_MODE_CHARGING) &&
+          o2n_config_mode_has(cfg, O2N_MODE_CHARGING_OFFICIAL) &&
+          !o2n_config_mode_has(cfg, O2N_MODE_CHARGING_USB));
+    o2n_config_game_defaults(cfg, gi);
+    O2nConfig *m = calloc(1, sizeof(*m));
+    /* handheld: its own. */
+    o2n_config_for_mode(cfg, O2N_MODE_HANDHELD, m);
+    CHECK(m->fps_limit == 20 && m->render_w == 960 && on(gi, m, "fog:off") && on(gi, m, "leaves:off"));
+    /* handheld_charging: over handheld. */
+    o2n_config_for_mode(cfg, O2N_MODE_CHARGING, m);
+    CHECK(m->fps_limit == 30 && m->render_w == 960 && on(gi, m, "fog:off") && !on(gi, m, "leaves:off"));
+    /* USB: no section, so handheld_charging over handheld. */
+    o2n_config_for_mode(cfg, O2N_MODE_CHARGING_USB, m);
+    CHECK(m->fps_limit == 30 && m->render_w == 960 && on(gi, m, "fog:off") && !on(gi, m, "leaves:off"));
+    /* Official: its own over handheld_charging over handheld. */
+    o2n_config_for_mode(cfg, O2N_MODE_CHARGING_OFFICIAL, m);
+    CHECK(m->fps_limit == 30 && m->render_w == 1152 && !on(gi, m, "fog:off"));
+    CHECK(!on(gi, m, "leaves:off") && m->texture_size == 0);
+    /* docked: its own over the base, never handheld's. */
+    o2n_config_for_mode(cfg, O2N_MODE_DOCKED, m);
+    CHECK(m->fps_limit == 60 && m->render_w == 1280 && !on(gi, m, "fog:off"));
+    /* The nearest section a profile falls back to. */
+    CHECK(o2n_mode_fallback(cfg, O2N_MODE_CHARGING_USB) == O2N_MODE_CHARGING);
+    CHECK(o2n_mode_fallback(cfg, O2N_MODE_CHARGING_OFFICIAL) == O2N_MODE_CHARGING);
+    CHECK(o2n_mode_fallback(cfg, O2N_MODE_CHARGING) == O2N_MODE_HANDHELD);
+    CHECK(o2n_mode_fallback(cfg, O2N_MODE_HANDHELD) == -1);
+    CHECK(o2n_mode_fallback(cfg, O2N_MODE_DOCKED) == -1);
+
+    /* The writer: sys-clk's order, read back the same. */
+    char path[512];
+    snprintf(path, sizeof(path), "%s/charging.ini", g_dir);
+    CHECK(o2n_config_save(cfg, path));
+    char *saved = read_file(path);
+    const char *d = strstr(saved, "\n[docked]\n"), *o = strstr(saved, "\n[handheld_charging_official]\n");
+    const char *c = strstr(saved, "\n[handheld_charging]\n"), *h = strstr(saved, "\n[handheld]\n");
+    CHECK(d && o && c && h && d < o && o < c && c < h);
+    CHECK(strstr(saved, "[handheld_charging_usb]") == NULL);
+    O2nConfig *back = calloc(1, sizeof(*back));
+    CHECK(o2n_config_load(back, path));
+    CHECK(memcmp(back->mode, cfg->mode, sizeof(cfg->mode)) == 0 && back->ignored_n == 0);
+    char copy[16384];
+    snprintf(copy, sizeof(copy), "%s", saved);
+    CHECK(o2n_config_save(back, path));
+    CHECK(strcmp(read_file(path), copy) == 0);
+
+    /* Stores keep only what differs from the fallback. */
+    O2nConfig *view = calloc(1, sizeof(*view));
+    o2n_mode_view(gi, back, O2N_MODE_CHARGING_USB, view);
+    CHECK(view->fps_limit == 30 && view->render_w == 960);
+    view->fps_limit = 40;
+    CHECK(o2n_mode_view_store(gi, back, O2N_MODE_CHARGING_USB, view));
+    CHECK(back->mode[O2N_MODE_CHARGING_USB].set == O2N_MODE_SET_FPS);
+    CHECK(back->mode[O2N_MODE_CHARGING_USB].option_count == 0);
+    /* Back to handheld_charging's value: the section empties again. */
+    view->fps_limit = 30;
+    CHECK(o2n_mode_view_store(gi, back, O2N_MODE_CHARGING_USB, view));
+    CHECK(!o2n_config_mode_has(back, O2N_MODE_CHARGING_USB));
+    /* handheld_charging set to what handheld gives: dropped from it. */
+    o2n_mode_view(gi, back, O2N_MODE_CHARGING, view);
+    view->fps_limit = 20;
+    CHECK(o2n_mode_view_store(gi, back, O2N_MODE_CHARGING, view));
+    CHECK(!(back->mode[O2N_MODE_CHARGING].set & O2N_MODE_SET_FPS));
+    CHECK(back->mode[O2N_MODE_CHARGING].option_count == 2); /* leaves off: both members */
+
+    /* The app's row and notes. */
+    CHECK(o2n_mode_choice_count() == 5);
+    CHECK(o2n_mode_choice(0) == O2N_MODE_HANDHELD && o2n_mode_choice(1) == O2N_MODE_CHARGING);
+    CHECK(o2n_mode_choice(2) == O2N_MODE_CHARGING_USB);
+    CHECK(o2n_mode_choice(3) == O2N_MODE_CHARGING_OFFICIAL && o2n_mode_choice(4) == O2N_MODE_DOCKED);
+    for (uint32_t i = 0; i < 5; i++) {
+        CHECK(o2n_mode_choice_index(o2n_mode_choice(i)) == i);
+    }
+    CHECK(strcmp(o2n_mode_label(O2N_MODE_CHARGING_USB), "Handheld (USB charger)") == 0);
+    CHECK(strcmp(o2n_mode_label(O2N_MODE_CHARGING_OFFICIAL), "Handheld (official charger)") == 0);
+    CHECK(strcmp(o2n_mode_label(O2N_MODE_CHARGING), "Handheld (charging)") == 0);
+    char n[160];
+    o2n_mode_fallback_note(back, O2N_MODE_CHARGING_USB, n, sizeof(n));
+    CHECK(strcmp(n, "No settings of its own: uses Handheld (charging)") == 0);
+    o2n_mode_fallback_note(back, O2N_MODE_CHARGING_OFFICIAL, n, sizeof(n));
+    CHECK(strcmp(n, "Rows it does not change follow Handheld (charging)") == 0);
+    o2n_mode_fallback_note(back, O2N_MODE_DOCKED, n, sizeof(n));
+    CHECK(strcmp(n, "Rows it does not change follow the shared settings") == 0);
+    O2nConfig *empty = load_settings("fps_limit = 30\n[handheld]\nfps_limit = 20\n");
+    o2n_mode_fallback_note(empty, O2N_MODE_CHARGING_OFFICIAL, n, sizeof(n));
+    CHECK(strcmp(n, "No settings of its own: uses Handheld") == 0);
+    o2n_mode_fallback_note(empty, O2N_MODE_DOCKED, n, sizeof(n));
+    CHECK(strcmp(n, "No settings of its own: uses the shared settings") == 0);
+    CHECK(strcmp(o2n_mode_waits_note(O2N_MODE_CHARGING_USB),
+                 "Applies at the next start on a USB charger") == 0);
+    CHECK(o2n_per_mode_on(empty));
+    /* A charging section alone turns settings per mode on. */
+    O2nConfig *only = load_settings("[handheld_charging_usb]\nfps_limit = 40\n");
+    CHECK(o2n_per_mode_on(only));
+    o2n_per_mode_clear(only);
+    CHECK(!o2n_per_mode_on(only));
+
+    /* What waits: texture always; options with patches through their rows;
+       the live plan from handheld to the official charger. */
+    O2nConfig *live = calloc(1, sizeof(*live)), *from = calloc(1, sizeof(*from));
+    char later[400];
+    o2n_mode_view(gi, cfg, O2N_MODE_HANDHELD, from);
+    o2n_mode_view(gi, cfg, O2N_MODE_CHARGING_OFFICIAL, view);
+    o2n_mode_live_plan(gi, from, view, live, later, sizeof(later));
+    CHECK(live->fps_limit == 30 && !on(gi, live, "fog:off") && later[0] == 0);
+    CHECK(o2n_mode_row_waits(gi, cfg, O2N_MODE_CHARGING, O2N_MODE_SET_TEXTURE));
+    CHECK(!o2n_mode_row_waits(gi, cfg, O2N_MODE_CHARGING, O2N_MODE_SET_FPS));
+    free(live);
+    free(from);
+    free(only);
+    free(empty);
+    free(view);
+    free(back);
+    free(m);
+    free(cfg);
+    free(gi);
+}
+
 int main(int argc, char **argv)
 {
     g_dir = argc > 1 ? argv[1] : ".";
@@ -614,6 +769,7 @@ int main(int argc, char **argv)
     test_store_and_prune();
     test_live_plan();
     test_per_mode_model();
+    test_charging_profiles();
     if (g_fail) {
         printf("%d check(s) failed\n", g_fail);
         return 1;

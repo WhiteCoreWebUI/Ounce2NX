@@ -130,37 +130,52 @@ uint32_t o2n_retry_choice_value(uint32_t index);
 uint32_t o2n_retry_choice_index(uint32_t retry_stop);
 
 /*
- * Settings per mode (settings.ini [handheld] and [docked], o2n/config.h
- * O2nModeSection). With them on, the per-mode rows (FPS limit, Render
- * resolution, Upscaling, Dynamic resolution, Lowest resolution, Texture
- * size and the option rows) show and change one mode's settings: a view
- * (o2n_mode_view) the row functions above read and change as they do the
- * base settings, stored back as that mode's section (o2n_mode_view_store:
- * only what differs from the base settings, which stay the defaults of
- * both modes).
+ * Settings per mode (settings.ini profile sections, o2n/config.h O2N_MODE_*:
+ * sys-clk's handheld, handheld_charging, handheld_charging_usb,
+ * handheld_charging_official and docked). With them on, the per-mode rows
+ * (FPS limit, Render resolution, Upscaling, Dynamic resolution, Lowest
+ * resolution, Texture size and the option rows) show and change one
+ * profile's settings: a view (o2n_mode_view) the row functions above read
+ * and change as they do the base settings, stored back as that profile's
+ * section (o2n_mode_view_store: only what differs from what it falls back
+ * to; the base settings stay the defaults of every profile).
  */
-/* Whether cfg has settings per mode: either section sets anything. */
+/* Whether cfg has settings per mode: any section sets anything. */
 bool o2n_per_mode_on(const O2nConfig *cfg);
-/* Settings per mode off: both sections go; the base settings hold in both
-   modes. */
+/* Settings per mode off: every section goes; the base settings hold in
+   every profile. */
 void o2n_per_mode_clear(O2nConfig *cfg);
-/* view = mode's settings: cfg with its section, gi's defaults under what
-   neither sets (gi may be NULL). */
+/* view = mode's settings: cfg with its fallback chain's sections, gi's
+   defaults under what none sets (gi may be NULL). */
 void o2n_mode_view(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, O2nConfig *view);
 /* Stores view as mode's section (o2n_config_mode_store). False when the
    section has no room for its option choices. */
 bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
                          const O2nConfig *view);
 /* Whether mode's setting key (O2N_MODE_SET_*) as cfg has it waits for the
-   next start in that mode when the console changes to it from the other
-   mode, rather than switching at once (o2n_mode_live_plan from the other
-   mode's settings): Texture size always; FPS limit in a game that builds
-   it in at boot; the sizes and the upscaler when their value cannot switch
-   live. gi NULL: only Texture size. */
+   next start rather than switching when the console changes profile: for
+   each profile the console can be in that takes mode's section, reached
+   from each other one (o2n_mode_live_plan). Texture size always; FPS limit
+   in a game that builds it in at boot; the sizes and the upscaler when
+   their values cannot switch live. gi NULL: only Texture size. */
 bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key);
 /* Whether an option row's choice waits for the next start (the options of
    its group change the game's code or shaders as loaded: o2n_option_live). */
 bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row);
 /* The note for a row that waits: "Applies at the next start in handheld
-   mode" (or docked). */
+   mode", "... while charging", "... on a USB charger", "... on the official
+   charger", "... in docked mode". */
 const char *o2n_mode_waits_note(uint32_t mode);
+/* The "Settings for" row: its choices in order (Handheld, Handheld
+   (charging), Handheld (USB charger), Handheld (official charger), Docked)
+   as profiles, and back. */
+uint32_t o2n_mode_choice_count(void);
+uint32_t o2n_mode_choice(uint32_t index);
+uint32_t o2n_mode_choice_index(uint32_t mode);
+/* A profile's label: the choices' text above. */
+const char *o2n_mode_label(uint32_t mode);
+/* What a profile falls back to, for the "Settings for" row's note: "No
+   settings of its own: uses Handheld (charging)" (the nearest profile in
+   its chain with settings, or "the shared settings"), or "Rows it does not
+   change follow ..." when it has some. */
+void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size_t outsz);

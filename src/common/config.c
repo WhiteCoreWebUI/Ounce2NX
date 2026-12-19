@@ -631,9 +631,53 @@ bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
     return choice_set(cfg->option_name, cfg->option_on, &cfg->option_count, name, on);
 }
 
+/* sys-clk's profile names (board.h sysclkFormatProfile), by O2N_MODE_*. */
+static const char *const k_mode_name[O2N_MODE_COUNT] = {
+    "handheld", "docked", "handheld_charging", "handheld_charging_usb",
+    "handheld_charging_official",
+};
+
 const char *o2n_mode_name(uint32_t mode)
 {
-    return mode == O2N_MODE_HANDHELD ? "handheld" : mode == O2N_MODE_DOCKED ? "docked" : "?";
+    return mode < O2N_MODE_COUNT ? k_mode_name[mode] : "?";
+}
+
+uint32_t o2n_mode_profile(int op_mode, int charger)
+{
+    if (op_mode == 1) {
+        return O2N_MODE_DOCKED;
+    }
+    if (charger == O2N_CHARGER_ENOUGH_POWER) {
+        return O2N_MODE_CHARGING_OFFICIAL;
+    }
+    if (charger == O2N_CHARGER_LOW_POWER) {
+        return O2N_MODE_CHARGING_USB;
+    }
+    return O2N_MODE_HANDHELD;
+}
+
+int o2n_mode_parent(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_CHARGING_USB:
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return O2N_MODE_CHARGING;
+    case O2N_MODE_CHARGING:
+        return O2N_MODE_HANDHELD;
+    default:
+        return -1;
+    }
+}
+
+int o2n_mode_fallback(const O2nConfig *cfg, uint32_t mode)
+{
+    for (int m = mode < O2N_MODE_COUNT ? o2n_mode_parent(mode) : -1; m >= 0;
+         m = o2n_mode_parent((uint32_t)m)) {
+        if (o2n_config_mode_has(cfg, (uint32_t)m)) {
+            return m;
+        }
+    }
+    return -1;
 }
 
 bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode)
@@ -666,14 +710,9 @@ static void choice_drop(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t 
     *count = n;
 }
 
-void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out)
+/* One section on top of out. */
+static void apply_section(O2nConfig *out, uint32_t mode)
 {
-    if (out != cfg) {
-        memcpy(out, cfg, sizeof(*out));
-    }
-    if (mode >= O2N_MODE_COUNT) {
-        return;
-    }
     const O2nModeSection *m = &out->mode[mode];
     if (m->set & O2N_MODE_SET_FPS) {
         out->fps_limit = m->fps_limit;
@@ -712,6 +751,24 @@ void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out)
     }
 }
 
+void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out)
+{
+    if (out != cfg) {
+        memcpy(out, cfg, sizeof(*out));
+    }
+    if (mode >= O2N_MODE_COUNT) {
+        return;
+    }
+    /* The chain from its last fallback up to mode (at most three). */
+    uint32_t chain[O2N_MODE_COUNT], n = 0;
+    for (int m = (int)mode; m >= 0 && n < O2N_MODE_COUNT; m = o2n_mode_parent((uint32_t)m)) {
+        chain[n++] = (uint32_t)m;
+    }
+    while (n) {
+        apply_section(out, chain[--n]);
+    }
+}
+
 bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name)
 {
     choice_drop(dst->option_name, dst->option_on, &dst->option_count, name);
@@ -740,7 +797,8 @@ void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t
     switch (g->reason) {
     case O2N_IGNORED_SECTION:
         o2n_snprintf(out, outsz,
-                     "%s line %u: section [%s] is not [handheld] or [docked]; it and its "
+                     "%s line %u: section [%s] is not a profile (handheld, handheld_charging, "
+                     "handheld_charging_usb, handheld_charging_official, docked); it and its "
                      "lines are ignored",
                      O2N_SETTINGS_NAME, g->line, g->key);
         break;
@@ -893,16 +951,18 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         }
         if (*s == '[') {
             char *end = strchr(s, ']');
-            char name[24];
+            char name[40];
             if (end) {
                 *end = 0;
             }
             o2n_strlcpy(name, trim(s + 1), sizeof(name));
-            if (strcmp(name, "handheld") == 0) {
-                section = O2N_MODE_HANDHELD;
-            } else if (strcmp(name, "docked") == 0) {
-                section = O2N_MODE_DOCKED;
-            } else {
+            section = -1;
+            for (uint32_t md = 0; md < O2N_MODE_COUNT; md++) {
+                if (strcmp(name, k_mode_name[md]) == 0) {
+                    section = (int)md;
+                }
+            }
+            if (section < 0) {
                 section = O2N_MODE_COUNT;
                 ignore_line(cfg, lineno, O2N_IGNORED_SECTION, O2N_MODE_COUNT, name);
             }
@@ -1051,7 +1111,14 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     }
     /* The per-mode sections, last: every key after a header is that
        section's. */
-    for (uint32_t md = 0; md < O2N_MODE_COUNT; md++) {
+    /* sys-clk's README order: docked, then handheld from the most
+       specific charging profile down. */
+    static const uint32_t order[O2N_MODE_COUNT] = {
+        O2N_MODE_DOCKED, O2N_MODE_CHARGING_OFFICIAL, O2N_MODE_CHARGING_USB, O2N_MODE_CHARGING,
+        O2N_MODE_HANDHELD,
+    };
+    for (uint32_t oi = 0; oi < O2N_MODE_COUNT; oi++) {
+        uint32_t md = order[oi];
         const O2nModeSection *m = &cfg->mode[md];
         if (!o2n_config_mode_has(cfg, md)) {
             continue;
@@ -2688,32 +2755,37 @@ bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
     if (mode >= O2N_MODE_COUNT) {
         return false;
     }
+    /* What mode falls back to: its parent's settings, or the base. */
+    O2nConfig parent;
+    int pm = o2n_mode_parent(mode);
+    o2n_config_for_mode(cfg, pm >= 0 ? (uint32_t)pm : O2N_MODE_COUNT, &parent);
+    const O2nConfig *p = &parent;
     O2nModeSection *m = &cfg->mode[mode];
     O2nModeSection old = *m;
     memset(m, 0, sizeof(*m));
-    if (view->fps_limit != cfg->fps_limit) {
+    if (view->fps_limit != p->fps_limit) {
         m->set |= O2N_MODE_SET_FPS;
         m->fps_limit = view->fps_limit;
     }
-    if (view->render_w != cfg->render_w || view->render_h != cfg->render_h) {
+    if (view->render_w != p->render_w || view->render_h != p->render_h) {
         m->set |= O2N_MODE_SET_RENDER;
         m->render_w = view->render_w;
         m->render_h = view->render_h;
     }
-    if (view->dynamic != cfg->dynamic) {
+    if (view->dynamic != p->dynamic) {
         m->set |= O2N_MODE_SET_DYNAMIC;
         m->dynamic = view->dynamic;
     }
-    if (view->floor_w != cfg->floor_w || view->floor_h != cfg->floor_h) {
+    if (view->floor_w != p->floor_w || view->floor_h != p->floor_h) {
         m->set |= O2N_MODE_SET_FLOOR;
         m->floor_w = view->floor_w;
         m->floor_h = view->floor_h;
     }
-    if (strcmp(view->upscaling, cfg->upscaling) != 0) {
+    if (strcmp(view->upscaling, p->upscaling) != 0) {
         m->set |= O2N_MODE_SET_UPSCALING;
         memcpy(m->upscaling, view->upscaling, sizeof(m->upscaling));
     }
-    if (view->texture_size != cfg->texture_size) {
+    if (view->texture_size != p->texture_size) {
         m->set |= O2N_MODE_SET_TEXTURE;
         m->texture_size = view->texture_size;
     }
@@ -2726,7 +2798,7 @@ bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
         for (uint32_t e = 0; e < k && !seen; e++) {
             seen = choice_covers(name, gi ? gi->option[e].name : view->option_name[e]);
         }
-        if (seen || upscale_member(gi, name) || same_choice(gi, cfg, view, name)) {
+        if (seen || upscale_member(gi, name) || same_choice(gi, p, view, name)) {
             continue;
         }
         /* With gi every member's state is written, so the section also

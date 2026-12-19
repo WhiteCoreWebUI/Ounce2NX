@@ -91,12 +91,28 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
-/* Per-mode settings (settings.ini [handheld] and [docked] sections), indexed
-   by the console's operation mode as am gives it: 0 handheld, 1 docked. */
+/* Per-mode settings: settings.ini sections named after sys-clk's profiles
+   (retronx-team/sys-clk, SysClkProfile and its config.ini keys):
+   [handheld], [docked], [handheld_charging], [handheld_charging_usb] and
+   [handheld_charging_official]. Handheld and docked keep the indexes of
+   am's operation mode (0 handheld, 1 docked). The console is in one of
+   handheld, docked, handheld_charging_usb or handheld_charging_official
+   (o2n_mode_profile); handheld_charging is never the console's profile
+   itself, only what both charger profiles fall back to. */
 enum {
     O2N_MODE_HANDHELD = 0,
     O2N_MODE_DOCKED = 1,
-    O2N_MODE_COUNT = 2,
+    O2N_MODE_CHARGING = 2,          /* handheld_charging */
+    O2N_MODE_CHARGING_USB = 3,      /* handheld_charging_usb */
+    O2N_MODE_CHARGING_OFFICIAL = 4, /* handheld_charging_official */
+    O2N_MODE_COUNT = 5,
+};
+/* psm's charger types (libnx PsmChargerType). */
+enum {
+    O2N_CHARGER_NONE = 0,          /* Unconnected */
+    O2N_CHARGER_ENOUGH_POWER = 1,  /* EnoughPower: the official charger, a dock's supply */
+    O2N_CHARGER_LOW_POWER = 2,     /* LowPower: a lower-power USB-PD supply */
+    O2N_CHARGER_NOT_SUPPORTED = 3, /* NotSupported: no common USB-PD mode */
 };
 /* Which keys a section sets (O2nModeSection set). */
 enum {
@@ -237,13 +253,15 @@ typedef struct {
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
-    /* Per-mode profiles: optional [handheld] and [docked] sections after
-       the base keys (every key after a section header belongs to that
-       section). Their keys override the base settings while the console is
-       in that mode (the console's real mode, not console_mode): fps_limit,
+    /* Per-mode profiles: optional sections after the base keys, named
+       after sys-clk's profiles (O2N_MODE_*; every key after a section
+       header belongs to that section). Their keys override the base
+       settings while the console is in that profile (the console's real
+       mode, not console_mode, and its charger), through the fallback chain
+       (o2n_config_for_mode): fps_limit,
        render, dynamic, dynamic_floor, upscaling, texture_size and option
-       lines. The runtime picks the section of the mode the console is in
-       at boot and follows dock changes while the game runs
+       lines. The runtime picks the profile the console is in at boot and
+       follows dock and charger changes while the game runs
        (src/runtime/modeprof.c); the settings app keeps the sections when it
        rewrites the file. */
     O2nModeSection mode[O2N_MODE_COUNT];
@@ -263,17 +281,33 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on);
-/* "handheld", "docked", or "?" for another value. */
+/* A profile's section name ("handheld", "handheld_charging_usb", ...; sys-clk's
+   names), or "?" for another value. */
 const char *o2n_mode_name(uint32_t mode);
+/* The profile of the console: docked when operation mode is 1 (docked);
+   else by the charger type (O2N_CHARGER_*), as sys-clk's
+   Board::GetProfile: EnoughPower handheld_charging_official, LowPower
+   handheld_charging_usb, anything else (none, NotSupported, unknown: -1)
+   handheld. */
+uint32_t o2n_mode_profile(int op_mode, int charger);
+/* The profile mode's settings fall back to for a key its section does not
+   set (sys-clk's Config::GetAutoClockHz order): the charger profiles to
+   handheld_charging, handheld_charging to handheld; handheld and docked to
+   the base settings (-1). */
+int o2n_mode_parent(uint32_t mode);
 /* Whether mode's section sets anything. */
 bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode);
-/* out = cfg with mode's section on top (out may be cfg): each key the
-   section sets replaces the base one (its *_set flag set too), and its
-   option choices replace the base choices for the same option, or for a
-   group member the base choices for every member of that group. Sections
-   and the ignored lines are copied as they are. A mode without a section
-   (or out of range) gives cfg. */
+/* out = cfg with mode's sections on top, from the last fallback to mode
+   itself (handheld_charging_usb: [handheld], then [handheld_charging], then
+   [handheld_charging_usb]; out may be cfg): each key a section sets
+   replaces the one below (its *_set flag set too), and its option choices
+   replace those below for the same option, or for a group member those for
+   every member of that group. Sections and the ignored lines are copied as
+   they are. A mode out of range gives cfg. */
 void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out);
+/* The nearest profile in mode's fallback chain, mode excluded, whose
+   section sets anything, or -1 when none does (the base settings). */
+int o2n_mode_fallback(const O2nConfig *cfg, uint32_t mode);
 /* Replaces dst's choices for option `name` (for a group member: for every
    member of its group) by src's. False when dst has no room. */
 bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name);
@@ -1600,9 +1634,10 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
 /* Section edits (the settings app): sets mode's
    section from view, a full set of settings for that mode: each per-mode
-   key whose value differs from cfg's base value is stored, the others are
-   dropped (the base then decides), and so are option choices (per option,
-   or per group) that give what the base gives: with gi, by what is on
+   key whose value differs from what mode falls back to (the settings of
+   o2n_mode_parent; the base for handheld and docked) is stored, the others
+   are dropped (the fallback then decides), and so are option choices (per
+   option, or per group) that give what the fallback gives: with gi, by what is on
    (o2n_option_on, the upscale group excluded: upscaling decides it);
    without, by the choice lines themselves. False when the section has no
    room for the option choices. */
