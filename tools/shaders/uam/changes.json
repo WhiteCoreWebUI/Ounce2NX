@@ -143,6 +143,11 @@
       "id": "f7c8162127dce762",
       "what": "WhiteCoreWebUI's 06040cc (his id 70b55842b14915bf): Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
       "rule": [{"glsl": "\\bo2nGlobalLoad4\\s*\\("}]
+    },
+    {
+      "id": "a34302cfaa10b644",
+      "what": "a pixel shader with '#pragma o2n_omap 0x00000000' (emitted by the translator when the Switch 2 header's omap_target is 0, e.g. a discard-only depth pass or an atomic/imageStore-only shader) keeps omap_target = 0 instead of uam's numColourResults == 0 fallback setting RT0 = 0xf (which wrote uninitialized registers into a still-bound colour target, causing neon/white sky bands in Zelda: Ocarina of Time). Shaders without #pragma o2n_omap compile as before",
+      "rule": [{"glsl": "o2n_omap"}]
     }
   ]
 }

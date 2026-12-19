@@ -73,10 +73,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             }
 
             // Ounce2NX: a pixel shader whose header writes only some components of a colour target (a G-buffer pass that
-            // leaves a channel to the draws before it): the header's output map, for uam with its Ounce2NX patch to list
-            // the same components. The GPU leaves the others as they are; without the map uam lists all four and the GPU
-            // writes whatever the unwritten registers hold. Other GLSL compilers ignore the line.
-            if (context.Definitions.Stage == ShaderStage.Fragment && HasPartialOmapTarget(context.Definitions.OmapTargets))
+            // leaves a channel to the draws before it), or no colour targets at all (omap_target == 0, e.g. a discard-only
+            // depth pass or a global-store/atomic-only shader): emit the header's output map for uam with its Ounce2NX
+            // patch so uam lists the same components (and does not synthesize RT0 = 0xf when omap_target == 0).
+            // Other GLSL compilers ignore the line.
+            if (context.Definitions.Stage == ShaderStage.Fragment && HasPartialOrZeroOmapTarget(context.Definitions.OmapTargets))
             {
                 context.AppendLine($"#pragma o2n_omap 0x{(uint)context.Definitions.OmapTargets:x8}");
             }
@@ -294,9 +295,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             };
         }
 
-        // Ounce2NX: whether a colour target of an output map has some components but not all four.
-        private static bool HasPartialOmapTarget(int omapTargets)
+        // Ounce2NX: whether an output map writes no colour targets at all, or writes only some components of a target.
+        private static bool HasPartialOrZeroOmapTarget(int omapTargets)
         {
+            if (omapTargets == 0)
+            {
+                return true;
+            }
+
             for (int rt = 0; rt < 8; rt++)
             {
                 int mask = (omapTargets >> (rt * 4)) & 0xf;
