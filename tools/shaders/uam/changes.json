@@ -133,6 +133,11 @@
       "rule": [
         {"module": "neg_add"}
       ]
+    },
+    {
+      "id": "ce2cf37fe60d815e",
+      "what": "WhiteCoreWebUI's b57cdf8 (his id 50ab618b54604395): an aligned raw global vector load (o2nGlobalLoad2, o2nGlobalLoad3, o2nGlobalLoad4; from size-aligned Switch 2 LDG.64/LDG.128 over page-aligned gmem entries) is one 64- or 128-bit load in handleLOAD, not two to four 32-bit ones that MemoryOpt::combineLd had to merge again. combineLd refuses indirect loads in compute programs, so compute shaders and the emulated task and mesh shaders got LDG.E.32 x4 where they now get LDG.E.128 (the gain). The change is in the converter for every stage, so vertex and pixel shaders with these loads are compiled again too",
+      "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
     }
   ]
 }

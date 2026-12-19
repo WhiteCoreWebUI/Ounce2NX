@@ -689,7 +689,7 @@ index 04717c8..667d754 100644
  }
  
 diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
-index 7ac4268..bf4d268 100644
+index 7ac4268..21daa5c 100644
 --- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 +++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
 @@ -90,7 +90,13 @@ public:
@@ -767,7 +767,7 @@ index 7ac4268..bf4d268 100644
  void
  Converter::handleLOAD(Value *dst0[4])
  {
-@@ -2730,6 +2757,27 @@ Converter::handleLOAD(Value *dst0[4])
+@@ -2730,8 +2757,81 @@ Converter::handleLOAD(Value *dst0[4])
        ind = fetchSrc(tgsi.getSrc(0).getIndirect(0), 0, 0);
  
     switch (tgsi.getSrc(0).getFile()) {
@@ -794,8 +794,62 @@ index 7ac4268..bf4d268 100644
 +      break;
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
++      if (isRawGlobal(tgsi.getSrc(0))) {
++         /* Ounce2NX change: o2nGlobalLoad2 and o2nGlobalLoad4 come from
++          * naturally aligned 64/128-bit hardware LDG instructions (and gmem
++          * table entries are page-aligned). Emit one 128-bit or 64-bit OP_LOAD
++          * for aligned contiguous channels directly, because MemoryOpt::combineLd
++          * refuses indirect loads in TYPE_COMPUTE (mesh/task/compute shaders)
++          * where generic SSBO pointers may be unaligned. */
++         uint32_t mask = 0;
++         bool identity = true;
++         for (c = 0; c < 4; ++c) {
++            if (!dst0[c])
++               continue;
++            mask |= 1u << c;
++            if (tgsi.getSrc(0).getSwizzle(c) != c)
++               identity = false;
++         }
++         if (identity && (mask == 0xf || (mask & 0x3) == 0x3 || (mask & 0xc) == 0xc)) {
++            auto emitRawVec = [&](int first, int count) {
++               const DataType ty = typeOfSize(count * 4);
++               Value *off = rawGlobalAddress();
++               Symbol *sym = makeSym(TGSI_FILE_MEMORY, r, -1, first, first * 4);
++               sym->reg.size = count * 4;
++               Instruction *ld = mkLoad(ty, dst0[first], sym, off);
++               for (int k = 1; k < count; ++k)
++                  ld->setDef(k, dst0[first + k]);
++               ld->cache = tgsi.getCacheMode();
++               if (ind)
++                  ld->setIndirect(0, 1, ind);
++            };
++            if (mask == 0xf) {
++               emitRawVec(0, 4);
++            } else {
++               if ((mask & 0x3) == 0x3) {
++                  emitRawVec(0, 2);
++               } else {
++                  if (mask & 0x1)
++                     emitRawVec(0, 1);
++                  if (mask & 0x2)
++                     emitRawVec(1, 1);
++               }
++               if ((mask & 0xc) == 0xc) {
++                  emitRawVec(2, 2);
++               } else {
++                  if (mask & 0x4)
++                     emitRawVec(2, 1);
++                  if (mask & 0x8)
++                     emitRawVec(3, 1);
++               }
++            }
++            break;
++         }
++      }
        for (c = 0; c < 4; ++c) {
-@@ -2740,7 +2788,10 @@ Converter::handleLOAD(Value *dst0[4])
+          if (!dst0[c])
+             continue;
+@@ -2740,7 +2840,10 @@ Converter::handleLOAD(Value *dst0[4])
           Symbol *sym;
           uint32_t src0_component_offset = tgsi.getSrc(0).getSwizzle(c) * 4;
  
@@ -807,7 +861,7 @@ index 7ac4268..bf4d268 100644
              off = NULL;
              sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
                            tgsi.getSrc(1).getValueU32(0, info) +
-@@ -2887,7 +2938,12 @@ Converter::handleSTORE()
+@@ -2887,7 +2990,12 @@ Converter::handleSTORE()
  
           Symbol *sym;
           Value *off;
@@ -821,7 +875,7 @@ index 7ac4268..bf4d268 100644
              off = NULL;
              sym = makeSym(tgsi.getDst(0).getFile(), r, -1, c,
                            tgsi.getSrc(0).getValueU32(0, info) + 4 * c);
-@@ -3004,9 +3060,10 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3004,9 +3112,10 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
              continue;
  
           Instruction *insn;
@@ -834,7 +888,7 @@ index 7ac4268..bf4d268 100644
              sym = makeSym(tgsi.getSrc(0).getFile(), r, -1, c,
                            tgsi.getSrc(1).getValueU32(c, info));
           else
-@@ -3015,7 +3072,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
+@@ -3015,7 +3124,7 @@ Converter::handleATOM(Value *dst0[4], DataType ty, uint16_t subOp)
              insn = mkOp3(OP_ATOM, ty, dst, sym, fetchSrc(2, c), fetchSrc(3, c));
           else
              insn = mkOp2(OP_ATOM, ty, dst, sym, fetchSrc(2, c));
