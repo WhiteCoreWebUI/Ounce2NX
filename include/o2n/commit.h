@@ -286,6 +286,16 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
    uses the chunk: a write between the steps is lost. */
 uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
 
+/* Gives back a 4 KiB-aligned sub-range [addr, addr + size) wholly inside one
+   mapped lazy chunk whose content is no longer needed: marks the chunk as
+   having holes before and after unmap, so o2n_commit_range and faults map
+   missing pages back on demand. Delegates to o2n_commit_drop when size equals
+   the chunk size. Returns 0 on success (also when the chunk is not mapped),
+   or a non-zero error code if invalid, holes are off, compressed, or unmap
+   failed. */
+uint32_t o2n_commit_drop_pages(O2nCommit *c, uint64_t addr, uint64_t size,
+                               O2nCommitMapFn unmap);
+
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u
 
