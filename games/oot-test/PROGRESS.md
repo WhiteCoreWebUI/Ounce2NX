@@ -2798,6 +2798,20 @@ frame? For comparison, the same route with `texture_size = 512` or Texture memor
 
 **Result.** Not tested yet.
 
+### EVT212 (12-19)
+
+**Change.** `memory_pack_burst = urgent` (not the profile's default) and burst ticks counted by
+cause; frame pacing tells restores on the graphics service thread; rows for the costly model
+d1cb997b and the rain mesh acf47e25.
+
+EVT211 on the console (battery): both alias self-tests passed (2D array and 3D); texture 588 is
+a 3D BC4 texture and its 128 slice targets are now drawn through the alias, but Lon Lon Ranch's
+fence and the ivy stems still show as plain sky (the fence's posts with the sky's gradient), so
+588 was not their cause. Model meshlets: Vertex shaders crashed at boot (data abort at o2n+0x36ed0,
+lr main+0xa618, far 0x10, before any mesh draw).
+
+**Result.** Not tested yet.
+
 ### EVT211 (12-19)
 
 **Change.**
