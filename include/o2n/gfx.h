@@ -411,6 +411,9 @@ void o2n_nvn_set_queue_times(bool on);
 /* gpu_flow_half (o2n/config.h): the mist's velocity in one frame of `every`,
    0 in all. Boot, before the game. */
 void o2n_nvn_set_flow_half(uint32_t every);
+/* gpu_fog_light_half (o2n/config.h): the fog's light step in one frame of
+   `every`, 0 in all. Boot, before the game. */
+void o2n_nvn_set_fog_light_half(uint32_t every);
 /* gpu_mesh_cond (o2n/config.h). Boot, before the game. */
 void o2n_nvn_set_mesh_cond(bool on);
 void o2n_nvn_set_mesh_indexed(bool on);

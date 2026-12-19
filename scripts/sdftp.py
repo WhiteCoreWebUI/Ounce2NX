@@ -1020,15 +1020,16 @@ def read_clear_known(path):
     return v
 
 
-def read_flow_half(path):
-    """The profile's 'gpu_flow_half = off|on|quarter' value, or None."""
-    lines = read_key_lines(path, "gpu_flow_half")
+def read_flow_half(path, key="gpu_flow_half"):
+    """The profile's '<key> = off|on|quarter' value (gpu_flow_half,
+    gpu_fog_light_half), or None."""
+    lines = read_key_lines(path, key)
     if not lines:
         return None
     at, v = lines[-1]
     v = v.strip()
     if v not in ("off", "on", "quarter"):
-        die("%s: gpu_flow_half must be off, on or quarter" % at)
+        die("%s: %s must be off, on or quarter" % (at, key))
     return v
 
 
@@ -2472,6 +2473,11 @@ def ini_text(profile, exefs=None):
         info += "# How often the low mist's velocity is made: on, in every other frame (o2n/config.h).\n"
         info += "gpu_flow_half = %s\n" % fh
         print("game.ini: gpu_flow_half = %s" % fh)
+    flh = read_flow_half(profile, "gpu_fog_light_half")
+    if flh:
+        info += "# How often the fog's light step runs: on, in every other frame (o2n/config.h).\n"
+        info += "gpu_fog_light_half = %s\n" % flh
+        print("game.ini: gpu_fog_light_half = %s" % flh)
     bw = read_on_off(profile, "gpu_black_watch")
     if bw:
         info += "# Whether every frame is checked for black in nine places (o2n/config.h).\n"

@@ -73,6 +73,7 @@
 #include "o2n/util.h"
 #include "o2n/gmem_cache.h"
 #include "o2n/flowhalf.h"
+#include "o2n/foglight.h"
 #include "o2n/foggrid.h"
 #include "o2n/queuetimes.h"
 
@@ -24309,6 +24310,31 @@ static void flow_window_log(uint64_t n)
     g_flow.rounds = g_flow.left = 0;
 }
 
+/* --- the fog's light step in every other frame (gpu_fog_light_half) -----------------
+ *
+ * WhiteCoreWebUI's (ae7090a). o2n/foglight.h says which dispatches and when. The light grids
+ * are the step's alone, so the frames between read those of the frame
+ * before. The game's barriers and events around it stay. Service thread. */
+static bool g_fog_light_half;
+static O2nFogLight g_fog_light;
+
+void o2n_nvn_set_fog_light_half(uint32_t every)
+{
+    g_fog_light_half = every != 0;
+    g_fog_light.every = every;
+}
+
+static void fog_light_window_log(uint64_t n)
+{
+    if (!g_fog_light_half) {
+        return;
+    }
+    O2N_INFO("frame pacing: fog: its light step was due %lu times in %lu frames and left out "
+             "%lu times (gpu_fog_light_half)",
+             (unsigned long)g_fog_light.due, (unsigned long)n, (unsigned long)g_fog_light.left);
+    g_fog_light.due = g_fog_light.left = 0;
+}
+
 static void event_op(NvnQueueHost *q, const RecEvent *r)
 {
     DkMemBlock mb;
@@ -26940,6 +26966,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             o2n_flow_skip(&g_flow, cs->key, (uint32_t)(q - g_nvn.queues), g_presents_seen)) {
             break;
         }
+        if (g_fog_light_half && cs && o2n_fog_light_skip(&g_fog_light, cs->key, g_presents_seen)) {
+            break;
+        }
         if (g_fog_percent && cs) {
             fog_fill(q, cs);
         }
@@ -27349,6 +27378,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                 O2N_INFO("NVN: gpu_skip: the first dispatch with a listed shader is left out");
             }
             skip_log_dispatch(q, cs, NULL);
+            break;
+        }
+        if (g_fog_light_half && cs && o2n_fog_light_skip(&g_fog_light, cs->key, g_presents_seen)) {
             break;
         }
         compute_wait(q, CW_DISPATCH);
@@ -32273,6 +32305,7 @@ static void fp_pass_log(uint64_t n)
     bw_window_log(n);
     fog_window_log(n);
     flow_window_log(n);
+    fog_light_window_log(n);
     lc_window_log(n);
     O2N_INFO("frame pacing: the runtime's shader cache invalidations %lu.%lu a frame, %lu.%lu of "
              "them without the instruction cache (gpu_data_invalidate %s, now %s)",
