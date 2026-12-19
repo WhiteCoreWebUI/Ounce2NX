@@ -1037,6 +1037,17 @@ typedef struct {
        refuses. */
     uint32_t mesh_cond_ind;
     uint32_t mesh_cond_ind_bad_line;
+    /* gpu_mesh_empty_skip = off | on | alternate (off): an indirect mesh draw
+       without a task shader that has no workgroup to run (its record's count
+       0, or held back by gpu_mesh_cond_ind) still runs one, which runs the
+       whole mesh body. On: meshfix gives that one gpu_mesh_thin's byte 1, so
+       it skips the body (255 workgroup numbers in 256) and writes unused
+       primitives only; modules from before gpu_mesh_thin ignore it
+       (nvn_dk.c MESHFIX_EMPTY). O2N_MESH_BATCH_* values; alternate switches
+       with every frame pacing summary. An invalid value sets
+       mesh_empty_bad_line; the boot refuses. */
+    uint32_t mesh_empty;
+    uint32_t mesh_empty_bad_line;
     /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
        texture after nvnTextureInitialize and never flushes is put in the X1's
        order when a command binds the texture (nvn.c raw_bound). An invalid

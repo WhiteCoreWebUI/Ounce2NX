@@ -329,6 +329,9 @@ void o2n_nvn_set_mesh_batch_ind(uint32_t mode);
 /* gpu_mesh_cond_ind (o2n/config.h, O2N_MESH_BATCH_*). Boot, before the
    game. */
 void o2n_nvn_set_mesh_cond_ind(uint32_t mode);
+/* gpu_mesh_empty_skip (o2n/config.h, O2N_MESH_BATCH_*). Boot, before the
+   game. */
+void o2n_nvn_set_mesh_empty_skip(uint32_t mode);
 
 /* tex_bind_convert (o2n/config.h). Boot, before the game. */
 void o2n_nvn_raw_on(bool on);

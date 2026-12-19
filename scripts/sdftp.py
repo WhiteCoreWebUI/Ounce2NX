@@ -2530,6 +2530,12 @@ def ini_text(profile, exefs=None):
         info += "# in their compute steps too (o2n/config.h).\n"
         info += "gpu_mesh_cond_ind = %s\n" % mci
         print("game.ini: gpu_mesh_cond_ind = %s" % mci)
+    mes = read_choice(profile, "gpu_mesh_empty_skip", ("off", "on", "alternate"))
+    if mes:
+        info += "# Whether an indirect mesh draw with no workgroup to run skips the mesh body in\n"
+        info += "# the one it runs anyway (o2n/config.h).\n"
+        info += "gpu_mesh_empty_skip = %s\n" % mes
+        print("game.ini: gpu_mesh_empty_skip = %s" % mes)
     for at, v in read_key_lines(profile, "tex_bind_convert"):
         if v not in ("on", "off"):
             die("%s: tex_bind_convert must be on or off" % at)

@@ -13731,6 +13731,24 @@ void o2n_nvn_set_mesh_cond_ind(uint32_t mode)
     g_mcond_ind = mode != O2N_MESH_BATCH_OFF;
 }
 
+/* gpu_mesh_empty_skip (o2n/config.h): an indirect mesh draw without tasks
+   has MESHFIX_EMPTY in its parameter word 15, and meshfix, when it finds no
+   workgroup to run (the game's count 0, or held back by gpu_mesh_cond_ind),
+   sets word 7's gpu_mesh_thin byte to 1: the one workgroup it dispatches
+   anyway then skips the mesh body, which for the colour pass's foliage
+   shaders is one warp alone on the GPU for its whole run. A module built
+   before gpu_mesh_thin (EVT192) runs the body as before. The mode, and
+   whether it is on now (alternate switches it in fp_window_log). */
+#define MESHFIX_EMPTY 0x454D5054u /* shaders/meshfix_csh.glsl */
+static uint32_t g_mesh_empty_mode;
+static bool g_mesh_empty;
+
+void o2n_nvn_set_mesh_empty_skip(uint32_t mode)
+{
+    g_mesh_empty_mode = mode;
+    g_mesh_empty = mode != O2N_MESH_BATCH_OFF;
+}
+
 static DkShader g_meshfix;
 static uint8_t g_meshfix_state; /* 0 not made yet, 1 ready, 2 failed */
 static uint64_t g_pass_first; /* the pass summaries' start (below, pass_frame) */
@@ -16358,6 +16376,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         w[7] = (indexed ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         w[13] = tpw;
         w[14] = tn;
+        w[15] = !ts && ind && g_mesh_empty ? MESHFIX_EMPTY : 0u; /* gpu_mesh_empty_skip */
         if (ts) {
             w[4] = w[5] = w[6] = 1u;
             w[9] = 1u;
@@ -17045,6 +17064,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         }
         w[13] = tpw;
         w[14] = nt;
+        w[15] = !ts && r->ind && g_mesh_empty ? MESHFIX_EMPTY : 0u; /* gpu_mesh_empty_skip */
         /* gpu_mesh_indexed: unused triangles as ones of no area (o2n_mesh.py). */
         w[7] = (vsi ? 1u : 0u) | (g_thin_n ? mesh_thin_of(ms) << 8 : 0u); /* gpu_mesh_thin */
         if (targs) {
@@ -34861,6 +34881,9 @@ static void fp_window_log(void)
     }
     if (g_mcond_ind_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
         g_mcond_ind = !g_mcond_ind;
+    }
+    if (g_mesh_empty_mode == O2N_MESH_BATCH_ALTERNATE && ALT_FLIP()) {
+        g_mesh_empty = !g_mesh_empty;
     }
 #undef ALT_FLIP
 }

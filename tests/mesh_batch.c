@@ -498,6 +498,7 @@ void o2n_dkCmdBufSetRenderEnable(DkCmdBuf cb, uint32_t mode, DkGpuAddr a)
 #define MESH_SB_VTX 14u
 #define MESH_SB_IDX 15u
 #define MESH_SB_TPAY 11u
+#define MESHFIX_EMPTY 0x454D5054u
 #define MESH_SB_TARGS 12u
 enum { SH_TASK = 1, SH_MESH, SH_CHECK, SH_FIX, SH_CS, SH_PASSVS, SH_GFX };
 enum { A_COMPUTE, A_ATOMIC, A_DRAW, A_CONST, A_PUSH, A_REPORT, A_COPY };
@@ -555,6 +556,7 @@ static uint64_t g_clock, g_fence_no;
 static bool g_hold; /* the GPU does not move (a wait with a time limit runs out) */
 static uint64_t g_soft; /* compute steps that read a uniform update not waited for */
 static uint64_t g_ran[8];
+static uint64_t g_empty; /* meshfix runs that found no workgroup (gpu_mesh_empty_skip) */
 
 static void note(struct ModelQueue *g, uint64_t h)
 {
@@ -786,6 +788,11 @@ static void run_dispatch(struct ModelQueue *g, uint32_t groups)
         put(b[1].addr, 0, b[1].size, &rec[1], 4);
         put(b[1].addr, 12, b[1].size, w, 16);
         put(b[1].addr, 32, b[1].size, w + 5, 20);
+        if (!m && tp[15] == MESHFIX_EMPTY) { /* gpu_mesh_empty_skip */
+            const uint32_t thin = (tp[7] & 0xFFFF00FFu) | 0x100u;
+            put(b[1].addr, 28, b[1].size, &thin, 4);
+            g_empty++;
+        }
         return;
     }
     if (d->kind == SH_CHECK) { /* shaders/meshcull_csh.glsl */
@@ -2208,7 +2215,7 @@ static void give_up(uint32_t qi)
 typedef struct {
     uint64_t errors, nlog[2], waits[2], idle[2], mesh, batches, batched, most_pend, splits, spills,
         soft, launched[2], counted[2], over, harvested, go, ran[8], cs_rounds, ended[16], forgot,
-        given_up, hidden, copies, light1, light2, condind[3];
+        given_up, hidden, copies, light1, light2, condind[3], empty;
 } Result_;
 
 static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list, FILE *out)
@@ -2225,6 +2232,7 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     /* gpu_mesh_cond_ind: in two seeds of three, indirect draws without tasks
        under a condition hold their workgroups back too. */
     o2n_nvn_set_mesh_cond_ind(seed % 3 != 1 ? O2N_MESH_BATCH_ON : O2N_MESH_BATCH_OFF);
+    o2n_nvn_set_mesh_empty_skip(seed & 1 ? O2N_MESH_BATCH_ON : O2N_MESH_BATCH_OFF);
     o2n_nvn_set_cond_wait(O2N_COND_WAIT_STORES);
     o2n_nvn_set_data_invalidate(seed & 1 ? O2N_DATA_INVALIDATE_ON : O2N_DATA_INVALIDATE_OFF);
     o2n_nvn_set_bind_cache(O2N_BIND_CACHE_ON);
@@ -2306,6 +2314,7 @@ static void play(uint32_t seed, uint32_t frames, uint32_t mode, bool wrong_list,
     /* gpu_mesh_cond_ind: the draws held back, and of those still in the
        trail, the ones the condition let go and the ones it rejected. */
     res.condind[0] = g_mcond_ind_draws;
+    res.empty = g_empty;
     for (uint32_t d = 0; g_tt_state == 1 && d < TT_SLOTS; d++) {
         if (g_tt_d[d].cond == TT_COND_IND) {
             res.condind[*tt_go(d) ? 1 : 2]++;
@@ -2378,6 +2387,12 @@ int main(int argc, char **argv)
                "let go, %lu rejected\n",
                (unsigned long)x->condind[0], (unsigned long)x->condind[1],
                (unsigned long)x->condind[2]);
+        printf("  %lu meshfix runs found no workgroup and skip the body (gpu_mesh_empty_skip)\n",
+               (unsigned long)x->empty);
+        if ((seed & 1) && x->empty < 3) {
+            printf("too few empty indirect draws for gpu_mesh_empty_skip\n");
+            fail = 1;
+        }
         if (seed % 3 != 1 && (!x->condind[1] || !x->condind[2])) {
             printf("too few indirect draws held back by gpu_mesh_cond_ind\n");
             fail = 1;

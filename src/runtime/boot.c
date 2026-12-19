@@ -2138,6 +2138,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_mesh_cond_ind must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->mesh_cond_ind_bad_line);
     }
+    if (gi->mesh_empty_bad_line) {
+        FAIL("%s line %u: gpu_mesh_empty_skip must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->mesh_empty_bad_line);
+    }
     if (gi->tex_bind_bad_line) {
         FAIL("%s line %u: tex_bind_convert must be on or off", O2N_GAME_INFO_NAME,
              gi->tex_bind_bad_line);
@@ -3242,6 +3246,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "(gpu_mesh_cond_ind %s)",
                  O2N_GAME_INFO_NAME, gi->mesh_cond_ind == O2N_MESH_BATCH_ON ? "" : ", in turns",
                  gi->mesh_cond_ind == O2N_MESH_BATCH_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_mesh_empty_skip(gi->mesh_empty);
+    if (gi->mesh_empty != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("%s: an indirect mesh draw without a task shader that has no workgroup to run "
+                 "skips the mesh body in the one it runs anyway%s (gpu_mesh_empty_skip %s)",
+                 O2N_GAME_INFO_NAME, gi->mesh_empty == O2N_MESH_BATCH_ON ? "" : ", in turns",
+                 gi->mesh_empty == O2N_MESH_BATCH_ON ? "on" : "alternate");
     }
     o2n_nvn_raw_on(gi->tex_bind);
     if (gi->tex_bind) {

@@ -96,6 +96,10 @@ class TaskArgs(unittest.TestCase):
         meshfix=(ROOT/'src/runtime/shaders/meshfix_csh.glsl').read_text()
         fix={int(k):v.strip() for k,v in re.findall(r'par\[(\d+)\] = ([^;]+);',meshfix)}
         ours={int(k):v.strip() for k,v in re.findall(r'o2n_ta\[(\d+)\] = ([^;]+);',self.glsl)}
+        # gpu_mesh_empty_skip: word 7 only for an indirect draw without tasks that has nothing to
+        # run (word 15 at nvn_dk.c's MESHFIX_EMPTY), never one whose tasks write the arguments.
+        self.assertIn('if (n == 0u && par[15] == 0x454D5054u)',meshfix)
+        del fix[7]
         self.assertEqual(set(fix),set(ours)-{12})
         self.assertEqual(ours[12],'0u')  # an indexed indirect draw's first instance
         for k in (5,6,9,10,11):
