@@ -2827,13 +2827,27 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### EVT215 (12-19)
+
+**Change.** Only textures with levels left out get a block of their own; the rest share their
+2 MiB window's block. Blocks are freed in uncached pools too. Refusal floors by purpose: textures
+below 4.5 MiB free, pools and buffers below 3 MiB, a queue's ring and spill slices only at the
+1 MiB stop.
+
+**Result.** Not tested yet.
+
 ### EVT214 (12-19)
 
 **Change.** Texture blocks of their own (texture_size) go with their textures, and new nvmap
 handles and GPU mappings are refused before nvdrv's 24 MiB runs out (o2n/nvroom.h);
 `memory_pack_burst = on` again.
 
-**Result.** Not tested yet.
+**Result.** The console stayed up, but the game hung on a black screen after the Spirit Temple's
+loading screen. No texture block was ever freed (5421 live of 5421 made: the release skipped
+uncached pools, and every pool is uncached under gpu_cached_pools uncached), so nvdrv's memory
+fell to the 3 MiB floor; 2029 refusals, among them (inferred) a spill slice of queue 2's command
+ring, and the graphics service then waited on the GPU for good (the EVT148 deadlock). Runs since
+EVT206 with texture_size 512 or 1024 bottomed out at 0.4-8 MiB free, full at 10.8-14 MiB.
 
 ### EVT213 (12-19)
 
