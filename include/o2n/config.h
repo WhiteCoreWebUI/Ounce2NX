@@ -888,6 +888,14 @@ typedef struct {
     uint32_t mesh_batch_ntasks;
     uint64_t mesh_batch_tasks[O2N_MESH_BATCH_TASKS_MAX];
     uint32_t mesh_batch_bad_line;
+    /* gpu_mesh_batch_ind = off | on | alternate (off, WhiteCoreWebUI): with
+       gpu_mesh_batch, indirect mesh draws join the batches too, each taking
+       the ring room of its largest count; their meshfix runs go into a step
+       of their own between the pushes and the tasks (nvn_dk.c mb_draw).
+       O2N_MESH_BATCH_* values. An invalid value sets
+       mesh_batch_ind_bad_line; the boot refuses. */
+    uint32_t mesh_batch_ind;
+    uint32_t mesh_batch_ind_bad_line;
     /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
        texture after nvnTextureInitialize and never flushes is put in the X1's
        order when a command binds the texture (nvn.c raw_bound). An invalid

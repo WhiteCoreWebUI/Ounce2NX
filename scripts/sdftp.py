@@ -2501,6 +2501,11 @@ def ini_text(profile, exefs=None):
         info += "".join("gpu_mesh_batch_tasks = %s\n" % " ".join(mbkeys[i:i + 4])
                         for i in range(0, len(mbkeys), 4))
         print("game.ini: gpu_mesh_batch = %s, %d task shader(s)" % (mb, len(mbkeys)))
+    mbi = read_choice(profile, "gpu_mesh_batch_ind", ("off", "on", "alternate"))
+    if mbi:
+        info += "# Whether indirect mesh draws join the batches too (o2n/config.h).\n"
+        info += "gpu_mesh_batch_ind = %s\n" % mbi
+        print("game.ini: gpu_mesh_batch_ind = %s" % mbi)
     for at, v in read_key_lines(profile, "tex_bind_convert"):
         if v not in ("on", "off"):
             die("%s: tex_bind_convert must be on or off" % at)
