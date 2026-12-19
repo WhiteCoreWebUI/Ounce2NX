@@ -2645,11 +2645,38 @@ to 0.22 us each, 0.25 to 0.26 before, in every window of the log: 3.5 to 5 ms of
 frame. Not felt in play. The waits were part of their cost; most of it is the reads themselves and
 the rest of the frame.
 
+### EVT204 (12-16)
+
+**Before.** A third-party package of this profile went around (EVT189's files, the game's own
+data, and a launcher of its own). The player ran it docked, then the same files with this fork's
+runtime (EVT199) instead of the package's. Both runs went from Hyrule Field to the market, its
+pot rooms and its crowded square. The GPU ran at 922 MHz.
+
+| Docked, the package's files | Package's runtime | This fork's runtime |
+|---|---|---|
+| GPU in the heavy stretches, ms a frame | 38 to 48 (70 at the end) | 40 to 44 (53 once) |
+| Most frames | 34 to 67 ms (15 to 29 fps) | 34 to 67 ms (15 to 29 fps) |
+| Frames of 1 s or more | 13 | 10 |
+
+The same speed: what felt better than the battery runs was the dock. The package's game.ini had
+one patch of its own, an adaptive frame rate (below). The stops came from shaders read in play,
+from scene changes and from GPU blocks. In the long frames of the second run, shader loads took 8
+of 32 s, in bursts of 200 to 400 shaders in one frame (about 1 s) on reaching a new place. The
+shader prefetch had read 3244 shaders ahead and dropped 2666 of them unused: it keeps 512 at most.
+
+**Change.**
+
+- `shader_prefetch_mib = 64`: the prefetch keeps up to 4096 shaders and 64 MiB, the most.
+- A Frame rate row in the settings app (`patches/90-adaptive-fps.ini`), on by default as in those
+  runs: the game paces itself at 60, 30 or 20 fps from its frame times.
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame
 of GPU time, spread over about a thousand draws a pass and the emulated mesh shaders; no single cut
-of EVT183 to EVT203 changed that. What is left, untried:
+of EVT183 to EVT204 changed that. What is left, untried:
 
 - Compute shaders with raw memory reads still have EVT164's helpers; EVT203 gave the vertex and
   pixel shaders `flat_raw` (3.5 to 5 ms a frame) and left them out.

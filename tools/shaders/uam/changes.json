@@ -6,20 +6,41 @@
     "shader pack builds take the new uam for an unknown one and compile everything again.",
     "rule: the shaders whose module the change can make different, as a list of tests (any",
     "one is enough):",
-    "  {\"glsl\": regex}            the GLSL source given to uam has a match",
+    "  {\"glsl\": regex}            the GLSL source given to uam has a match. Begin it with",
+    "                              plain letters, not a word boundary or a choice: every",
+    "                              build searches each shader it keeps, and those take 20",
+    "                              times as long",
     "  {\"constant_data\": true}    the module made by the version before has constant data",
     "                              (constbuf1 of its program)",
+    "  {\"module\": \"neg_add\"}      the module made by the version before has an ISCADD with",
+    "                              its shifted operand negated, or an IADD with both negated",
+    "                              (IADD.PO)",
+    "  {\"module\": \"branch_to_start\"}",
+    "                              a branch of the module made by the version before goes to",
+    "                              its first code bundle",
     "An empty list: no module changes. An entry without rule: every shader is compiled again.",
     "tools/shaders/o2n_shbuild.py keeps a compiled shader of an earlier version when no rule",
     "after it reaches the shader; tools/shaders/o2n_uamcheck.py compiles work folders with both",
     "versions to check a rule before it goes in.",
     "binaries: uam binaries built before uam printed its id (their hash as o2n_shbuild.py",
     "file_hash takes it) and the id they were built from. external/bin/o2n-uam.history adds the",
-    "binaries this computer built (scripts/build-shader-tools.sh)."
+    "binaries this computer built (scripts/build-shader-tools.sh).",
+    "also: versions beside the list, an older patch with only some of the later changes. as: the",
+    "listed version that makes the same modules, but for the shaders the rule reaches."
   ],
   "binaries": {
     "ba985d48441400ed": "fb141eb4223094fb"
   },
+  "also": [
+    {
+      "id": "0d11620e59bc235d",
+      "as": "5b915a8c7a831351",
+      "what": "6f5c8745a605bd60 with the output map change alone: it does not know pass-through geometry shaders",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    }
+  ],
   "changes": [
     {
       "id": "fb141eb4223094fb",
@@ -30,7 +51,8 @@
       "what": "dFdy and interpolateAtOffset no longer use a state variable that stayed 0; a shader that reads another state variable is refused",
       "rule": [
         {"constant_data": true},
-        {"glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("}
+        {"glsl": "dFdy(Fine|Coarse)?\\s*\\("},
+        {"glsl": "interpolateAtOffset\\s*\\("}
       ]
     },
     {
@@ -62,6 +84,14 @@
       "what": "a pixel shader with the line '#pragma o2n_omap <map>' (the translator's, from the Switch 2 header's output map) lists only the colour components the map lists: the GPU leaves the others of a target as they are (it listed all four and wrote whatever the unwritten registers held into the others); every other shader compiles as before",
       "rule": [
         {"glsl": "o2n_omap"}
+      ]
+    },
+    {
+      "id": "072606bc63f4bb18",
+      "what": "integer multiplies by negative constants are right: x * -5 gave -3x, x * -3 gave 5x + 1, x * -2 gave 2x + 1, and x * -2 + y as one multiply-add gave y (ISCADD with the wrong operand negated, or ISCADD or IADD with both negated, which Maxwell reads as no negation and plus one); and a block whose last forward edge is a cross edge is no longer left out (branches to it went to the shader's start)",
+      "rule": [
+        {"module": "neg_add"},
+        {"module": "branch_to_start"}
       ]
     },
     {
@@ -98,13 +128,20 @@
       "rule": [{"glsl": "^"}]
     },
     {
-      "id": "50ab618b54604395",
-      "what": "aligned raw global vector loads (o2nGlobalLoad2 and o2nGlobalLoad4, from hardware-aligned 64/128-bit Switch 2 LDG instructions over page-aligned gmem entries) emit 64/128-bit OP_LOAD directly in handleLOAD so compute, task and mesh shaders emit LDG.E.64 / LDG.E.128 instead of 2 or 4 scalar 32-bit loads (MemoryOpt::combineLd still rejects generic indirect compute SSBOs)",
+      "id": "da6143ba842fa26f",
+      "what": "upstream 0.1.6's uam (072606bc63f4bb18) and the fork's (f285b2e5483e516e) in one: upstream's fixes of an integer a * 2 and a * 1 + c that became an IADD with both operands negated (IADD.PO, a + b + 1) come in; the fork's own fixes of x * -(2^k - 1) and x * -(2^k + 1) and of a block reached by a tree edge and then a cross edge (7a5a8454816c1adf) stay in place of upstream's versions of the same (they give the same results; the block order may differ). Upstream's entry is listed before the fork's, so a shader compiled by upstream 0.1.6's uam meets the fork's rules (every shader); one compiled by the fork's meets this rule",
+      "rule": [
+        {"module": "neg_add"}
+      ]
+    },
+    {
+      "id": "ce2cf37fe60d815e",
+      "what": "WhiteCoreWebUI's b57cdf8 (his id 50ab618b54604395): an aligned raw global vector load (o2nGlobalLoad2, o2nGlobalLoad3, o2nGlobalLoad4; from size-aligned Switch 2 LDG.64/LDG.128 over page-aligned gmem entries) is one 64- or 128-bit load in handleLOAD, not two to four 32-bit ones that MemoryOpt::combineLd had to merge again. combineLd refuses indirect loads in compute programs, so compute shaders and the emulated task and mesh shaders got LDG.E.32 x4 where they now get LDG.E.128 (the gain). The change is in the converter for every stage, so vertex and pixel shaders with these loads are compiled again too",
       "rule": [{"glsl": "\\bo2nGlobalLoad[234]\\s*\\("}]
     },
     {
-      "id": "70b55842b14915bf",
-      "what": "Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
+      "id": "f7c8162127dce762",
+      "what": "WhiteCoreWebUI's 06040cc (his id 70b55842b14915bf): Instruction::clone keeps the sources' indirect operands and usedAsPtr. DeadCodeElim::checkSplitLoad clones a 128-bit load whose middle or last channel the backend finds dead; the clone of an o2nGlobalLoad4 lost its 64-bit address and emitLDG crashed (SIGSEGV in about 900 of Zelda's vertex shaders with xlate-host.json)",
       "rule": [{"glsl": "\\bo2nGlobalLoad4\\s*\\("}]
     }
   ]

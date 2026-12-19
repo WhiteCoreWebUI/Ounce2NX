@@ -121,6 +121,35 @@ The profile's keys, each with its reason, are in
 - `game_mode = handheld`: the game's docked settings are too heavy.
 - `diagnostics = off`: with it on, the game stops at boot.
 
+### Steady 20 fps
+
+gonplop found that a lower picture with a frame cap plays smoother than a
+higher one that jumps between frame rates (fork issue #2). In the Ounce menu
+and the settings app:
+
+- Frame rate: Adaptive 20/30/60 (the game picks 60, 30 or 20 fps from its own
+  frame times; the same patch as the emulators' "Adaptive FPS (Native
+  20-30-60)" mod);
+- `fps_limit = 30`, so it never goes above 30;
+- `render = 480x270` with `dynamic = on` and `dynamic_floor = 426x240`.
+
+The picture is much softer. In exchange, a lower picture leaves GPU time for
+effects the profile leaves out by default (rain, plants and ivy, shadows:
+the `gpu_skip` and `gpu_skip_shadow` lines in `profile.ini`).
+
+### Optional rows
+
+These rows of the settings app keep the game's own way by default:
+
+- Volumetric fog: Off leaves out the fog's 15 shaders (BakedMountain92, fork
+  issue #11): no haze, more fps.
+- Tree leaves: Off leaves out the trees' leaves (BakedMountain92, issue #11).
+- 30 FPS logic: On gives two logic steps to each displayed frame
+  (zqzhuhai-commits, issue #8), so the game runs at normal speed at 30 fps.
+  It is too fast at 60 fps: use it with `fps_limit = 30`.
+- Texture memory: 1024, 768 or 512 MiB for the game's texture heap instead of
+  2400. Not tested on a console yet.
+
 The patches in `patches/` are for this update only, and `profile.ini` pins
 all four modules' build IDs. The profile's title ID is not the original
 game's. Keep it: save data follows it.

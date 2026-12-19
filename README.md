@@ -16,6 +16,7 @@ Each game has a profile in `games/`, with a page of its own:
 | Mario Tennis Fever | [games/mariotennis](games/mariotennis/README.md) | In progress |
 | Fast Fusion | [games/fast-fusion](games/fast-fusion/README.md) | In progress |
 | Donkey Kong Bananza | [games/bananza](games/bananza/) | Experimental, needs overclocking |
+| Mewgenics | [games/mewgenics](games/mewgenics/) | Experimental |
 | Zelda: Ocarina of Time | [games/oot-test](games/oot-test/README.md) | Experimental, in this fork: see below |
 
 The desktop app shows experimental games. To hide them, set
@@ -24,7 +25,7 @@ The desktop app shows experimental games. To hide them, set
 ## Zelda: Ocarina of Time (this fork)
 
 This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
-2026-12-16 (EVT203):
+2026-12-16 (EVT204):
 
 - **Works:** the game boots, plays its movies, loads saves and plays. The
   menus and the 3D picture are right; `language = pt-BR` in its game.ini
@@ -41,11 +42,15 @@ This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
 - **Cut for speed:** grass, plants and ivy, rain, the 1000x1000 shadow maps;
   fewer lights, fog cells and environment map faces. The trees' leaves are
   drawn. The settings app has Object detail and Foliage distance rows
-  (EVT200, EVT201); keep them at Lower and Game's choice, as Lowest loses
-  water.
+  (EVT200, EVT201), and a Frame rate row (EVT204: adaptive 20/30/60). Keep
+  detail at Lower, as Lowest loses water. Optional rows, off by default:
+  Volumetric fog, Tree leaves, 30 FPS logic and Texture memory
+  ([the profile's page](games/oot-test/README.md#optional-rows)). Docked (GPU at 922 MHz), Hyrule
+  Field and the market run at 15 to 29 fps.
 - **The author's research ideas are done for now.** What is left untried is
   listed at the end of [PROGRESS.md](games/oot-test/PROGRESS.md#where-this-stands-12-16).
-  Pull requests are welcome.
+  Pull requests are welcome. What could go back upstream, split into small
+  PRs: [docs/upstream-prs.md](docs/upstream-prs.md).
 
 More about it:
 
@@ -56,9 +61,11 @@ More about it:
 
 ## What you need
 
-- A Switch 1 with Atmosphère, signature patches and an NSP installer
+- A Switch 1 on firmware 23.5.0 or newer, with Atmosphère, signature
+  patches and an NSP installer
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
+- Optional: your own dumps of the game's DLC
 - Your console's keys (`prod.keys`)
 - A PC with Linux, or Windows with WSL2
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a

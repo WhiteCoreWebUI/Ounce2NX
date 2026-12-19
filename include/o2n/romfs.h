@@ -120,6 +120,11 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
 #define O2N_ROMFS_PACK_INDEX "index"
 #define O2N_ROMFS_PACK_MAGIC "O2NRPAK1"
 #define O2N_ROMFS_PACK_DIR 1u
+
+/* The whole RomFS as one image built on the PC: the folder <romfs>.o2n-image
+   next to the romfs folder, holding its parts 0, 1, ... (romfs_boot.c). The
+   romfs folder itself may be missing. */
+#define O2N_ROMFS_IMAGE_SUFFIX ".o2n-image"
 #define O2N_ROMFS_PACK_MAX_ENTRIES (1u << 20)
 
 typedef struct {

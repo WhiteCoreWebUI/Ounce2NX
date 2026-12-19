@@ -344,6 +344,31 @@ int main(int argc, char **argv)
     gi = load(dir, "gpu_fog_light_half = 2\n");
     CHECK(!gi->fog_light_half && gi->queue_bad_line == 1);
     free(gi);
+    /* gpu_skip: plain keys always, "@<option>" keys only while it is on. */
+    gi = load(dir, "option = fog:game on Fog: Game's\n"
+                   "option = fog:off off Fog: Off\n"
+                   "gpu_skip = 1111111111111111 2222222222222222\n"
+                   "gpu_skip = @fog:off 3333333333333333 4444444444444444\n");
+    CHECK(gi->skip_n == 4 && !gi->skip_bad_line);
+    CHECK(!gi->skip_opt[0] && !gi->skip_opt[1] && gi->skip_opt[2] == 2 && gi->skip_opt[3] == 2);
+    CHECK(gi->skip[3] == 0x4444444444444444ull);
+    {
+        O2nConfig cfg;
+        o2n_config_defaults(&cfg);
+        CHECK(!o2n_option_on(gi, &cfg, gi->skip_opt[2] - 1u, NULL));
+        CHECK(o2n_config_set_option(&cfg, "fog:off", true));
+        CHECK(o2n_option_on(gi, &cfg, gi->skip_opt[2] - 1u, NULL));
+    }
+    free(gi);
+    gi = load(dir, "gpu_skip = @fog:off 3333333333333333\n" /* line 1: not declared */
+                   "option = fog:off off Fog: Off\n"
+                   "gpu_skip = @fog:off\n");                /* line 3: no key */
+    CHECK(gi->skip_bad_line == 1 && !gi->skip_n);
+    free(gi);
+    gi = load(dir, "option = fog:off off Fog: Off\n"
+                   "gpu_skip = @fog:off\n"); /* line 2 */
+    CHECK(gi->skip_bad_line == 2 && !gi->skip_n);
+    free(gi);
     gi = load(dir, "gpu_flow_half = on\n");
     CHECK(gi->flow_half == 1 && !gi->queue_bad_line);
     free(gi);
@@ -479,10 +504,11 @@ int main(int argc, char **argv)
     CHECK(gi->pool_share_bad_line == 0 && gi->pool_share_kib == 0);
     free(gi);
 
-    /* EVT168's two: off without a line, and a bad value keeps the last good one. */
+    /* EVT168's two: gpu_readback_cached off without a line, caller_priority
+       own (upstream v0.1.6's default), and a bad value keeps the last good one. */
     gi = load(dir, "gpu_trails = on\n");
     CHECK(!gi->readback_cached && !gi->readback_cached_bad_line);
-    CHECK(!gi->caller_prio_own && !gi->caller_prio_bad_line);
+    CHECK(gi->caller_prio_own == 1 && !gi->caller_prio_bad_line);
     free(gi);
     gi = load(dir, "gpu_readback_cached = on\n"
                    "caller_priority = own\n");

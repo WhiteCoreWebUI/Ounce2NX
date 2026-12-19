@@ -1,6 +1,6 @@
 /*
  * Which dispatches of the light step of Zelda's volumetric fog are left out
- * (nvn_dk.c, gpu_fog_light_half). o2n-local.
+ * (nvn_dk.c, gpu_fog_light_half). From WhiteCoreWebUI (ae7090a).
  *
  * The fog's chain each frame: its shadow maps; the light (one of four
  * shaders) into three grids of 64x36 cells; their mask; the full grid of

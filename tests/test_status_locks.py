@@ -35,7 +35,7 @@ class StatusLocks(unittest.TestCase):
                     '/* Supervisor thread: re-checks the tracked storage'))
             (d / 'gb_status.inc').write_text(
                 cut('src/runtime/nvn_dk.c', 'static void gb_status(void)',
-                    '/* Maps the lazy memory and the given-back memory in'))
+                    '/* --- gpu_block_reuse (o2n/blockkeep.h)'))
             binary = d / 'status_locks'
             subprocess.run(['cc', '-O2', '-g', '-Wall', '-Wno-unused-variable', '-pthread', '-I',
                             str(ROOT / 'include'), '-I', directory,

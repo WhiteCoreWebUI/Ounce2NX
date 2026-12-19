@@ -842,6 +842,16 @@ uint32_t o2n_heap_map(uint64_t g, uint64_t size)
     die("o2n_heap_map(0x%lx, 0x%lx): no heap aliases", (unsigned long)g, (unsigned long)size);
     return 2;
 }
+/* v0.1.6: gpu_map_first's hold (o2n/gpumap.h), never open here, and the heap
+   alias map that takes the chunk's RAM compression word first. */
+uint64_t g_o2n_gpu_first, g_o2n_gpu_first_held;
+uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size);
+uint32_t o2n_heap_map_owned(uint64_t g, uint64_t size)
+{
+    die("o2n_heap_map_owned(0x%lx, 0x%lx): no heap aliases", (unsigned long)g,
+        (unsigned long)size);
+    return 2;
+}
 static _Atomic uint32_t g_pinned_ok, g_pinned_calls; /* unit's case with the helpers on */
 uint32_t o2n_pinned_fault(const uint8_t *frame, uint32_t esr)
 {

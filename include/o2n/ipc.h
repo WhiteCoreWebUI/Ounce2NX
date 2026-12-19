@@ -96,6 +96,9 @@ typedef struct {
     bool dump;       /* log the raw request and response words */
     bool aud_open;   /* sm GetServiceHandle("aud:u"), sent as "audout:u" */
     bool fs;         /* on the game's fsp-srv session, shared by its clones */
+    /* The RomFS image a local IStorage object reads: 0 the game's own, 1 +
+       slot a DLC's (o2n_ipc_set_dlc). */
+    uint8_t image;
     uint32_t local_kernel_rc; /* the kernel result a local answer gives the game:
                                  0, or 0xf601 for the close of a shared session */
     /* For requests the runtime answers with sessions of its own (the aud:u
@@ -134,6 +137,17 @@ int o2n_ipc_translate(O2nIpcCall *c, void *msg, size_t cap);
    O2N_IPC_MAX_HANDLES; *n_close is their count) and calls o2n_ipc_end with
    kernel result 0. */
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close);
+/* Before the gate maps a request's buffers for lazy memory: an IFile Read
+   whose receive buffer is larger than O2N_IPC_CLIP_READ_MIN and than what
+   the file holds from the read's offset is cut to that, its buffer and its
+   size both. The service writes only the bytes it reads, so the game gets
+   the same answer, and only those bytes need memory. The file's size comes
+   from a GetSize request sent on handle with send (from msg, which is
+   written back as it was before the cut). Any other request, or a GetSize
+   that fails, leaves msg as it was. Returns whether the read was cut. */
+#define O2N_IPC_CLIP_READ_MIN (16u << 20)
+bool o2n_ipc_clip_file_read(uint32_t handle, void *msg, size_t cap, O2nIpcSendFn send,
+                            void *send_ctx);
 /* CloseHandle of a game session: true if the handle was one of several game
    references to one session (a fsp-srv clone the runtime answered with the
    same handle) and only the reference was dropped; then the handle must not
@@ -154,12 +168,14 @@ bool o2n_ipc_fs_enter(void);
 void o2n_ipc_fs_leave(uint32_t waited_us);
 void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us);
 
-/* The RomFS image the runtime serves for fsp-srv command 200 (romfs_io.c).
-   read copies size bytes at offset (both within size) to addr, a buffer of
-   the game, and returns 0 or a result. Runs on game threads. */
+/* A RomFS image the runtime serves (romfs_io.c): the game's own for fsp-srv
+   command 200. read(ctx, ...) copies size bytes at offset (both within
+   size) to addr, a buffer of the game, and returns 0 or a result. Runs on
+   game threads. */
 typedef struct {
     uint64_t size;
-    uint32_t (*read)(uint64_t offset, uint64_t addr, uint64_t size);
+    uint32_t (*read)(void *ctx, uint64_t offset, uint64_t addr, uint64_t size);
+    void *ctx;
 } O2nIpcRomStorage;
 
 /* Before game entry. NULL (the default): command 200 goes to the service. */
@@ -167,6 +183,13 @@ void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs);
 /* Before game entry. all: every read of that storage is logged (offset and
    size, to tell which files the game reads), not only the first ones. */
 void o2n_ipc_set_rom_trace(bool all);
+/* The DLC served (o2n/dlc.h), each item's data an O2nIpcRomStorage. With
+   at least one, the game's aoc:u session gets the local answers o2n_dlc_aoc
+   names and fsp-srv 202 for a served data ID gets a local IStorage of that
+   DLC's image; NULL or empty: aoc:u and 202 go to the system. Launcher
+   thread, before game entry; s stays. */
+struct O2nDlcSet;
+void o2n_ipc_set_dlc(const struct O2nDlcSet *s);
 
 /* ldr:ro, answered by the runtime (src/runtime/ro.c). The game's session is
    a real one (sm GetServiceHandle("ldr:ro")), so its lifetime is the
@@ -277,11 +300,18 @@ void o2n_ipc_stats(uint32_t *keys, uint64_t *calls, uint64_t *failures);
    (session, object, command) keys that made most of them: what a game that
    seems stuck keeps asking for. */
 void o2n_ipc_log_busiest(void);
-/* The console mode in am's last GetOperationMode answer to the game: 0
-   handheld, 1 docked, -1 before the game asked. The game asks again when
-   am tells it the mode changed. */
+/* The console mode in am's last GetOperationMode answer to the game, as
+   the game got it (o2n_ipc_set_console_mode): 0 handheld, 1 docked, -1
+   before the game asked. The game asks again when am tells it the mode
+   changed. */
 int o2n_ipc_operation_mode(void);
 /* game_mode = handheld (o2n/config.h): the game reads handheld in both am
    answers; o2n_ipc_operation_mode still gives the console's mode. Boot,
    before the game starts. */
 void o2n_ipc_set_game_handheld(bool on);
+/* The console mode the game is told (O2nConsoleMode, the settings'
+   console_mode): auto passes am's answers; handheld or docked rewrites
+   ICommonStateGetter's GetOperationMode (0 or 1), GetPerformanceMode (0 or
+   1) and GetDefaultDisplayResolution (1280x720 or 1920x1080) answers to
+   that mode, whatever mode the console is in. */
+void o2n_ipc_set_console_mode(int mode);
