@@ -2672,6 +2672,29 @@ shader prefetch had read 3244 shaders ahead and dropped 2666 of them unused: it 
 
 **Result.** Not tested yet.
 
+### EVT206 (12-19)
+
+**Before.** EVT205 (fork main a08416e: upstream v0.1.6.1, WhiteCoreWebUI's earlier fixes, the
+Volumetric fog, Tree leaves, 30 FPS logic and Texture memory rows) stopped at boot when the card
+had only the RomFS image (`romfs.o2n-image`, no `romfs` folder), and drew no plants when the card's
+shader packs were a third-party package's, which lacks this fork's mesh shaders. The first is fixed
+in the runtime (da565fd); the second needs this fork's `shaders.fix.pack`.
+
+**Change.** WhiteCoreWebUI's fork PRs #15 to #20, each tested on a Switch 1 by him:
+
+- #15: render targets with an empty colour slot in the middle keep their later slots (Hi-Z max
+  depth pass; the fog's square cutouts in Kokiri go away).
+- #16: on a scene load that drains the memory reserve, GPU blocks wait for memory to be reclaimed
+  instead of failing (deko3d 0x767).
+- #18: the memory packer's slots for the game's own memory come in 32 KiB pieces, so they still fit
+  in a fragmented runtime heap late in a session.
+- #19: texture mip levels cut by `texture_size` give back their 4 KiB pages too.
+- #17 and #20 are shader build options (`--fast`/`--flat-raw` for vertex, pixel and compute
+  shaders; one light probe instead of eight in 772 vertex shaders). They take effect only in a
+  rebuilt `shaders.fix.pack`.
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame
