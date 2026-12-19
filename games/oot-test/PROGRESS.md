@@ -2747,6 +2747,22 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### EVT208 (12-19)
+
+**Change.**
+
+- Settings per mode: settings.ini takes `[handheld]` and `[docked]` sections over the base
+  settings, and the settings app edits them ("Settings per mode"). The runtime follows the
+  console's real mode: here the Volumetric fog and Tree leaves rows and the fps limit switch live
+  on a dock change; Texture memory, texture size and the other patch rows at the next start in
+  that mode.
+- The ocarina's microphone modes no longer crash (c98ad19), and the Resolution floor and Fog
+  density rows (4f29aa2).
+- The shader fix pack on the card has WhiteCoreWebUI's fork PRs #17 (`--fast`), #20 (one light
+  probe in 772 vertex shaders) and #21 (zero-output pixel shaders: the sky's neon bands).
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame
