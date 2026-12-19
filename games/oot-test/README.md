@@ -147,8 +147,9 @@ These rows of the settings app keep the game's own way by default:
 - 30 FPS logic: On gives two logic steps to each displayed frame
   (zqzhuhai-commits, issue #8), so the game runs at normal speed at 30 fps.
   It is too fast at 60 fps: use it with `fps_limit = 30`.
-- Texture memory: 1024, 768 or 512 MiB for the game's texture heap instead of
-  2400. Not tested on a console yet.
+- Texture memory: 1024 or 768 MiB for the game's texture heap instead of
+  2400. On consoles it changed little (the game rarely fills more than about
+  650-800 MiB); 512 MiB gave GPU errors, so that choice was removed.
 - Resolution floor: the lowest size the game's own dynamic resolution may
   pick, 512x288 or 640x360 instead of 427x240, or a fixed 720x405 or 960x540
   (sizes for the 3D's largest size of 960x540 that `patches/50-output-720p.ini`
