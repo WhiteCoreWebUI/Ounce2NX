@@ -250,6 +250,14 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+# An uncompressed alias of a block-compressed image's level, checked against
+# deko3d's own layout (o2n_dk_alias.cpp, our own; include/o2n/bcalias.h).
+o2n_dk_alias.o: $(DK_DIR)/o2n_dk_alias.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -I$(TOPDIR)/../include -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_alias.o
+$(OUTPUT).elf: o2n_dk_alias.o
+-include o2n_dk_alias.d
 endif
 
 %.bin.o %_bin.h : %.bin

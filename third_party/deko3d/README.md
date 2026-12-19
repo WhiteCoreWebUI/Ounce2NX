@@ -92,6 +92,23 @@ the sync compares the word itself, without a service call. It needs
 `source/dk_fence.h` (upstream's, unmodified); it changes nothing in the
 library.
 
+## The uncompressed alias
+
+`o2n_dk_alias.cpp`, our own file, makes an image that covers one level (and
+layer) of a block-compressed image as an uncompressed format whose texel is
+the image's block (`include/o2n/bcalias.h`). A game encodes BC textures on
+the GPU by binding such a view as a render target; `ImageInfo::fromImageView`
+would size that target in the image's texels and with the view format's own
+block height, four times as wide as the level for BC formats, so the
+runtime binds the alias instead (`src/runtime/nvn_dk.c`, `bca_view`): a
+one-level 2D image of the level's size in blocks, with the level's block
+height as a custom tile size, at the level's address. The file needs
+`source/dk_image.h` (upstream's, unmodified) for the image's fields, and
+checks every alias against the library's own `ImageLayout::calcLevelOffset`
+and `ImageInfo::fromImageView` (the level in the image's own format against
+the alias: address, width in bytes, rows, tile mode); it changes nothing in
+the library.
+
 ## How it is built
 
 `app/Makefile` applies `o2n-deko3d.patch` to `source/dk_cmdbuf.cpp` with
