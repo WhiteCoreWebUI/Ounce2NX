@@ -2,7 +2,7 @@
 (o2n_mesh.flat_raw after compact_raw) and/or --o2n-fast (+ o2n_mesh.pure_flush), into a fix pack.
 
 usage: o2n_rawflat.py --work DIR --base PACK --out PACK [--keys FILE ...] [--uam PATH]
-                      [--fast] [--maxregs FILE] [--gfx-scratch-max N] [-j N]
+                      [--fast] [--one-probe] [--maxregs FILE] [--gfx-scratch-max N] [-j N]
 
 --work DIR   an o2n_shbuild.py work dir: the translation, glsl/<key>.glsl(.gz) and <key>.json
 --base PACK  the pack the card runs now (its shaders.fix.pack, or shaders.pack when it has none)
@@ -15,6 +15,8 @@ usage: o2n_rawflat.py --work DIR --base PACK --out PACK [--keys FILE ...] [--uam
 --uam PATH   default external/bin/o2n-uam
 --fast       compile with uam --o2n-fast and o2n_mesh.pure_flush (rebuilds VS/PS/CS even without
              raw helpers; falls back to plain uam if --o2n-fast fails on a shader)
+--one-probe  vertex shaders with the light grid's eight-probe lookup read the probe of the largest
+             weight only (o2n_probe.one_probe with no seeds, fork PR #20); one it refuses is left
 --maxregs FILE  '<key> <n>' register caps (e.g. ps-maxregs.txt), passed via O2N_UAM_MAXREG
 --gfx-scratch-max N   as o2n_shpack.py's (Ocarina of Time: 0xe000, see there)
 -j N         uam processes at once (default: every CPU thread but two)
@@ -22,7 +24,8 @@ usage: o2n_rawflat.py --work DIR --base PACK --out PACK [--keys FILE ...] [--uam
 Without --fast, a shader is rebuilt when it is a vertex, pixel, or compute shader, its translation
 has raw helpers (LoadMultiRaw*) and flat_raw takes every one of them. With --fast, every VS/PS/CS
 shader is also rebuilt with --o2n-fast + pure_flush (in addition to flat_raw where applicable).
-One that does not compile keeps its entry.
+With --one-probe, a vertex shader one_probe takes is rebuilt too. One that does not compile keeps
+its entry.
 """
 import argparse
 import concurrent.futures as cf
@@ -37,6 +40,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "host"))
 import o2n_mesh as om  # noqa: E402
+import o2n_probe as op  # noqa: E402
 import o2n_shpack as sp  # noqa: E402
 
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp"}
@@ -65,6 +69,18 @@ def transform_glsl(glsl, fast=False):
     if fast:
         text, n_flush = om.pure_flush(text)
     return text, n_raw, n_flush
+
+
+def probe_text(glsl):
+    """(the vertex shader with its eight-probe blocks cut to the probe of the largest weight, how
+    many blocks), or (None, 0) when it has none or one_probe refuses it."""
+    if glsl.count("LoadMultiRawV4(") < 24:  # one_probe wants eight probes of three rows or more
+        return None, 0
+    try:
+        text, facts = op.one_probe(glsl, None, body="main")
+    except op.Refused:
+        return None, 0
+    return text, facts["probe blocks"]
 
 
 def read_maxregs(path):
@@ -108,6 +124,10 @@ def one(opts, out, key):
     glsl = read_glsl(opts.work, key)
     fast = getattr(opts, "fast", False)
     text, n_raw, n_flush = transform_glsl(glsl, fast=fast) if glsl else (None, 0, 0)
+    n_probe = 0
+    if glsl and st == "vs" and getattr(opts, "one_probe", False):
+        pt, n_probe = probe_text(text if text is not None else glsl)
+        text = pt or text
     if text is None:
         return key, st, None, "no raw helpers flat_raw takes"
     src, dst = os.path.join(out, "glsl", key + ".glsl"), os.path.join(out, "dksh", key + ".dksh")
@@ -134,6 +154,8 @@ def one(opts, out, key):
         parts.append("fast")
     if n_flush:
         parts.append("%d flush" % n_flush)
+    if n_probe:
+        parts.append("%d probe blocks" % n_probe)
     with open(dst, "rb") as f:
         return key, st, sp.entry(meta, f.read())[0], ", ".join(parts) or "rebuilt"
 
@@ -146,6 +168,7 @@ def main():
     ap.add_argument("--keys", action="append")
     ap.add_argument("--uam", default=os.path.join(HERE, "..", "..", "external", "bin", "o2n-uam"))
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--one-probe", action="store_true")
     ap.add_argument("--maxregs")
     ap.add_argument("--gfx-scratch-max", type=lambda s: int(s, 0))
     ap.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 3) - 2))

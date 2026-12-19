@@ -14,6 +14,7 @@ sys.path.insert(0,str(ROOT/'tests'))
 import o2n_rawflat as rf  # noqa: E402
 import o2n_shbuild as sb  # noqa: E402
 from test_flat_raw import HELPER, REST  # noqa: E402
+from test_mesh_probe import shader  # noqa: E402
 
 FLUSH_EXPR = '(abs(x) < 1.17549435E-38 ? 0.0 : x)'
 
@@ -50,6 +51,44 @@ class RawFlat(unittest.TestCase):
         self.assertEqual(n_flush, 1)
         self.assertIn('o2nGlobalLoad(o2n_p)', t)
         self.assertIn('mix(x, 0.0, abs(x) < 1.17549435E-38)', t)
+
+
+class RawFlatOneProbe(unittest.TestCase):
+    VS = shader().replace('void o2n_mesh_body()', 'void main()').replace('void main()\n{\n}\n', '')
+
+    def test_probe_text_cuts_a_vertex_shaders_eight_probes(self):
+        t, n = rf.probe_text(self.VS)
+        self.assertEqual(n, 1)
+        self.assertEqual(t.count('LoadMultiRawV4('), 3)
+        self.assertEqual(rf.probe_text(REST), (None, 0))
+
+    def _one(self, stage, one_probe):
+        with tempfile.TemporaryDirectory() as td:
+            work, out = Path(td) / 'work', Path(td) / 'out'
+            for d in (work / 'glsl', out / 'glsl', out / 'dksh'):
+                d.mkdir(parents=True)
+            key = '0123456789abcdef'
+            (work / 'glsl' / (key + '.glsl')).write_text(self.VS)
+            (work / 'glsl' / (key + '.json')).write_text(json.dumps({'stage': stage}))
+
+            def uam(cmd, **kw):
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'DKSH')
+                return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+            opts = types.SimpleNamespace(work=str(work), uam='uam', fast=True, one_probe=one_probe)
+            with mock.patch.object(rf.subprocess, 'run', side_effect=uam), \
+                    mock.patch.object(rf.sp, 'entry', return_value=(b'entry', 0, 0)):
+                _k, _st, e, why = rf.one(opts, str(out), key)
+            return e, why, (out / 'glsl' / (key + '.glsl')).read_text()
+
+    def test_one_probe_takes_vertex_shaders_only(self):
+        e, why, text = self._one('vs', True)
+        self.assertEqual(e, b'entry')
+        self.assertIn('1 probe blocks', why)
+        self.assertEqual(text.count('LoadMultiRawV4('), 3)
+        for stage, on in (('ps', True), ('vs', False)):
+            e, why, text = self._one(stage, on)
+            self.assertNotIn('probe', why)
+            self.assertEqual(text.count('LoadMultiRawV4('), 24)
 
 
 class ShBuildFastFlatRaw(unittest.TestCase):
