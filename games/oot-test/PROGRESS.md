@@ -2747,6 +2747,57 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### EVT210's long frames (12-19, no run yet)
+
+**Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the
+game's 2400 MiB, felt full of stops. Its frame pacing windows: 144 frames of 100-200 ms and 60 of
+200 ms or more in 2404 frames (EVT208, `texture_size = 512` and 1024 MiB: 94 and 43 in 6358). The
+long-frame lines (16 a window at most) give 102 frames of 100 ms or more, 24.9 s in all:
+
+| Led by | Frames | Frame time | What the time was |
+|---|---|---|---|
+| pool range | 31 | 10.5 s | making GPU blocks: 6.9 s of 6.9 |
+| texture init | 30 | 6.0 s | making GPU blocks: 3.9 s of 3.7 |
+| submit | 26 | 3.9 s | 2.3 s of submits, 0.7 s of it blocks and 0.4 shader loads |
+| a quiet service thread | 15 | 4.5 s | not in the counters (below) |
+
+- Making a GPU block is mostly waiting. Free memory sat under the 128 MiB kept for the game (118
+  MiB at the median of the reclaim lines; EVT208 219), so a new block first ran the graphics
+  thread's own reclaim pass (about 30 ms) and then 100 ms of waits, and then took the memory
+  anyway with 4 MiB kept. 205 such maps were logged (23.7 s); the median needed 64 KiB with 114
+  MiB free, and the waits gave back some 3 MiB a map. The graphics thread is held meanwhile, so
+  the game's threads wait for it: 26.2 s of service-call waits in those frames.
+- The quiet frames (frame 1576: 1127 ms, service thread 18 ms, no block, fault or reclaim pause)
+  fall in stretches where the game read packed memory back from the card: 1.1 to 3.1 s of card
+  reads in the status interval around each, against 1.6 s at the median. The whole run read 197
+  MiB back in 8877 reads, 36.9 s, on the game's own threads, and wrote 658 MiB (44.9 s): with
+  less than 160 MiB free the card is written in play too (`memory_pack_card_below`). The three
+  log writes of 1.0 to 2.6 s fell in those stretches. The counters did not cover card reads per
+  frame, so this is the likely cause, not a measured one.
+- Card traffic follows the free memory, which follows the settings. Card reads per 1000 frames:
+  EVT208 (512, 1024 MiB) 4.4 s, EVT208c (full, 1024 MiB) 9.9 s, EVT209 (full, game's) 10.1 s,
+  EVT210 15.4 s. EVT208 and EVT208c ran the same build, the texture size the only change: 21.6
+  and 44.0 frames of 100 ms or more per 1000.
+
+**Change.**
+
+- `gpu_map_quick = on` (off since EVT184, where it gave nothing to frames that waited for the GPU):
+  a block of at most 32 MiB that leaves 4 MiB free is made at once. 200 of EVT210's 205 slow maps
+  were such.
+- The long-frame lines get one more: packed chunks restored, card reads (count, time, the
+  longest), card writes, GPU maps that waited for the headroom, and the supervisor's log writes
+  and reclaim passes. The window summary gets the same per frame.
+- While a thread waits for memory, the supervisor writes the log every 0.5 s instead of every 5
+  ms round; a log write of 0.5 s or more gets a line that splits writes from the fsync.
+
+**Questions for a run.** Do the "making N GPU blocks took" times of long frames fall to a few
+ms, and the end line "small GPU maps made at once (gpu_map_quick)" count most maps? Does the
+memory still hold through a warp (no "no room to map" error, no crash for want of memory)? In the
+quiet long frames, does the new "waits no service call shows" line give card reads that fill the
+frame? For comparison, the same route with `texture_size = 512` or Texture memory 1024 MiB.
+
+**Result.** Not tested yet.
+
 ### EVT210 (12-19)
 
 **Change.**
