@@ -20,6 +20,7 @@
 #include "o2n/log.h"
 #include "o2n/pack.h"
 #include "o2n/packcard.h"
+#include "o2n/packpolicy.h"
 #include "o2n/packstore.h"
 #include "o2n/reclaim.h"
 
@@ -581,6 +582,11 @@ bool o2n_pack_own_init(void)
 static bool g_testing;    /* o2n_pack_test_begin */
 static bool g_pack_burst; /* o2n_pack_set_burst */
 static uint32_t g_cold_s = O2N_PACK_COLD_SECONDS;
+/* The cold age outside bursts (o2n_pack_set_steady_cold). */
+static uint32_t g_steady_cold_s = O2N_PACK_COLD_SECONDS;
+/* Chunks that came back within O2N_PACK_YOUNG_S of their packing (the churn
+   of memory_pack_burst = auto, o2n/packpolicy.h). */
+static uint64_t g_young_backs;
 
 /* A chunk that came back while bursts run, or just after: packed too early, it
    says little about the chunk. It is not given up for good for that, and not
@@ -600,7 +606,15 @@ void o2n_pack_set_burst(bool on)
 {
     __atomic_store_n(&g_burst_s, now_s() | 1u, __ATOMIC_RELAXED);
     g_pack_burst = on;
-    g_cold_s = on ? O2N_PACK_BURST_SECONDS : O2N_PACK_COLD_SECONDS;
+    g_cold_s = on ? O2N_PACK_BURST_SECONDS : g_steady_cold_s;
+}
+
+void o2n_pack_set_steady_cold(uint32_t s)
+{
+    g_steady_cold_s = s;
+    if (!g_pack_burst && !g_testing) {
+        g_cold_s = s;
+    }
 }
 
 bool o2n_pack_seen(uint64_t chunk)
@@ -1470,6 +1484,9 @@ static uint32_t restore_chunk(uint64_t chunk, bool fault, bool quiet, bool entry
     } else {
         g_st.ranges++;
     }
+    if (s->packed_s && (int32_t)(now_s() - s->packed_s) < (int32_t)O2N_PACK_YOUNG_S) {
+        g_young_backs++;
+    }
     const uint32_t burst = __atomic_load_n(&g_burst_s, __ATOMIC_RELAXED);
     const bool calm = !burst || (int32_t)(now_s() - burst) >= (int32_t)BURST_AFTER_S;
     if (s->backn < LEFT_ALONE && (s->backn + 1u != BACKOFF_GIVE_UP || calm)) {
@@ -1723,7 +1740,7 @@ bool o2n_pack_test_end(uint64_t chunk, uint32_t n, O2nPackTest *t)
     }
     g_room.top = empty ? 0 : g_room.top;
     g_room.keep = STORE_SPARE;
-    g_cold_s = O2N_PACK_COLD_SECONDS;
+    g_cold_s = g_steady_cold_s;
     g_testing = false;
     /* From here on the counts are the game's (also without the fault of
        reclaim.c's section self-test, which EVT167's status lines took for one of
@@ -1738,6 +1755,7 @@ bool o2n_pack_test_end(uint64_t chunk, uint32_t n, O2nPackTest *t)
     g_sec_faults = g_sec_stuck = g_aside_failed = g_drop_zf = g_card_have = 0;
     g_o2n_aside_count = g_o2n_unpin_count = 0;
     g_pinned_retry = g_card_fails = 0;
+    g_young_backs = 0;
     return empty;
 }
 
@@ -1903,6 +1921,8 @@ void o2n_pack_frame_totals(O2nPackFrameTotals *t)
     t->card_write_ticks = __atomic_load_n(&g_st.card_write_ticks, __ATOMIC_RELAXED);
     t->svc_restores = __atomic_load_n(&g_svc_restores, __ATOMIC_RELAXED);
     t->svc_restore_ticks = __atomic_load_n(&g_svc_restore_ticks, __ATOMIC_RELAXED);
+    t->packs = __atomic_load_n(&g_st.packs, __ATOMIC_RELAXED);
+    t->young_backs = __atomic_load_n(&g_young_backs, __ATOMIC_RELAXED);
 }
 
 uint64_t o2n_pack_take_card_read_max(void)

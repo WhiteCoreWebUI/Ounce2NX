@@ -125,6 +125,10 @@ void o2n_pack_cancel(uint64_t chunk);
    one may pack it. Supervisor. */
 #define O2N_PACK_BURST_SECONDS 2u /* of whole seconds: 1 to 2 s */
 void o2n_pack_set_burst(bool on);
+/* The cold age outside bursts, O2N_PACK_COLD_SECONDS unless
+   memory_pack_burst = auto raises it while packed chunks keep coming back
+   (o2n/packpolicy.h). Supervisor. */
+void o2n_pack_set_steady_cold(uint32_t s);
 bool o2n_pack_seen(uint64_t chunk);
 
 /* The store's copy on the SD card (o2n/packcard.h). write: one run of pages
@@ -207,6 +211,9 @@ typedef struct {
        the game's memory) and their ticks, the waits for the lock and the
        card included. */
     uint64_t svc_restores, svc_restore_ticks;
+    /* Chunks packed, and those that came back within O2N_PACK_YOUNG_S of
+       their packing (memory_pack_burst = auto, o2n/packpolicy.h). */
+    uint64_t packs, young_backs;
 } O2nPackFrameTotals;
 void o2n_pack_frame_totals(O2nPackFrameTotals *t);
 uint64_t o2n_pack_take_card_read_max(void);

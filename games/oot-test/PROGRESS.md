@@ -2798,6 +2798,35 @@ frame? For comparison, the same route with `texture_size = 512` or Texture memor
 
 **Result.** Not tested yet.
 
+### Burst packing by what it costs (12-19, no run yet)
+
+**Before.** EVT210c (gpu_map_quick on, Texture memory 1024) sat near 101 MiB free at the median,
+and the game budget keeps it there, so the fixed edge of 96 MiB started a burst again and again:
+204 burst stages packed 1985 MiB in 46 s, 200 of them for low free memory alone and one for a
+fast fall. 24305 of 42888 packed chunks came back by touch, 9138 card reads took 56.8 s on the
+threads that touched them, and the replay of a submit took 900 to 1326 ns a record in those
+windows against 370 in a window without bursts.
+
+**Change.** `memory_pack_burst = auto`, the profile's default now (`on`, `urgent` and `off` stay).
+A failed map, a fast fall and the minute after a failed map get the full burst, as with `on`. For
+less than 96 MiB free alone the runtime looks at the last windows of 10 s: while 40% or more of
+the chunks packed come back within 30 s, or card reads take 15% of the time, there is no burst
+and the steady packing waits 10 s, not 5, for a chunk to be cold; two calm windows (under 20% and
+5%) end that. Otherwise the burst is gentle: the usual ages and back-offs, up to 160 MiB free,
+at the background passes' low priority down to 64 MiB free. The card's copies go by
+`memory_pack_card_below` there, not by the scene-load limits (384 MiB). The rules are in
+`o2n/packpolicy.h`, tested on the host. Also: sdftp.py copied `memory_pack_burst` only as on or
+off, and refused `urgent`.
+
+**Questions for a run.** Read the `memory packing policy:` lines (every 10 s with activity):
+calm or thrash, churn, card reads and their ms, burst ticks by kind (failed maps, fast falls,
+full, gentle with MiB, held back). Against EVT210c: fewer card reads and restores in the frame
+pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more failed maps
+(`memory: a map found no memory` lines, OOM waits) or longer warps than before. The end-of-run
+`burst ticks by cause` line has the totals.
+
+**Result.** Not tested yet.
+
 ### EVT212 (12-19)
 
 **Change.** `memory_pack_burst = urgent` (not the profile's default) and burst ticks counted by

@@ -20,6 +20,7 @@
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
 #include "o2n/pack.h"
+#include "o2n/packpolicy.h"
 #include "o2n/reclaim.h"
 #include "o2n/heapalias.h"
 #include "o2n/rpace.h"
@@ -206,7 +207,8 @@ void o2n_reclaim_set_steady(uint32_t mib)
     g_steady_below = (uint64_t)mib << 20;
 }
 
-/* memory_pack_burst (o2n/config.h, EVT168; pack_burst): 0 off, 1 on, 2 urgent. */
+/* memory_pack_burst (o2n/config.h, EVT168; pack_burst): O2N_PACK_BURST_OFF,
+   _ON, _URGENT or _AUTO (o2n/packpolicy.h). */
 static uint32_t g_burst_pack;
 
 void o2n_reclaim_set_burst(uint32_t mode)
@@ -2077,6 +2079,110 @@ static void burst_tick(u64 now, uint64_t left, uint32_t frame)
     g_mem_n = g_mem_n + 1 < 2 * BURST_WINDOW ? g_mem_n + 1 : BURST_WINDOW + (g_mem_n + 1) % BURST_WINDOW;
 }
 
+/* memory_pack_burst = auto (o2n/packpolicy.h has the rules and why): what
+   packing cost in each POLICY_WINDOW_NS, and a line for it. The counts are
+   taken in every mode, so runs with on, urgent or off show the same line;
+   only auto acts on them. */
+#define POLICY_WINDOW_NS (10000ull * 1000000ull)
+static O2nPackPolicy g_policy;
+static u64 g_oom_at; /* the last failed map, 0 none yet */
+static uint32_t g_steady_cold = O2N_PACK_COLD_SECONDS;
+static struct {
+    u64 at;
+    uint64_t packs, young, card_reads, card_ticks; /* totals at the window's start */
+} g_pol_from;
+/* This window's burst ticks: for a failed map, a fast fall, low free memory
+   alone (all of on), gentle ones, those held back for a thrash, and those
+   left out under urgent; the gentle ones' bytes. */
+static struct {
+    uint64_t oom, fall, low, gentle, held, skipped, gentle_bytes;
+} g_pol_win;
+static uint64_t g_pol_windows;
+
+static bool oom_recent(u64 now)
+{
+    return g_oom_at && armTicksToNs(now - g_oom_at) < O2N_PACK_OOM_RECENT_S * 1000000000ull;
+}
+
+static const char *burst_mode_name(uint32_t m)
+{
+    return m == O2N_PACK_BURST_AUTO     ? "auto"
+           : m == O2N_PACK_BURST_URGENT ? "urgent"
+           : m == O2N_PACK_BURST_ON     ? "on"
+                                        : "off";
+}
+
+/* A count since the window began; 0 if the counts were reset meanwhile (the
+   boot's pack self-test ends that way). */
+static uint64_t since(uint64_t now, uint64_t from)
+{
+    return now >= from ? now - from : 0;
+}
+
+static void policy_tick(u64 now, bool oom)
+{
+    if (oom) {
+        g_oom_at = now;
+    }
+    if (!g_pol_from.at) {
+        O2nPackFrameTotals t;
+        o2n_pack_frame_totals(&t);
+        g_pol_from.at = now;
+        g_pol_from.packs = t.packs;
+        g_pol_from.young = t.young_backs;
+        g_pol_from.card_reads = t.card_reads;
+        g_pol_from.card_ticks = t.card_read_ticks;
+        return;
+    }
+    const uint64_t window_ns = armTicksToNs(now - g_pol_from.at);
+    if (window_ns < POLICY_WINDOW_NS) {
+        return;
+    }
+    O2nPackFrameTotals t;
+    o2n_pack_frame_totals(&t);
+    const O2nChurnSample smp = {
+        .packs = since(t.packs, g_pol_from.packs),
+        .young = since(t.young_backs, g_pol_from.young),
+        .card_ns = armTicksToNs(since(t.card_read_ticks, g_pol_from.card_ticks)),
+        .window_ns = window_ns,
+    };
+    const uint64_t reads = since(t.card_reads, g_pol_from.card_reads);
+    g_pol_from.at = now;
+    g_pol_from.packs = t.packs;
+    g_pol_from.young = t.young_backs;
+    g_pol_from.card_reads = t.card_reads;
+    g_pol_from.card_ticks = t.card_read_ticks;
+    const bool was = g_policy.thrash;
+    o2n_pack_policy_window(&g_policy, &smp);
+    g_pol_windows++;
+    const uint32_t cold = o2n_pack_calm_cold(g_burst_pack, &g_policy, O2N_PACK_COLD_SECONDS);
+    if (cold != g_steady_cold) {
+        g_steady_cold = cold;
+        o2n_pack_set_steady_cold(cold);
+    }
+    const uint64_t ticks = g_pol_win.oom + g_pol_win.fall + g_pol_win.low + g_pol_win.gentle +
+                           g_pol_win.held + g_pol_win.skipped;
+    if (smp.packs || smp.young || reads || ticks || was != g_policy.thrash) {
+        O2N_INFO("memory packing policy: %s, %s%s; churn %u%% (%lu chunks came back within %u s "
+                 "of their packing, %lu packed, in this %lu ms; weighted %lu of %lu), card reads "
+                 "%lu in %lu ms (%u%%); burst ticks %lu for failed maps, %lu for fast falls, %lu full and %lu gentle "
+                 "(%lu MiB) for less than %lu MiB free, %lu held back, %lu left out; cold after "
+                 "%u s outside bursts; %u thrashes so far%s",
+                 burst_mode_name(g_burst_pack), g_policy.thrash ? "thrash" : "calm",
+                 was == g_policy.thrash ? "" : (g_policy.thrash ? " (began)" : " (over)"),
+                 g_policy.churn_pct, (unsigned long)smp.young, O2N_PACK_YOUNG_S,
+                 (unsigned long)smp.packs, (unsigned long)(window_ns / 1000000ull),
+                 (unsigned long)g_policy.young, (unsigned long)g_policy.packs,
+                 (unsigned long)reads, (unsigned long)(smp.card_ns / 1000000ull),
+                 g_policy.card_pct, (unsigned long)g_pol_win.oom, (unsigned long)g_pol_win.fall,
+                 (unsigned long)g_pol_win.low, (unsigned long)g_pol_win.gentle,
+                 (unsigned long)(g_pol_win.gentle_bytes >> 20), (unsigned long)(PACK_HURRY >> 20),
+                 (unsigned long)g_pol_win.held, (unsigned long)g_pol_win.skipped, g_steady_cold,
+                 g_policy.thrashes, oom_recent(now) ? "; a map failed in the last minute" : "");
+    }
+    g_pol_win = (__typeof__(g_pol_win)){0};
+}
+
 /* The store's copy on the SD card (memory_pack_card, o2n/packcard.h). Before
    EVT167's warp the store took 376 MiB, 98% full, for 959 MiB packed: once its
    pages are on the card too, that memory is had back in milliseconds.
@@ -2111,7 +2217,7 @@ static uint64_t card_tick(bool oom, uint64_t left)
         return 0;
     }
     const u64 t0 = armGetSystemTick();
-    const bool fast = g_burst || left < PACK_HURRY;
+    const bool fast = o2n_pack_card_fast(g_burst_pack, g_burst, left < PACK_HURRY, oom_recent(t0));
     uint64_t to;
     const O2nCardDo what = o2n_card_when(left, g_card_below, oom, fast, &to);
     o2n_pack_card_hurry(oom || fast);
@@ -2190,19 +2296,36 @@ static uint64_t g_burst_why_oom, g_burst_why_fall, g_burst_why_low, g_burst_low_
    ran in plain play: 204 stages, 46 s, and 24305 of 42888 chunks packed came
    back by touch, 9138 of them read back from the card (56.8 s). The steady
    and the graphics service's passes still pack there with the usual ages; a
-   map that fails or a fast fall (a warp, EVT167) still starts a burst. */
+   map that fails or a fast fall (a warp, EVT167) still starts a burst.
+   memory_pack_burst = auto decides that case by what packing cost lately
+   (o2n_pack_burst_plan, o2n/packpolicy.h): a full burst as on, a gentle one
+   (the steady ages and back-offs, up to O2N_PACK_BAND_TO free, at a low
+   priority above O2N_PACK_BAND_HURRY_BELOW), or none while it thrashes. */
+static uint64_t g_burst_gentle, g_burst_gentle_bytes, g_burst_low_held;
+
 static uint64_t pack_burst(bool oom, uint64_t left)
 {
-    const bool low_only = !oom && !g_burst && left < PACK_HURRY;
-    if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || left < PACK_HURRY) ||
-        !g_ready || !g_o2n_commit.enabled || !o2n_pack_on()) {
-        return 0;
-    }
-    if (low_only && g_burst_pack == 2) {
-        g_burst_low_skipped++;
+    const bool low = left < PACK_HURRY;
+    if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || low) || !g_ready ||
+        !g_o2n_commit.enabled || !o2n_pack_on()) {
         return 0;
     }
     const u64 now = armGetSystemTick();
+    const O2nBurstPlan plan =
+        o2n_pack_burst_plan(g_burst_pack, &g_policy, oom, g_burst, low, oom_recent(now));
+    if (plan == O2N_BURST_URGENT_ONLY) {
+        g_burst_low_skipped++;
+        g_pol_win.skipped++;
+        return 0;
+    }
+    if (plan == O2N_BURST_HELD) {
+        g_burst_low_held++;
+        g_pol_win.held++;
+        return 0;
+    }
+    if (plan == O2N_BURST_NO) {
+        return 0;
+    }
     if (g_burst_rest && (int64_t)(now - g_burst_rest) < 0) {
         return 0;
     }
@@ -2211,21 +2334,37 @@ static uint64_t pack_burst(bool oom, uint64_t left)
     }
     __atomic_store_n(&g_pack_ask, 0, __ATOMIC_RELEASE); /* this is the packing it asked for */
     g_pack_early_last = now;
+    const bool gentle = plan == O2N_BURST_BAND;
     if (oom) {
         g_burst_why_oom++;
+        g_pol_win.oom++;
     } else if (g_burst) {
         g_burst_why_fall++;
+        g_pol_win.fall++;
+    } else if (gentle) {
+        g_burst_gentle++;
+        g_pol_win.gentle++;
     } else {
         g_burst_why_low++;
+        g_pol_win.low++;
     }
-    o2n_pack_set_burst(true);
-    g_pack_bursting = true;
+    /* A gentle burst keeps the steady ages: o2n_pack_set_burst is left alone. */
+    if (!gentle) {
+        o2n_pack_set_burst(true);
+        g_pack_bursting = true;
+    }
     uint64_t got = 0;
-    const uint64_t want = PACK_BURST_TO - left;
+    const uint64_t to = gentle ? O2N_PACK_BAND_TO : PACK_BURST_TO;
+    const uint64_t want = left < to ? to - left : 0;
+    const bool low_prio = gentle && !o2n_pack_band_hurry(left);
     bool stopped = false;
-    for (uint32_t k = 0; k < PACK_BURST_STAGES && got < want && !stopped; k++) {
+    /* A gentle stage ends once a map has failed: the next tick bursts for it. */
+    g_pack_yields = gentle;
+    for (uint32_t k = 0; k < PACK_BURST_STAGES && got < want && !stopped &&
+                         !(gentle && __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE));
+         k++) {
         g_pack_seen_only = g_burst_phase < PACK_BURST_ROUND / 2;
-        const uint64_t n = pack_stage(want - got, RECLAIM_GAP_NS, false, &stopped);
+        const uint64_t n = pack_stage(want - got, RECLAIM_GAP_NS, low_prio, &stopped);
         got += n;
         g_burst_round += n;
         g_burst_seen_bytes += g_pack_seen_only ? n : 0;
@@ -2239,8 +2378,14 @@ static uint64_t pack_burst(bool oom, uint64_t left)
         }
     }
     g_pack_seen_only = false;
-    g_pack_bursting = false;
-    o2n_pack_set_burst(false);
+    g_pack_yields = false;
+    if (!gentle) {
+        g_pack_bursting = false;
+        o2n_pack_set_burst(false);
+    } else {
+        g_burst_gentle_bytes += got;
+        g_pol_win.gentle_bytes += got;
+    }
     g_stat.pack_bytes += got;
     g_stat.bytes += got;
     g_burst_bytes += got;
@@ -2438,6 +2583,7 @@ void o2n_reclaim_tick(void)
         g_o2n_commit.sup_tls = (uint64_t)(uintptr_t)armGetTls();
     }
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
+    policy_tick(t, oom);
     oom_note(oom, left, frame);
     reserve_tick(oom, &left, frame);
     /* EVT168: the quick ways first (the card's copy of the store, then a burst
@@ -2733,13 +2879,18 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
                  (unsigned long)(g_burst_seen_bytes >> 20));
     }
-    if (g_burst_why_oom + g_burst_why_fall + g_burst_why_low + g_burst_low_skipped) {
+    if (g_burst_why_oom + g_burst_why_fall + g_burst_why_low + g_burst_low_skipped +
+        g_burst_gentle + g_burst_low_held) {
         O2N_INFO("memory packing: burst ticks by cause: %lu for a map that found no memory, %lu "
                  "while the free memory fell fast, %lu with only less than %lu MiB free; %lu of "
-                 "those left out (memory_pack_burst %s)",
+                 "those left out (memory_pack_burst %s), %lu gentle (%lu MiB), %lu held back for "
+                 "a thrash (%u thrashes in %lu windows)",
                  (unsigned long)g_burst_why_oom, (unsigned long)g_burst_why_fall,
                  (unsigned long)g_burst_why_low, (unsigned long)(PACK_HURRY >> 20),
-                 (unsigned long)g_burst_low_skipped, g_burst_pack == 2 ? "urgent" : "on");
+                 (unsigned long)g_burst_low_skipped, burst_mode_name(g_burst_pack),
+                 (unsigned long)g_burst_gentle, (unsigned long)(g_burst_gentle_bytes >> 20),
+                 (unsigned long)g_burst_low_held, g_policy.thrashes,
+                 (unsigned long)g_pol_windows);
     }
     if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
         O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "

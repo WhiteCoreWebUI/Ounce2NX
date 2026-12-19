@@ -1187,10 +1187,12 @@ typedef struct {
     /* memory_pack_card = <MiB>, 0 or 64..1024 (0, EVT168): the packed chunks are
        written to a file of that size on the SD card while the game plays, and
        their memory is had back at once when little is free (o2n/packcard.h).
-       memory_pack_burst = on|off|urgent (off, EVT168): while the free memory
+       memory_pack_burst = on|off|urgent|auto (off, EVT168): while the free memory
        falls fast, a map found none, or less than 96 MiB is free, packing goes
        on without rests, with shorter ages (src/runtime/reclaim.c pack_burst);
-       urgent (2): only while the free memory falls fast or a map found none.
+       urgent (2): only while the free memory falls fast or a map found none;
+       auto (3): as urgent, and for less than 96 MiB free alone by what
+       packing cost lately (o2n/packpolicy.h).
        memory_oom_wait = <seconds>, 0..120 (0, EVT168): how long a thread that
        finds no memory waits for the runtime to give some back, outside the
        exception (o2n/commit.h oom_aside); 0: 2 s, in it, as before. An invalid
