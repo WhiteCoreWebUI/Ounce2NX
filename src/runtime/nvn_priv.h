@@ -766,6 +766,13 @@ typedef struct {
     DkShader shader;
     uint32_t dk_stage;
     uint32_t scratch; /* per_warp_scratch_sz of the module */
+    /* From the module's program header (deko3d's dksh.h), for the mesh cost
+       lines (nvn_dk.c ms_note): registers a thread, local memory bytes a
+       thread (register spills), and for compute shaders threads and shared
+       memory bytes a workgroup; the code's bytes. */
+    uint8_t gprs;
+    uint16_t local_mem, threads;
+    uint32_t shared_mem, code_size;
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex;
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];

@@ -2614,6 +2614,12 @@ static NvnShader *load_shader(uint64_t key)
     if ((uint64_t)dh->programs_offset + 24 <= dh->control_size) {
         memcpy(&scratch, buf + hdr + dh->programs_offset + 20, sizeof(scratch));
     }
+    /* Then num_gprs at 8 and, for compute, block_dims at 24, shared_mem_sz at
+       36 and local_pos_mem_sz at 40 (dksh.h). */
+    uint32_t ph[11] = {0};
+    if ((uint64_t)dh->programs_offset + sizeof(ph) <= dh->control_size) {
+        memcpy(ph, buf + hdr + dh->programs_offset, sizeof(ph));
+    }
     bool big = scratch > g_queue_scratch;
     if (big && (pe->dk_stage != DkStage_Compute || scratch > BIG_SCRATCH_MAX)) {
         if (++g_shaders_scratch <= 8) {
@@ -2670,6 +2676,14 @@ static NvnShader *load_shader(uint64_t key)
     }
     s->dk_stage = pe->dk_stage;
     s->scratch = scratch;
+    s->gprs = ph[2] > 255u ? 255u : (uint8_t)ph[2];
+    s->code_size = dh->code_size;
+    if (pe->dk_stage == DkStage_Compute) {
+        const uint64_t th = (uint64_t)ph[6] * ph[7] * ph[8];
+        s->threads = th > 0xFFFFu ? 0xFFFFu : (uint16_t)th;
+        s->shared_mem = ph[9];
+        s->local_mem = ph[10] > 0xFFFFu ? 0xFFFFu : (uint16_t)ph[10];
+    }
     s->key = key;
     s->gs_pt = pe->dk_stage == DkStage_Geometry && (pe->flags & O2N_PACK_GS_PASSTHROUGH);
     s->mesh = pe->dk_stage == DkStage_Compute && (pe->flags & O2N_PACK_MESH) ? pe->mesh_words : 0;
@@ -15267,6 +15281,9 @@ typedef struct {
     /* gpu_mesh_cond: its tasks wait for the game's condition (TT_COND_TASK),
        gpu_mesh_cond_ind: its meshfix run does (TT_COND_IND). */
     uint8_t cond;
+    /* Its draw was under the game's condition, which pushed 1 to its word
+       after the marks (tt_go) when it let the draw go (mesh_prims). */
+    uint8_t rc;
     /* gpu_mesh_batch: TT_BATCH, the slot of a batch (n: its draws; its steps'
        marks: reached, then after the wait that ends its tasks, its mesh
        workgroups and, copy set, its primitive checks; closed: n, task and
@@ -15530,10 +15547,10 @@ static uint64_t gpu_us(uint64_t ticks);
 /* The primitives of a mesh draw whose vertices and indices are at bvtx and
    bidx: the pass-through vertex shader and the pixel shader, under the
    game's condition. False when the pixel shader's bindings could not be
-   made. */
+   made. td: its mesh trail slot (TT_SLOTS none). */
 static bool mesh_prims(NvnQueueHost *q, const NvnProgHost *p, NvnShader *vs, NvnShader *ps,
                        bool indexed, bool gpu_n, uint32_t n, DkGpuAddr par, DkBufExtents bvtx,
-                       DkBufExtents bidx, GmemSnapshot **raw, bool *raw_tried)
+                       DkBufExtents bidx, GmemSnapshot **raw, bool *raw_tried, uint32_t td)
 {
     NvnReplayState *rs = &q->rs;
     DkCmdBuf cb = q->cb;
@@ -15556,6 +15573,13 @@ static bool mesh_prims(NvnQueueHost *q, const NvnProgHost *p, NvnShader *vs, Nvn
     /* Only the draw follows the game's condition: the steps before it
        are the runtime's (their compute runs whatever it says). */
     bool rc = rc_begin(q);
+    if (rc && td < TT_SLOTS) {
+        /* Whether the condition let it go, for the mesh cost lines
+           (ms_read): a word of the trail, written only if it did. */
+        static const uint32_t k_go = 1;
+        dkCmdBufPushData(cb, g_tt_gpu + TT_GO_AT + td * 4u, &k_go, 4);
+        g_tt_d[td].rc = 1;
+    }
     if (indexed) {
         /* gpu_mesh_indexed: the index words as the index buffer (each
            the workgroup's base plus its vertex); an indirect draw's
@@ -16484,7 +16508,7 @@ static uint32_t mb_draw(NvnQueueHost *q, const RecMeshDraw *r, NvnProgHost *p, N
         g_mb_draws++;
         tt_mark(q->cb, td, 0);
         const bool drawn = mesh_prims(q, p, vs, ps, indexed, gpu_n, n, par, bvtx, bidx, &raw,
-                                      &raw_tried);
+                                      &raw_tried, td);
         tt_mark(q->cb, td, 5);
         if (!drawn) {
             mesh_skip(q, p, "its pixel shader's bindings could not be made");
@@ -16512,11 +16536,117 @@ typedef struct {
 static MbSteps g_mb_steps[2];
 static uint32_t g_mb_over_logged;
 
+/* The mesh cost lines (mb_window_log): since the last frame pacing summary,
+   by mesh shader, what the mesh trail read of its draws (mb_read): [0] those
+   alone, [1] those in batches; draws whose launches were read and the mesh
+   workgroups they ran; the GPU ticks of the compute steps of those alone
+   (from the first mark to the end of the checks: the tasks, meshfix, the mesh
+   workgroups, the checks; a batch's steps hold all its draws together, so
+   they are only in the totals) and of the draw steps; draws under the game's
+   condition, those it rejected and the ticks of the steps of those alone. The
+   module's registers, local memory, threads, shared memory and code come
+   from its program header (ms_note, at the draw). Generic: any game's mesh
+   shaders, in the order they come; MS_KEYS at most, the rest counted. */
+#define MS_KEYS 48u
+#define MS_TOP 8u
+typedef struct {
+    uint64_t key;
+    uint8_t gprs, known;
+    uint16_t local_mem, threads;
+    uint32_t shared_mem, code_size;
+    uint32_t draws[2], counted[2], ind, rc, rejected;
+    uint64_t groups[2], steps, prims[2], waste;
+} MsCost;
+static MsCost g_ms[MS_KEYS];
+static uint32_t g_ms_n;
+static uint64_t g_ms_lost; /* draws of shaders past the table */
+
+static MsCost *ms_slot(uint64_t key)
+{
+    for (uint32_t i = 0; i < g_ms_n; i++) {
+        if (g_ms[i].key == key) {
+            return &g_ms[i];
+        }
+    }
+    if (g_ms_n >= MS_KEYS) {
+        return NULL;
+    }
+    MsCost *m = &g_ms[g_ms_n++];
+    memset(m, 0, sizeof(*m));
+    m->key = key;
+    return m;
+}
+
+/* At a mesh draw of shader ms: its module's figures, once. */
+static void ms_note(const NvnShader *ms)
+{
+    if (g_tt_state != 1) {
+        return; /* no trail: nothing is read */
+    }
+    MsCost *m = ms_slot(ms->key);
+    if (m && !m->known) {
+        m->known = 1;
+        m->gprs = ms->gprs;
+        m->local_mem = ms->local_mem;
+        m->threads = ms->threads;
+        m->shared_mem = ms->shared_mem;
+        m->code_size = ms->code_size;
+    }
+}
+
+/* The warps of a compute shader one Maxwell SM holds at once: GM20B has
+   64 KiB of registers and 64 KiB of shared memory an SM and runs at most 32
+   workgroups and 64 warps an SM; registers go 8 a thread at a time. An
+   estimate from the program header, 0 when it is not known. */
+static uint32_t ms_warps(const MsCost *m)
+{
+    if (!m->known || !m->gprs) {
+        return 0;
+    }
+    const uint32_t wpb = m->threads ? (m->threads + 31u) / 32u : 1u;
+    const uint32_t regs = (m->gprs + 7u) & ~7u;
+    uint32_t blocks = 65536u / (regs * 32u * wpb);
+    const uint32_t by_warps = 64u / wpb, by_smem = m->shared_mem ? 65536u / m->shared_mem : 32u;
+    blocks = blocks < by_warps ? blocks : by_warps;
+    blocks = blocks < by_smem ? blocks : by_smem;
+    blocks = blocks < 32u ? blocks : 32u;
+    return blocks * wpb;
+}
+
+/* One mesh draw the trail read: dt, the ticks of each of its steps; ran, the
+   mesh workgroups it ran (counted: read). */
+static void ms_add(const TtDraw *t, uint32_t d, const uint64_t *dt, uint64_t ran, bool counted)
+{
+    MsCost *m = ms_slot(t->mesh_key);
+    if (!m) {
+        g_ms_lost++;
+        return;
+    }
+    const uint32_t k = t->batch != 0;
+    const uint64_t steps = k ? 0 : dt[1] + dt[2] + dt[3] + dt[4];
+    m->draws[k]++;
+    m->ind += t->ind != 0;
+    m->steps += steps;
+    m->prims[k] += dt[5];
+    if (counted) {
+        m->counted[k]++;
+        m->groups[k] += ran;
+    }
+    if (t->rc) {
+        m->rc++;
+        if (!*tt_go(d)) {
+            m->rejected++;
+            m->waste += steps;
+        }
+    }
+}
+
 static void mb_read(uint32_t d)
 {
     const TtDraw *t = &g_tt_d[d];
     const volatile TtMark *m = g_tt_cpu + d * TT_STEPS;
     MbSteps *s = &g_mb_steps[t->batch != 0];
+    uint64_t dt[TT_STEPS] = {0};
     uint64_t prev = m[0].ts;
     for (uint32_t k = 1; k < TT_STEPS; k++) {
         if (!tt_step_made(t, k)) {
@@ -16524,7 +16654,8 @@ static void mb_read(uint32_t d)
         }
         const uint64_t v = m[k].ts;
         if (prev && v > prev) {
-            s->ticks[k] += v - prev;
+            dt[k] = v - prev;
+            s->ticks[k] += dt[k];
         }
         prev = v;
     }
@@ -16534,17 +16665,26 @@ static void mb_read(uint32_t d)
     }
     s->n++;
     if (!t->par || !g_c0_ring) {
+        ms_add(t, d, dt, 0, false);
         return;
     }
     uint64_t launched = t->n;
     if (t->task || t->ind) {
         /* Not when the ring has come round to the block since. */
         if (g_c0_ring_total - t->par_at > C0_RING_SIZE - C0_RING_OLD) {
+            ms_add(t, d, dt, 0, false);
             return;
         }
         launched = ((const volatile uint32_t *)((const uint8_t *)dkMemBlockGetCpuAddr(g_c0_ring) +
                                                 (t->par - dkMemBlockGetGpuAddr(g_c0_ring))))[3];
     }
+    /* What ran: an indirect draw's count past its room was left out, and one
+       the condition held back (gpu_mesh_cond_ind) ran one workgroup. */
+    uint64_t ran = launched < t->n ? launched : t->n;
+    if (t->cond == TT_COND_IND && !*tt_go(d)) {
+        ran = 1;
+    }
+    ms_add(t, d, dt, ran, true);
     s->counted++;
     s->launched += launched;
     s->room += t->n;
@@ -16576,6 +16716,90 @@ static void mb_harvest(void)
         }
         g_tt_read++;
     }
+}
+
+/* The mesh cost lines of a summary of frames frames (mb_window_log): the
+   mesh draws' GPU time a frame, then the MS_TOP mesh shaders that took most
+   of it; the table keeps the shaders drawn since the last summary. */
+static void ms_window_log(uint64_t frames)
+{
+    const MbSteps *a = &g_mb_steps[0], *b = &g_mb_steps[1];
+    if (!frames || (!a->n && !b->n)) {
+        return;
+    }
+    /* Hundredths of a ms a frame, and tenths of a count a frame. */
+#define MS_C(ticks) (unsigned long)(gpu_us(ticks) / 10u / frames / 100u), \
+                    (unsigned long)(gpu_us(ticks) / 10u / frames % 100u)
+#define MS_T(v) (unsigned long)((v) * 10u / frames / 10u), (unsigned long)((v) * 10u / frames % 10u)
+    const uint64_t as = a->ticks[1] + a->ticks[2] + a->ticks[3] + a->ticks[4];
+    const uint64_t bs = b->ticks[1] + b->ticks[2] + b->ticks[3] + b->ticks[4];
+    uint64_t groups = 0, rc = 0, rejected = 0, waste = 0;
+    for (uint32_t i = 0; i < g_ms_n; i++) {
+        groups += g_ms[i].groups[0] + g_ms[i].groups[1];
+        rc += g_ms[i].rc;
+        rejected += g_ms[i].rejected;
+        waste += g_ms[i].waste;
+    }
+    O2N_INFO_LONG("frame pacing: mesh GPU time %lu.%02lu ms a frame: alone %lu.%lu draws a frame, "
+                  "steps %lu.%02lu ms, draws %lu.%02lu ms; in batches %lu.%lu draws in %lu.%lu "
+                  "batches, steps %lu.%02lu ms, draws %lu.%02lu ms; %lu.%lu mesh workgroups ran a "
+                  "frame; %lu.%lu mesh draws a frame under the game's condition, %lu.%lu rejected, "
+                  "the steps of those alone %lu.%02lu ms (%lu draws of shaders past the table)",
+                  MS_C(as + a->ticks[5] + bs + b->ticks[5]), MS_T(a->n), MS_C(as),
+                  MS_C(a->ticks[5]), MS_T(b->n), MS_T(b->batches), MS_C(bs), MS_C(b->ticks[5]),
+                  MS_T(groups), MS_T(rc), MS_T(rejected), MS_C(waste), (unsigned long)g_ms_lost);
+    bool shown[MS_KEYS] = {false};
+    for (uint32_t r = 0; r < MS_TOP; r++) {
+        uint32_t best = MS_KEYS;
+        uint64_t most = 0;
+        for (uint32_t i = 0; i < g_ms_n; i++) {
+            const uint64_t c = g_ms[i].steps + g_ms[i].prims[0] + g_ms[i].prims[1];
+            if (!shown[i] && c > most) {
+                most = c;
+                best = i;
+            }
+        }
+        if (best == MS_KEYS) {
+            break;
+        }
+        shown[best] = true;
+        const MsCost *m = &g_ms[best];
+        char fig[128] = "module figures not known";
+        if (m->known && m->gprs) {
+            snprintf(fig, sizeof(fig), "%u registers, %u local bytes, %u threads, %u shared bytes, "
+                     "%u KiB code, %u warps an SM",
+                     m->gprs, m->local_mem, m->threads, m->shared_mem, m->code_size >> 10,
+                     ms_warps(m));
+        }
+        const uint64_t wg = m->groups[0] ? gpu_us(m->steps) * 10u / m->groups[0] : 0;
+        O2N_INFO_LONG("frame pacing:   mesh %016lx (%s): alone %lu.%lu draws a frame (%lu "
+                      "indirect in all), %lu.%lu workgroups, steps %lu.%02lu ms (%lu.%lu us a "
+                      "workgroup), draws %lu.%02lu ms; in batches %lu.%lu draws, %lu.%lu workgroups, "
+                      "draws %lu.%02lu ms; %u under the game's condition, %u rejected (their steps "
+                      "alone %lu.%02lu ms a frame)",
+                      (unsigned long)m->key, fig, MS_T(m->draws[0]), (unsigned long)m->ind,
+                      MS_T(m->groups[0]), MS_C(m->steps), (unsigned long)(wg / 10u),
+                      (unsigned long)(wg % 10u), MS_C(m->prims[0]), MS_T(m->draws[1]),
+                      MS_T(m->groups[1]), MS_C(m->prims[1]), m->rc, m->rejected, MS_C(m->waste));
+    }
+#undef MS_C
+#undef MS_T
+    /* The shaders drawn in this summary stay, their counts cleared. */
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < g_ms_n; i++) {
+        if (g_ms[i].draws[0] || g_ms[i].draws[1]) {
+            MsCost m = g_ms[i];
+            memset(m.draws, 0, sizeof(m.draws));
+            memset(m.counted, 0, sizeof(m.counted));
+            memset(m.groups, 0, sizeof(m.groups));
+            memset(m.prims, 0, sizeof(m.prims));
+            m.ind = m.rc = m.rejected = 0;
+            m.steps = m.waste = 0;
+            g_ms[kept++] = m;
+        }
+    }
+    g_ms_n = kept;
+    g_ms_lost = 0;
 }
 
 /* With each frame pacing summary of frames frames. */
@@ -16664,6 +16888,7 @@ static void mb_window_log(uint64_t frames)
                      (unsigned long)s->over);
         }
     }
+    ms_window_log(frames);
     memset(g_mb_bins, 0, sizeof(g_mb_bins));
     memset(g_mb_ended, 0, sizeof(g_mb_ended));
     memset(g_mb_alone, 0, sizeof(g_mb_alone));
@@ -16777,6 +17002,7 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
     draw_pools(q, cb, rs);
     uint32_t hw[MH_WORDS];
     const uint32_t *hidden = mh_draw(q, ms, hw) ? hw : NULL;
+    ms_note(ms);
     uint32_t done = mb_draw(q, r, p, ts, ms, vs, ps, vsi != NULL, cap, nt, pools, hidden);
     const uint32_t total = r->ind ? 1u : r->count;
     uint32_t td = TT_SLOTS;
@@ -17065,7 +17291,8 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
         tt_mark(cb, td, 4);
         /* Its primitives: the pass-through vertex shader and the pixel
            shader. */
-        if (!mesh_prims(q, p, vs, ps, vsi != NULL, gpu_n, n, par, bvtx, bidx, &raw, &raw_tried)) {
+        if (!mesh_prims(q, p, vs, ps, vsi != NULL, gpu_n, n, par, bvtx, bidx, &raw, &raw_tried,
+                        td)) {
             mesh_skip(q, p, "its pixel shader's bindings could not be made");
             ok = false;
             break;
