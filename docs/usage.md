@@ -255,6 +255,16 @@ the home screen.
 (how sharp textures are, lower leaves more memory free) and the sizes of
 its shadow maps.
 
+**Settings per mode**, at the top of **Graphics**, gives handheld and
+docked their own settings. With it on, **Settings for** picks
+**Handheld** or **Docked**, and the FPS limit, resolution, upscaling,
+texture size and game option rows show and change that mode's settings.
+The game switches when the console is docked or taken out; a row whose
+choice cannot switch while the game runs says "Applies at the next start
+in handheld mode" (or docked). The other rows hold for both modes. Turning
+it off drops the handheld and docked settings
+([Settings per mode](#settings-per-mode-handheld-and-docked)).
+
 **Console** has **Console mode**, the mode the game is told: **Handheld**
 (the default), **Docked** or **Auto** (the console's own). With Handheld, a
 docked console shows the game as in handheld mode, scaled to the TV.
@@ -312,7 +322,9 @@ console is in that mode, as sys-clk's profiles do: lighter settings in
 handheld, everything on when docked. The mode is the console's real one
 (docked in the dock or not), whatever `console_mode` tells the game. Every
 line after a section header belongs to that section, so the sections come
-last. The settings app keeps them when it saves the file.
+last. The settings app writes them (**Settings per mode**) with only what
+differs from the settings above, which stay the defaults of both modes,
+and keeps them when it saves the file.
 
 A section takes `fps_limit`, `render`, `dynamic`, `dynamic_floor`,
 `upscaling`, `texture_size` and `option` lines, with the same values as

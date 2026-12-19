@@ -70,6 +70,7 @@ include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/config.c
     ${O2N_ROOT}/src/common/settings_model.c
+    ${O2N_ROOT}/src/common/modeplan.c
     ${O2N_ROOT}/src/common/pgate.c
     ${O2N_ROOT}/src/common/upscale.c
     ${O2N_ROOT}/src/common/util.c

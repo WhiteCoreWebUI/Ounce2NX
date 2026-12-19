@@ -524,6 +524,87 @@ static void test_live_plan(void)
     free(live);
 }
 
+/* The settings app's per-mode editing (settings_model.c): views, stores
+   through the row functions, and which rows wait for the next start. */
+static void test_per_mode_model(void)
+{
+    O2nGameInfo *gi = load_game(k_game);
+    O2nConfig *cfg = load_settings("fps_limit = 30\ntexture_size = full\n");
+    o2n_config_game_defaults(cfg, gi);
+    CHECK(!o2n_per_mode_on(cfg));
+    O2nConfig *view = calloc(1, sizeof(*view));
+    O2nOptionRow rows[O2N_OPTION_MAX];
+    uint32_t n = o2n_option_rows(gi, rows, O2N_OPTION_MAX);
+    CHECK(n == 4);
+
+    /* Handheld: fog and leaves off, textures 512, through the rows. */
+    o2n_mode_view(gi, cfg, O2N_MODE_HANDHELD, view);
+    CHECK(o2n_option_row_set(gi, view, &rows[0], 1) && o2n_option_row_set(gi, view, &rows[1], 1));
+    o2n_texture_set(view, 3);
+    CHECK(view->texture_size == 512);
+    CHECK(o2n_mode_view_store(gi, cfg, O2N_MODE_HANDHELD, view));
+    /* Docked: 60 fps. */
+    o2n_mode_view(gi, cfg, O2N_MODE_DOCKED, view);
+    CHECK(view->texture_size == 0 && !on(gi, view, "fog:off"));
+    view->fps_limit = o2n_fps_choice_value(gi, o2n_fps_choice_index(gi, 60));
+    CHECK(o2n_mode_view_store(gi, cfg, O2N_MODE_DOCKED, view));
+    CHECK(o2n_per_mode_on(cfg));
+    CHECK(cfg->fps_limit == 30 && cfg->texture_size == 0 && cfg->option_count == 0);
+
+    /* Saved and read back: the same modes. */
+    char path[512];
+    snprintf(path, sizeof(path), "%s/permode.ini", g_dir);
+    CHECK(o2n_config_save(cfg, path));
+    O2nConfig *back = calloc(1, sizeof(*back));
+    CHECK(o2n_config_load(back, path));
+    o2n_config_game_defaults(back, gi);
+    o2n_mode_view(gi, back, O2N_MODE_HANDHELD, view);
+    CHECK(on(gi, view, "fog:off") && on(gi, view, "leaves:off") && view->texture_size == 512);
+    CHECK(view->fps_limit == 30);
+    o2n_mode_view(gi, back, O2N_MODE_DOCKED, view);
+    CHECK(!on(gi, view, "fog:off") && view->fps_limit == 60 && view->texture_size == 0);
+
+    /* Rows that wait for the next start. */
+    CHECK(o2n_mode_row_waits(gi, back, O2N_MODE_HANDHELD, O2N_MODE_SET_TEXTURE));
+    CHECK(o2n_mode_row_waits(NULL, back, O2N_MODE_HANDHELD, O2N_MODE_SET_TEXTURE));
+    CHECK(!o2n_mode_row_waits(NULL, back, O2N_MODE_HANDHELD, O2N_MODE_SET_FPS));
+    CHECK(!o2n_mode_row_waits(gi, back, O2N_MODE_DOCKED, O2N_MODE_SET_FPS));
+    CHECK(!o2n_mode_option_row_waits(gi, &rows[0])); /* fog: gpu_skip */
+    CHECK(!o2n_mode_option_row_waits(gi, &rows[1])); /* leaves */
+    CHECK(o2n_mode_option_row_waits(gi, &rows[2]));  /* texheap: patches */
+    CHECK(strcmp(o2n_mode_waits_note(O2N_MODE_DOCKED),
+                 "Applies at the next start in docked mode") == 0);
+    CHECK(strcmp(o2n_mode_waits_note(O2N_MODE_HANDHELD),
+                 "Applies at the next start in handheld mode") == 0);
+
+    o2n_per_mode_clear(back);
+    CHECK(!o2n_per_mode_on(back));
+    free(gi);
+    free(cfg);
+    free(back);
+
+    /* Sizes patched at boot: a render size that differs between the modes
+       waits; the same size does not; fps waits in such a game. */
+    gi = load_game("title_id = 0x0100000000001236\n"
+                   "size_step = 32x18\n"
+                   "scene_size = main+0x100 0x00000000 0x0 handheld.w-1/4\n"
+                   "scene_size = main+0x104 0x00000000 0x0 handheld.h-1/4\n");
+    cfg = load_settings("render = 1280x720\n");
+    o2n_config_game_defaults(cfg, gi);
+    CHECK(!o2n_mode_row_waits(gi, cfg, O2N_MODE_HANDHELD, O2N_MODE_SET_RENDER));
+    CHECK(o2n_mode_row_waits(gi, cfg, O2N_MODE_HANDHELD, O2N_MODE_SET_FPS));
+    o2n_mode_view(gi, cfg, O2N_MODE_HANDHELD, view);
+    o2n_render_set(gi, view, 3);
+    CHECK(o2n_mode_view_store(gi, cfg, O2N_MODE_HANDHELD, view));
+    CHECK(cfg->mode[O2N_MODE_HANDHELD].set == O2N_MODE_SET_RENDER);
+    CHECK(o2n_mode_row_waits(gi, cfg, O2N_MODE_HANDHELD, O2N_MODE_SET_RENDER));
+    CHECK(o2n_mode_row_waits(gi, cfg, O2N_MODE_DOCKED, O2N_MODE_SET_RENDER));
+    CHECK(!o2n_mode_row_waits(gi, cfg, O2N_MODE_HANDHELD, O2N_MODE_SET_UPSCALING));
+    free(gi);
+    free(cfg);
+    free(view);
+}
+
 int main(int argc, char **argv)
 {
     g_dir = argc > 1 ? argv[1] : ".";
@@ -532,6 +613,7 @@ int main(int argc, char **argv)
     test_round_trip();
     test_store_and_prune();
     test_live_plan();
+    test_per_mode_model();
     if (g_fail) {
         printf("%d check(s) failed\n", g_fail);
         return 1;

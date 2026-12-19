@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "o2n/modeplan.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/util.h"
@@ -628,4 +629,76 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz)
     o2n_strlcpy(out,
                 cfg->texture_size ? "Less memory, blurrier textures" : "",
                 outsz);
+}
+
+/* --- settings per mode (the [handheld] and [docked] sections) --------------- */
+
+bool o2n_per_mode_on(const O2nConfig *cfg)
+{
+    return o2n_config_mode_has(cfg, O2N_MODE_HANDHELD) || o2n_config_mode_has(cfg, O2N_MODE_DOCKED);
+}
+
+void o2n_per_mode_clear(O2nConfig *cfg)
+{
+    memset(cfg->mode, 0, sizeof(cfg->mode));
+}
+
+void o2n_mode_view(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, O2nConfig *view)
+{
+    o2n_config_for_mode(cfg, mode, view);
+    if (gi) {
+        o2n_config_game_defaults(view, gi);
+    }
+}
+
+bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
+                         const O2nConfig *view)
+{
+    return o2n_config_mode_store(cfg, gi, mode, view);
+}
+
+bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key)
+{
+    if (key == O2N_MODE_SET_TEXTURE) {
+        return true;
+    }
+    if (!gi || mode >= O2N_MODE_COUNT) {
+        return false;
+    }
+    if (key == O2N_MODE_SET_FPS && !o2n_mode_fps_live(gi)) {
+        return true;
+    }
+    /* From the other mode to this one: what the live switch would leave
+       as the other mode had it. */
+    static O2nConfig from, want, live;
+    char later[8];
+    o2n_mode_view(gi, cfg, mode ^ 1u, &from);
+    o2n_mode_view(gi, cfg, mode, &want);
+    o2n_mode_live_plan(gi, &from, &want, &live, later, sizeof(later));
+    switch (key) {
+    case O2N_MODE_SET_FPS:
+        return live.fps_limit != want.fps_limit;
+    case O2N_MODE_SET_RENDER:
+        return live.render_w != want.render_w || live.render_h != want.render_h;
+    case O2N_MODE_SET_DYNAMIC:
+        return live.dynamic != want.dynamic;
+    case O2N_MODE_SET_FLOOR:
+        return live.floor_w != want.floor_w || live.floor_h != want.floor_h;
+    case O2N_MODE_SET_UPSCALING:
+        return strcmp(live.upscaling, want.upscaling) != 0;
+    default:
+        return false;
+    }
+}
+
+bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row)
+{
+    return !o2n_option_live(gi, row->group && row->none_member >= 0 ? (uint32_t)row->none_member
+                                                                     : row->member[0]);
+}
+
+const char *o2n_mode_waits_note(uint32_t mode)
+{
+    return mode == O2N_MODE_DOCKED ? "Applies at the next start in docked mode"
+                                   : "Applies at the next start in handheld mode";
 }
