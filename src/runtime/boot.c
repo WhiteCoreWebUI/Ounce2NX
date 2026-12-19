@@ -2168,8 +2168,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              gi->memory_pack_steady_bad_line);
     }
     if (gi->memory_warp_bad_line) {
-        FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on or "
-             "off, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024",
+        FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "
+             "off or urgent, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -3710,7 +3710,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t card_mib = died ? 0 : gi->memory_pack_card_mib;
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
-        o2n_reclaim_set_burst(gi->memory_pack_burst != 0);
+        o2n_reclaim_set_burst(gi->memory_pack_burst);
         o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
         /* The fork's memory paths (LZ4 packing, memory_pack_card,
            memory_oom_wait) and upstream's heap aliases and critical-section
@@ -3749,7 +3749,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_INFO("%s: memory_game_budget_mib %u%s", O2N_GAME_INFO_NAME, gi->memory_budget_mib,
                      gi->memory_budget_mib ? "" : " (the game is told all that looks free)");
             O2N_INFO("%s: memory_pack_card %u MiB, memory_pack_burst %s, memory_oom_wait %u s (%s)",
-                     O2N_GAME_INFO_NAME, card_mib, gi->memory_pack_burst ? "on" : "off",
+                     O2N_GAME_INFO_NAME, card_mib,
+                     gi->memory_pack_burst == 2 ? "urgent" : gi->memory_pack_burst ? "on" : "off",
                      oom_wait_s,
                      g_o2n_commit.oom_aside
                          ? "a thread that finds no memory waits outside the exception"

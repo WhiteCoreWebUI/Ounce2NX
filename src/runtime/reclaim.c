@@ -206,12 +206,12 @@ void o2n_reclaim_set_steady(uint32_t mib)
     g_steady_below = (uint64_t)mib << 20;
 }
 
-/* memory_pack_burst (o2n/config.h, EVT168; pack_burst). */
-static bool g_burst_pack;
+/* memory_pack_burst (o2n/config.h, EVT168; pack_burst): 0 off, 1 on, 2 urgent. */
+static uint32_t g_burst_pack;
 
-void o2n_reclaim_set_burst(bool on)
+void o2n_reclaim_set_burst(uint32_t mode)
 {
-    g_burst_pack = on;
+    g_burst_pack = mode;
 }
 
 void o2n_reclaim_set_backoff(uint32_t ms)
@@ -2179,10 +2179,27 @@ static u64 g_burst_rest;
 static uint32_t g_burst_phase;
 static uint64_t g_burst_round, g_burst_stages, g_burst_bytes, g_burst_seen_bytes, g_burst_ns;
 
+/* Burst ticks that ran, by what started them: a map that found no memory, the
+   free memory falling fast (burst_tick), or only less than PACK_HURRY free;
+   and those the last would have started under memory_pack_burst = urgent. */
+static uint64_t g_burst_why_oom, g_burst_why_fall, g_burst_why_low, g_burst_low_skipped;
+
+/* memory_pack_burst = urgent: no burst for being under PACK_HURRY alone. EVT210
+   with gpu_map_quick sat at 101 MiB free at the median, so bursts (at the
+   hurry priority, above every game thread, with chunks cold after 1 to 2 s)
+   ran in plain play: 204 stages, 46 s, and 24305 of 42888 chunks packed came
+   back by touch, 9138 of them read back from the card (56.8 s). The steady
+   and the graphics service's passes still pack there with the usual ages; a
+   map that fails or a fast fall (a warp, EVT167) still starts a burst. */
 static uint64_t pack_burst(bool oom, uint64_t left)
 {
+    const bool low_only = !oom && !g_burst && left < PACK_HURRY;
     if (!g_burst_pack || left >= PACK_BURST_BELOW || !(oom || g_burst || left < PACK_HURRY) ||
         !g_ready || !g_o2n_commit.enabled || !o2n_pack_on()) {
+        return 0;
+    }
+    if (low_only && g_burst_pack == 2) {
+        g_burst_low_skipped++;
         return 0;
     }
     const u64 now = armGetSystemTick();
@@ -2194,6 +2211,13 @@ static uint64_t pack_burst(bool oom, uint64_t left)
     }
     __atomic_store_n(&g_pack_ask, 0, __ATOMIC_RELEASE); /* this is the packing it asked for */
     g_pack_early_last = now;
+    if (oom) {
+        g_burst_why_oom++;
+    } else if (g_burst) {
+        g_burst_why_fall++;
+    } else {
+        g_burst_why_low++;
+    }
     o2n_pack_set_burst(true);
     g_pack_bursting = true;
     uint64_t got = 0;
@@ -2708,6 +2732,14 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)g_burst_stages, (unsigned long)(PACK_BURST_BELOW >> 20),
                  (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
                  (unsigned long)(g_burst_seen_bytes >> 20));
+    }
+    if (g_burst_why_oom + g_burst_why_fall + g_burst_why_low + g_burst_low_skipped) {
+        O2N_INFO("memory packing: burst ticks by cause: %lu for a map that found no memory, %lu "
+                 "while the free memory fell fast, %lu with only less than %lu MiB free; %lu of "
+                 "those left out (memory_pack_burst %s)",
+                 (unsigned long)g_burst_why_oom, (unsigned long)g_burst_why_fall,
+                 (unsigned long)g_burst_why_low, (unsigned long)(PACK_HURRY >> 20),
+                 (unsigned long)g_burst_low_skipped, g_burst_pack == 2 ? "urgent" : "on");
     }
     if (g_backoff_ns && (g_pack_quiets || g_now_quiets)) {
         O2N_INFO("memory reclaim: backoff (%lu ms): packing off %lu times, %lu stages left out; "

@@ -2228,8 +2228,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->memory_used_trim_bad_line = lineno;
             }
         } else if (strcmp(key, "memory_pack_burst") == 0) {
-            static const char *const k_pb[] = {"off", "on"};
-            int i2 = lookup(val, k_pb, 2);
+            static const char *const k_pb[] = {"off", "on", "urgent"};
+            int i2 = lookup(val, k_pb, 3);
             if (i2 >= 0) {
                 gi->memory_pack_burst = (uint32_t)i2;
             } else if (!gi->memory_warp_bad_line) {

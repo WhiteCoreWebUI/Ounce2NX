@@ -171,6 +171,9 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_burst = yes\n"); /* line 1 */
     CHECK(!gi->memory_pack_burst && gi->memory_warp_bad_line == 1);
     free(gi);
+    gi = load(dir, "memory_pack_burst = urgent\n");
+    CHECK(gi->memory_pack_burst == 2 && !gi->memory_warp_bad_line);
+    free(gi);
 
     gi = load(dir, "gpu_compute_wait = on\n");
     CHECK(gi->compute_wait == O2N_COMPUTE_WAIT_ON && !gi->compute_wait_bad_line);
