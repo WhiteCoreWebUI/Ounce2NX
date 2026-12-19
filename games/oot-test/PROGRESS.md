@@ -2695,6 +2695,17 @@ in the runtime (da565fd); the second needs this fork's `shaders.fix.pack`.
 
 **Result.** Not tested yet.
 
+### EVT207 (12-19)
+
+**Before.** EVT206 on battery with `texture_size = full` ran much better, but many textures were
+still wrong. Its log: 8121 Switch 2 tiled CPU textures noted, 4095 waiting and 3126 pushed out of
+the runtime's list of 4096 (`dropped (list full)`); at `texture_size = 512`, 1105 pushed out; at
+128 (EVT203), none. A texture pushed out is not converted when the game writes it again.
+
+**Change.** The list holds 16384 textures (`RAW_MAX` in nvn.c; 2 MiB of runtime memory).
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame

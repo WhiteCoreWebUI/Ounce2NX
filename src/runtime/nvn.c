@@ -1778,7 +1778,11 @@ static void pkg_copy(uint64_t dst, size_t n)
  * converted goes into the table by CPU address too when its candidate ends
  * (raw_remove), as a flush's does. */
 
-#define RAW_MAX 4096u
+/* Candidates at once. 4096 filled in Ocarina of Time at full texture size
+   (8121 candidates, 4095 waiting, 3126 pushed out in one run on a Switch 1):
+   one pushed out is not converted when the game writes it again. About 140
+   bytes each. */
+#define RAW_MAX 16384u
 #define RAW_LOG_FIRST 8u
 #define RAW_LOG_MORE 32u /* lines for rarer events (raw_init, raw_flush) */
 #define RAW_BIND_WHOLE 4u
