@@ -21,6 +21,9 @@ options:
                   them (a --host file's answer wins), and its shader_image
                   lines are read as lines of --images files are, each time
                   (not written to the extraction's list)
+  --fast          compile VS/PS/CS with uam --o2n-fast and o2n_mesh.pure_flush
+                  (falls back to plain uam per shader if --o2n-fast fails)
+  --flat-raw      rewrite LoadMultiRaw* helpers in VS/PS/CS with o2n_mesh.flat_raw
   --no-profile    build without a profile (a test build): no replacements,
                   no host answers or image lines of a profile
   --keys FILE     only these keys (the first word of each line: a key list,
@@ -141,6 +144,7 @@ file it names is in the profile folder:
                    more scratch memory per warp than 0xe000
   maxregs          a '<key> <n>' list, as --maxregs (whose caps come after
                    it, so they win)
+  shaders          optional switches for regular VS/PS/CS shaders: fast flat-raw
   mesh             'off', or the switches of o2n_meshbuild.py without their
                    dashes: indexed-vs direct-out direct-task fast flat-raw
                    light-step (the runtime's gpu_mesh_* switches name the
@@ -569,6 +573,8 @@ class Opts:
         self.fix_pack = False
         self.no_profile = False
         self.second = False
+        self.fast = False
+        self.flat_raw = False
         self.label = ""  # in the progress lines: "second version: " for that build
         self.maxregs = {}
         self.j = default_jobs()
@@ -586,6 +592,10 @@ class Opts:
                 self.second = False
             elif a == "--fix-pack":
                 self.fix_pack = True
+            elif a == "--fast":
+                self.fast = True
+            elif a == "--flat-raw":
+                self.flat_raw = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
                        "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
                 v = next(it, None)
@@ -629,6 +639,12 @@ class Opts:
             die("--profile and --no-profile do not go together")
         self.swaps = profile_swaps(self.profile) if self.profile else {}
         self.build = profile_build(self.profile) if self.profile else {}
+        if "shaders" in self.build:
+            sw = self.build["shaders"].split()
+            if "fast" in sw:
+                self.fast = True
+            if "flat-raw" in sw:
+                self.flat_raw = True
         if "maxregs" in self.build:  # the profile's caps, then --maxregs's over them
             self.maxregs = dict(read_maxregs(self.build["maxregs"]), **self.maxregs)
         prof_host, self.profile_images = (profile_shader_lines(self.profile) if self.profile
@@ -679,6 +695,8 @@ def profile_host(path):
 
 
 BUILD_INI = "shaders.ini"  # a profile's own build settings (the docstring's "The profile's shaders.ini")
+SHADER_SWITCHES = ("fast", "flat-raw")
+FAST_STAGES = ("vs", "ps", "cs")
 MESH_SWITCHES = ("indexed-vs", "direct-out", "direct-task", "fast", "flat-raw", "light-step")
 MESH_LISTS = {"mesh_skip_hidden": "--skip-hidden=", "mesh_one_probe": "--one-probe=",
               "mesh_maxregs": "--maxregs="}
@@ -704,6 +722,10 @@ def profile_build(path):
                     int(value, 0)
                 except ValueError:
                     die("%s line %d: gfx_scratch_max wants a number such as 0xe000" % (f, n))
+            elif name == "shaders":
+                words = value.split()
+                if any(w not in SHADER_SWITCHES for w in words):
+                    die("%s line %d: shaders wants some of: %s" % (f, n, " ".join(SHADER_SWITCHES)))
             elif name == "mesh":
                 words = value.split()
                 if words != ["off"] and any(w not in MESH_SWITCHES for w in words):
@@ -1455,6 +1477,33 @@ class Compiler:
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.budget = MemBudget(opts.mem if opts.mem else free_memory() - (2 << 30))
+        self.fast = bool(getattr(opts, "fast", False))
+        self.flat_raw = bool(getattr(opts, "flat_raw", False))
+        if self.fast and not uam_has(opts.uam, "--o2n-fast"):
+            print("o2n_shbuild: this uam has no --o2n-fast: regular shaders are built without "
+                  "'fast', slower but right", flush=True)
+            self.fast = False
+        self._om = None
+        if self.fast or self.flat_raw:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import o2n_mesh as om
+            self._om = om
+
+    def prepare_glsl(self, st, data):
+        """Apply flat_raw and/or pure_flush for VS/PS/CS when enabled."""
+        if st not in FAST_STAGES or not (self.fast or self.flat_raw):
+            return data
+        text = data.decode(errors="replace")
+        om = self._om
+        if self.flat_raw:
+            helpers = sum(1 for l in text.split("\n") if om._FR_HEAD.match(l))
+            if helpers:
+                ft, n = om.flat_raw(om.compact_raw(text))
+                if n == helpers:
+                    text = ft
+        if self.fast:
+            text, _ = om.pure_flush(text)
+        return text.encode()
 
     @contextlib.contextmanager
     def slot(self, src):
@@ -1466,16 +1515,17 @@ class Compiler:
         finally:
             self.budget.give(need)
 
-    def run(self, st, dst, src, cap=0):
+    def run(self, st, dst, src, cap=0, fast=False):
         """(rc, text): rc < 0 for a signal (crash) or a timeout. cap: the
         register limit (0: uam's own)."""
         env = self.env
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
+        cmd = self.prefix + [self.opts.uam, "-s", UAM_STAGE[st]] + (["--o2n-fast"] if fast else []) + [
+            "-o", dst, src]
         try:
             with self.slot(src):
-                r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
-                                                  src], capture_output=True, text=True,
+                r = subprocess.run(cmd, capture_output=True, text=True,
                                    timeout=self.opts.timeout, env=env)
             return r.returncode, (r.stderr + r.stdout).strip()
         except subprocess.TimeoutExpired:
@@ -1491,7 +1541,7 @@ class Compiler:
     def reused(self, job):
         """compile()'s answer from the saved result, or None when the
         source has to be compiled."""
-        key = job["key"]
+        key, st = job["key"], job["stage"]
         w = self.opts.work
         m = read_json(os.path.join(w, "comp", key + ".json"))
         if not isinstance(m, dict):
@@ -1500,10 +1550,14 @@ class Compiler:
         dst = os.path.join(w, "dksh", key + ".dksh")
         h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
+        want_fast = self.fast and st in FAST_STAGES
+        want_flat = self.flat_raw and st in FAST_STAGES
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
         # disk (WSL shutting down) leaves such files.
         if m.get("glsl") == h and m.get("maxreg", 0) == cap and \
+                bool(m.get("fast", False)) == want_fast and \
+                bool(m.get("flat_raw", False)) == want_flat and \
                 "rc" in m and (m["rc"] != 0 or nonempty(dst)):
             same = m.get("uam") == self.uam_hash
             if same or self.changes.keeps(m, data, dst):
@@ -1522,24 +1576,34 @@ class Compiler:
         memo = os.path.join(w, "comp", key + ".json")
         h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
+        compiled_data = self.prepare_glsl(st, data)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
-            f.write(data)
+            f.write(compiled_data)
         try:
-            return self._compile(key, st, src, dst, memo, h, data, cap)
+            return self._compile(key, st, src, dst, memo, h, compiled_data, cap)
         finally:
             os.unlink(src)
 
     def _compile(self, key, st, src, dst, memo, h, data, cap):
         t0 = time.time()
-        rc, err = self.run(st, dst, src, cap)
+        use_fast = self.fast and st in FAST_STAGES
+        use_flat = self.flat_raw and st in FAST_STAGES
+        rc, err = self.run(st, dst, src, cap, fast=use_fast)
         note = ""
+        if rc != 0 and use_fast:
+            rc_plain, err_plain = self.run(st, dst, src, cap, fast=False)
+            if rc_plain == 0:
+                last = err.splitlines()[-1] if err.strip() else "no message"
+                rc, err, note = 0, "", "compiled without --o2n-fast (%s)" % last[:120]
+            else:
+                rc, err = rc_plain, err_plain
         if rc < 0:
             npsrc = os.path.join(self.opts.work, "tmp", key + ".np.glsl")
             with open(npsrc, "w") as g:
                 g.write(PRECISE.sub("", data.decode(errors="replace")))
             try:
-                rc2, err2 = self.run(st, dst, npsrc, cap)
+                rc2, err2 = self.run(st, dst, npsrc, cap, fast=False)
             finally:
                 os.unlink(npsrc)
             if rc2 == 0:
@@ -1555,6 +1619,10 @@ class Compiler:
             out["uam_id"] = self.uam_id
         if cap:
             out["maxreg"] = cap
+        if use_fast:
+            out["fast"] = True
+        if use_flat:
+            out["flat_raw"] = True
         with open(memo + ".tmp", "w") as f:
             json.dump(out, f)
         os.replace(memo + ".tmp", memo)
@@ -1571,7 +1639,7 @@ def compile_all(opts, comp, todo):
     for j in todo:
         data = read_glsl(opts, j["key"])
         size[j["key"]] = len(data)
-        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0))].append(j)
+        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0), j["stage"])].append(j)
     reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
