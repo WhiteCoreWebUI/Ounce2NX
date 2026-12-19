@@ -2798,6 +2798,28 @@ frame? For comparison, the same route with `texture_size = 512` or Texture memor
 
 **Result.** Not tested yet.
 
+### EVT211 (12-19)
+
+**Change.**
+
+- The BC alias also takes layers of 2D arrays and cube maps, and slices of 3D textures. EVT210
+  refused texture 588 128 times as "not a 2D image of one sample": by its pool (0x20000 bytes) it
+  is most likely a 64x64x64 BC4 volume the game encodes slice by slice. Boot self-tests for a BC4
+  array and a BC4 3D texture.
+- Frame pacing lines name the waits no service call shows (packed memory restored, card reads,
+  GPU maps waiting for the headroom, supervisor log writes); the supervisor writes the log at most
+  every 0.5 s while a thread waits for memory; `gpu_map_quick = on` again.
+- Foliage test rows: Grass shadows, Grass, Tall grass and ivy, Distant trees, Plants, Leaf shadows.
+
+EVT210 on the console: the alias self-test passed; the language row worked (pt-BR); Resolution
+floor 640x360 held the scene at 640x360; Hyrule Field's ridged ground was gone in a run with
+Texture memory 1024 (cause not pinned down); Death Mountain showed as a flat sky-coloured
+silhouette and Lon Lon Ranch's fence and the ivy stems as flat cyan. With gpu_map_quick the map
+waits went (110 maps at once) but the hitch count stayed: submit bursts of 120+ submits a frame
+and memory packing (1985 MiB packed in bursts) remain.
+
+**Result.** Not tested yet.
+
 ### EVT210 (12-19)
 
 **Change.**
