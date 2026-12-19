@@ -4704,6 +4704,9 @@ static bool g_gpu_pools_on; /* zram_pools: see o2n_nvn_gpu_spans */
 static uint32_t g_gpu_map_waited; /* GPU maps made after waiting for memory */
 static uint32_t g_gpu_map_slow;    /* GPU maps of new memory that waited GPU_MAP_SLOW_MS or more */
 static uint64_t g_gpu_map_slow_ms; /* their waits in all */
+/* GPU maps of new memory that went into the headroom wait (its pass and
+   waits), and the ticks they took there: the frame pacing lines. */
+static uint64_t g_gpu_map_wait_n, g_gpu_map_wait_ticks;
 static uint32_t g_gpu_map_refused; /* GPU maps refused for want of room (not drawn) */
 static bool g_map_quick;           /* gpu_map_quick (o2n/gpumap.h) */
 static uint32_t g_map_quick_n;     /* maps it made at once */
@@ -4977,7 +4980,10 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
             /* Every slow one, up to a limit: which part of the time was the
                service thread's own pass and which the waits after it. */
             static uint32_t slow_told, refused_told;
-            uint64_t all_ms = armTicksToNs(armGetSystemTick() - t0) / 1000000ull;
+            const uint64_t all_ticks = armGetSystemTick() - t0;
+            __atomic_add_fetch(&g_gpu_map_wait_n, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_gpu_map_wait_ticks, all_ticks, __ATOMIC_RELAXED);
+            uint64_t all_ms = armTicksToNs(all_ticks) / 1000000ull;
             bool refused = need && used + need + keep > total;
             uint32_t *told = refused ? &refused_told : &slow_told;
             if (all_ms >= GPU_MAP_SLOW_MS) {
@@ -31306,6 +31312,15 @@ typedef struct {
        ended and record bytes. */
     uint64_t svc_all, svc[FP_SVC_KINDS];
     uint64_t cb_cmd, cb_ctl, cb_ticks, cb_max, recs, rec_bytes;
+    /* Waits no service call shows (o2n/pack.h, gpu_commit, boot.c): totals
+       at its present of packed chunks restored, the game's pauses for them,
+       card reads and their ticks, card write ticks; the longest card read
+       since the previous present; GPU maps that waited for the headroom and
+       their ticks; the supervisor's log write and memory reclaim ticks. */
+    O2nPackFrameTotals pk;
+    uint64_t pk_read_max, gmw_n, gmw_ticks, sup_log, sup_rec;
+    const char *sup_step; /* the supervisor's step at its present, and since when */
+    uint64_t sup_since;
     /* Totals at its present: each profile probe's hits (o2n_probe_hits). */
     uint32_t probe[O2N_PROBE_SLOTS];
     uint32_t marks;         /* timestamps written for it */
@@ -31376,6 +31391,8 @@ static struct {
         uint64_t ld, ld_read, ld_n, blk;
         uint64_t svc_all, svc[FP_SVC_KINDS]; /* game SVC calls (FpFrame) */
         uint64_t cb_cmd, cb_ctl, cb_ticks, cb_max, recs, rec_bytes; /* (FpFrame) */
+        /* Waits no service call shows (FpFrame pk, gmw_*, sup_*). */
+        uint64_t pk_restores, pk_held, pk_reads, pk_read, pk_write, gmw_n, gmw, sup_log, sup_rec;
         /* Each probe's hits, and the frames with one (FpFrame probe). */
         uint64_t probe[O2N_PROBE_SLOTS];
         uint32_t probe_frames[O2N_PROBE_SLOTS];
@@ -33850,6 +33867,21 @@ static void fp_window_log(void)
     O2N_INFO("frame pacing: RomFS reads %lu.%lu ms, reclaim pauses %lu.%lu ms, fps_limit sleep "
              "%lu.%lu ms a frame",
              X10(rf), X10(pz), X10(lm));
+    {
+        uint64_t kr = armTicksToNs(g_fp.w.pk_read) / n / 100000ull;
+        uint64_t kh = armTicksToNs(g_fp.w.pk_held) / n / 100000ull;
+        uint64_t kw = armTicksToNs(g_fp.w.pk_write) / n / 100000ull;
+        uint64_t gw = armTicksToNs(g_fp.w.gmw) / n / 100000ull;
+        uint64_t sl = armTicksToNs(g_fp.w.sup_log) / n / 100000ull;
+        uint64_t sr = armTicksToNs(g_fp.w.sup_rec) / n / 100000ull;
+        O2N_INFO_LONG("frame pacing: waits no service call shows, ms a frame: card reads %lu.%lu "
+                      "(%lu reads in all), the game paused for restores %lu.%lu (%lu chunks), "
+                      "card writes %lu.%lu; GPU maps waiting for the memory headroom %lu.%lu "
+                      "(%lu maps); the supervisor's log writes %lu.%lu, its memory reclaim %lu.%lu",
+                      X10(kr), (unsigned long)g_fp.w.pk_reads, X10(kh),
+                      (unsigned long)g_fp.w.pk_restores, X10(kw), X10(gw),
+                      (unsigned long)g_fp.w.gmw_n, X10(sl), X10(sr));
+    }
     extern uint32_t g_o2n_nvn_cb_skipped;
     uint32_t cbs = __atomic_load_n(&g_o2n_nvn_cb_skipped, __ATOMIC_RELAXED);
     if (cbs) {
@@ -34343,6 +34375,13 @@ static void fp_read(uint64_t r)
     uint64_t d_scpu = b->scpu - a->scpu;
     uint64_t d_ld = b->ld - a->ld, d_ldr = b->ld_read - a->ld_read, d_ldn = b->ld_n - a->ld_n;
     uint64_t d_blk = b->blk - a->blk;
+    uint64_t d_pk_rest = b->pk.restores - a->pk.restores;
+    uint64_t d_pk_held = b->pk.held_ticks - a->pk.held_ticks;
+    uint64_t d_pk_reads = b->pk.card_reads - a->pk.card_reads;
+    uint64_t d_pk_read = b->pk.card_read_ticks - a->pk.card_read_ticks;
+    uint64_t d_pk_write = b->pk.card_write_ticks - a->pk.card_write_ticks;
+    uint64_t d_gmw_n = b->gmw_n - a->gmw_n, d_gmw = b->gmw_ticks - a->gmw_ticks;
+    uint64_t d_sup_log = b->sup_log - a->sup_log, d_sup_rec = b->sup_rec - a->sup_rec;
     uint64_t d_svc_all = b->svc_all - a->svc_all, d_svc[FP_SVC_KINDS];
     for (uint32_t i = 0; i < FP_SVC_KINDS; i++) {
         d_svc[i] = b->svc[i] - a->svc[i];
@@ -34464,6 +34503,15 @@ static void fp_read(uint64_t r)
     g_fp.w.ld_read += d_ldr;
     g_fp.w.ld_n += d_ldn;
     g_fp.w.blk += d_blk;
+    g_fp.w.pk_restores += d_pk_rest;
+    g_fp.w.pk_held += d_pk_held;
+    g_fp.w.pk_reads += d_pk_reads;
+    g_fp.w.pk_read += d_pk_read;
+    g_fp.w.pk_write += d_pk_write;
+    g_fp.w.gmw_n += d_gmw_n;
+    g_fp.w.gmw += d_gmw;
+    g_fp.w.sup_log += d_sup_log;
+    g_fp.w.sup_rec += d_sup_rec;
     if (g_sgt_fps && !late && timed && b->marks + 2 > g_fp.cap) {
         g_sgt.full++;
     }
@@ -34579,6 +34627,25 @@ static void fp_read(uint64_t r)
                  (unsigned long)r, (unsigned long)d_ldn, (unsigned long)fp_ms(d_ld),
                  (unsigned long)fp_ms(d_ldr), (unsigned long)d_blocks,
                  (unsigned long)fp_ms(d_blk));
+        /* What the game's threads and the GPU maps waited for that no
+           service call shows (EVT210: frames of 1.1 s with the service
+           thread at 18 ms): packed memory back from RAM or the card, the
+           card's writes, the GPU maps' headroom waits, and the supervisor,
+           whose passes give memory back, in a long log write or pass. */
+        O2N_INFO_LONG("frame pacing: frame %lu: waits no service call shows: %lu packed chunks "
+                      "restored (the game paused %lu ms for them), %lu card reads took %lu ms "
+                      "(the longest %lu ms), card writes %lu ms; %lu GPU maps waited %lu ms for "
+                      "the memory headroom; the supervisor wrote the log %lu ms and ran memory "
+                      "reclaim %lu ms, and at the present had been in \"%s\" for %lu ms",
+                      (unsigned long)r, (unsigned long)d_pk_rest, (unsigned long)fp_ms(d_pk_held),
+                      (unsigned long)d_pk_reads, (unsigned long)fp_ms(d_pk_read),
+                      (unsigned long)fp_ms(b->pk_read_max), (unsigned long)fp_ms(d_pk_write),
+                      (unsigned long)d_gmw_n, (unsigned long)fp_ms(d_gmw),
+                      (unsigned long)fp_ms(d_sup_log), (unsigned long)fp_ms(d_sup_rec),
+                      b->sup_step ? b->sup_step : "?",
+                      (unsigned long)(b->sup_since && b->tick > b->sup_since
+                                          ? fp_ms(b->tick - b->sup_since)
+                                          : 0));
         wt_frame_log(r);
         O2N_INFO_LONG("frame pacing: frame %lu: the game made %lu SVC calls (ArbitrateLock %lu, "
                       "ArbitrateUnlock %lu, WaitForAddress %lu, SignalToAddress %lu, SleepThread "
@@ -34785,6 +34852,13 @@ static void fp_present(uint32_t qslot)
                                 __ATOMIC_RELAXED);
     f->cb_ticks = __atomic_load_n(&g_o2n_nvn_cb_stats.ticks, __ATOMIC_RELAXED);
     f->cb_max = __atomic_exchange_n(&g_o2n_nvn_cb_stats.ticks_max, 0, __ATOMIC_RELAXED);
+    o2n_pack_frame_totals(&f->pk);
+    f->pk_read_max = o2n_pack_take_card_read_max();
+    f->gmw_n = __atomic_load_n(&g_gpu_map_wait_n, __ATOMIC_RELAXED);
+    f->gmw_ticks = __atomic_load_n(&g_gpu_map_wait_ticks, __ATOMIC_RELAXED);
+    f->sup_log = __atomic_load_n(&g_o2n_sup_log_ticks, __ATOMIC_RELAXED);
+    f->sup_rec = __atomic_load_n(&g_o2n_sup_reclaim_ticks, __ATOMIC_RELAXED);
+    f->sup_step = o2n_sup_step_now(&f->sup_since);
     f->recs = __atomic_load_n(&g_o2n_nvn_cb_stats.recordings, __ATOMIC_RELAXED);
     f->rec_bytes = __atomic_load_n(&g_o2n_nvn_cb_stats.bytes, __ATOMIC_RELAXED);
     memset(f->probe, 0, sizeof(f->probe));

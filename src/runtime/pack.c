@@ -889,6 +889,8 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
 static uint8_t g_card_in[CHUNK] __attribute__((aligned(0x1000)));
 static uint8_t g_card_out[CHUNK] __attribute__((aligned(0x1000)));
 static uint64_t g_card_have; /* the chunk g_card_out holds, or 0 */
+/* The longest card read since the frame pacing last took it (ticks). */
+static uint64_t g_card_read_frame_max;
 
 /* A read that failed or did not check out is tried again: at once this often,
    then CARD_WAIT_NS apart, some ten seconds in all. */
@@ -943,6 +945,9 @@ static bool card_fetch(uint64_t chunk, const Slot *s)
             g_st.card_read_bytes += got;
             g_st.card_read_ticks += took;
             g_st.card_read_max = took > g_st.card_read_max ? took : g_st.card_read_max;
+            if (took > __atomic_load_n(&g_card_read_frame_max, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&g_card_read_frame_max, took, __ATOMIC_RELAXED);
+            }
             rc = !rc && got != n ? 0xffffu : rc;
         }
         done += n;
@@ -1867,6 +1872,21 @@ void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store)
 }
 
 /* Units taken in mapped pages. No lock: a count for the log. */
+void o2n_pack_frame_totals(O2nPackFrameTotals *t)
+{
+    t->restores = __atomic_load_n(&g_st.faults, __ATOMIC_RELAXED) +
+                  __atomic_load_n(&g_st.ranges, __ATOMIC_RELAXED);
+    t->held_ticks = __atomic_load_n(&g_st.held_ticks, __ATOMIC_RELAXED);
+    t->card_reads = __atomic_load_n(&g_st.card_reads, __ATOMIC_RELAXED);
+    t->card_read_ticks = __atomic_load_n(&g_st.card_read_ticks, __ATOMIC_RELAXED);
+    t->card_write_ticks = __atomic_load_n(&g_st.card_write_ticks, __ATOMIC_RELAXED);
+}
+
+uint64_t o2n_pack_take_card_read_max(void)
+{
+    return __atomic_exchange_n(&g_card_read_frame_max, 0, __ATOMIC_RELAXED);
+}
+
 static uint64_t units_in_ram(void)
 {
     uint64_t n = 0;

@@ -888,9 +888,18 @@ static void log_header(const O2nConfig *cfg, const char *game)
    for half a minute while the intro played, memory reclaim included). */
 #define SUP_SLOW_NS 1000000000ULL
 static uint32_t g_sup_slow_told;
+uint64_t g_o2n_sup_log_ticks, g_o2n_sup_reclaim_ticks;
+static u64 g_sup_step_t0; /* the tick the step in g_sup_step began at */
+
 static void sup_step_done(const char *what, u64 t0)
 {
-    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    const u64 took = armGetSystemTick() - t0;
+    if (strcmp(what, "log write") == 0) {
+        __atomic_add_fetch(&g_o2n_sup_log_ticks, took, __ATOMIC_RELAXED);
+    } else if (strcmp(what, "memory reclaim") == 0) {
+        __atomic_add_fetch(&g_o2n_sup_reclaim_ticks, took, __ATOMIC_RELAXED);
+    }
+    uint64_t ns = armTicksToNs(took);
     if (ns >= SUP_SLOW_NS && g_sup_slow_told < 64) {
         g_sup_slow_told++;
         O2N_INFO("supervisor: %s took %lu ms (frame %u)", what, (unsigned long)(ns / 1000000ULL),
@@ -899,11 +908,20 @@ static void sup_step_done(const char *what, u64 t0)
 }
 static const char *volatile g_sup_step = "start";
 static uint64_t g_sup_beat;
+
+/* For the frame pacing lines (graphics service thread): the two may be one
+   step apart. */
+const char *o2n_sup_step_now(uint64_t *since)
+{
+    *since = __atomic_load_n(&g_sup_step_t0, __ATOMIC_RELAXED);
+    return g_sup_step;
+}
 #define SUP_STEP(what, call)                                                                   \
     do {                                                                                       \
+        u64 sup_t0_ = armGetSystemTick();                                                      \
+        __atomic_store_n(&g_sup_step_t0, sup_t0_, __ATOMIC_RELAXED);                           \
         g_sup_step = what;                                                                     \
         g_o2n_step = what; /* the run watchdog's heartbeat */                                  \
-        u64 sup_t0_ = armGetSystemTick();                                                      \
         call;                                                                                  \
         sup_step_done(what, sup_t0_);                                                          \
     } while (0)
@@ -1360,6 +1378,7 @@ static void supervise(Handle game_thread)
     u64 last = armGetSystemTick();
     for (;;) {
         __atomic_add_fetch(&g_sup_beat, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_sup_step_t0, armGetSystemTick(), __ATOMIC_RELAXED);
         g_sup_step = "wait";
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             break;

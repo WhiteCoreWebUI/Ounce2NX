@@ -197,6 +197,15 @@ void o2n_pack_log(bool final);
 /* Bytes packed now of the lazy heap and of the game's own memory, and what
    the store takes (no lock: they may be one chunk apart). */
 void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store);
+/* Totals for the frame pacing lines (nvn_dk.c), read without the lock: chunks
+   restored (faults and ranges), the ticks restores kept the game paused,
+   reads from the card and their ticks, and the ticks of writes to it. The
+   longest card read since the last call (ticks), taken: one reader. */
+typedef struct {
+    uint64_t restores, held_ticks, card_reads, card_read_ticks, card_write_ticks;
+} O2nPackFrameTotals;
+void o2n_pack_frame_totals(O2nPackFrameTotals *t);
+uint64_t o2n_pack_take_card_read_max(void);
 /* The crash log: what packing did to the chunk at addr (nothing outside the
    packable spaces). Safe in the exception handler: takes no lock. */
 void o2n_pack_crash_note(const char *name, uint64_t addr);

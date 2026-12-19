@@ -58,6 +58,11 @@ bool o2n_summary_read(char *out, size_t outsz);
    pass's step (it runs on the supervisor or the graphics service thread),
    constant strings: the run watchdog's heartbeat file names them (boot.c). */
 extern const char *volatile g_o2n_step;
+/* The supervisor's ticks in its "log write" and "memory reclaim" steps, the
+   steps that ended (totals; the frame pacing lines read them), and the step
+   it is in now with the tick that step began at (boot.c). */
+extern uint64_t g_o2n_sup_log_ticks, g_o2n_sup_reclaim_ticks;
+const char *o2n_sup_step_now(uint64_t *since);
 extern const char *volatile g_o2n_reclaim_step;
 /* 1 while a background reclaim pass has the supervisor below the game's
    threads, 2 once the run watchdog gave it its priority back (reclaim.c). */

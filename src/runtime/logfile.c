@@ -1,5 +1,7 @@
 /* Log ring consumer: launcher main thread only (uses newlib and fsdev). */
 
+#include <switch.h>
+
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -38,9 +40,12 @@ static FILE *g_file;
 static void (*g_mirror)(const char *line, size_t len);
 static uint64_t g_dropped_seen;
 
+static uint64_t g_pump_bytes; /* bytes the pump under way handed to the file */
+
 static void sink(void *ctx, const char *line, size_t len)
 {
     (void)ctx;
+    g_pump_bytes += len + 1;
     if (g_file) {
         fwrite(line, 1, len, g_file);
         fputc('\n', g_file);
@@ -75,6 +80,8 @@ bool o2n_logfile_open(const char *path)
     return g_file != NULL;
 }
 
+#define LOG_PUMP_SLOW_NS 500000000ull
+
 /* The supervisor's, or the boot and run watchdogs' when the supervisor is
    stuck: one at a time (a pump already running is not waited for). */
 void o2n_logfile_pump(void)
@@ -91,10 +98,31 @@ void o2n_logfile_pump(void)
         sink(NULL, line, (size_t)n);
         g_dropped_seen = dropped;
     }
+    g_pump_bytes = 0;
+    const u64 t0 = armGetSystemTick();
     size_t lines = o2n_log_drain(sink, NULL);
+    const u64 t1 = armGetSystemTick();
+    u64 t2 = t1, t3 = t1;
     if (g_file && lines) {
         fflush(g_file);
+        t2 = armGetSystemTick();
         fsync(fileno(g_file));
+        t3 = armGetSystemTick();
+    }
+    /* A slow one (EVT210: 1 to 2.6 s, with the card busy with packed
+       memory): its writes and its flush to the card apart. The line goes to
+       the file with the next pump. */
+    static uint32_t slow_told;
+    if (armTicksToNs(t3 - t0) >= LOG_PUMP_SLOW_NS && slow_told < 64) {
+        slow_told++;
+        O2N_INFO("log file: %lu lines (%lu KiB) written in %lu ms: %lu ms handing them to the "
+                 "file (each full 16 KiB buffer written to the card), %lu ms in the last write, "
+                 "%lu ms in the flush (fsync)",
+                 (unsigned long)lines, (unsigned long)(g_pump_bytes >> 10),
+                 (unsigned long)(armTicksToNs(t3 - t0) / 1000000ull),
+                 (unsigned long)(armTicksToNs(t1 - t0) / 1000000ull),
+                 (unsigned long)(armTicksToNs(t2 - t1) / 1000000ull),
+                 (unsigned long)(armTicksToNs(t3 - t2) / 1000000ull));
     }
     __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
