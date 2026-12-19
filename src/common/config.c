@@ -605,23 +605,272 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
     return true;
 }
 
-bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
+/* Sets a choice in a table of option choices (the base's or a section's). */
+static bool choice_set(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t *count,
+                       const char *name, bool on)
 {
     if (!option_name_valid(name, strlen(name))) {
         return false;
     }
-    for (uint32_t k = 0; k < cfg->option_count; k++) {
-        if (strcmp(cfg->option_name[k], name) == 0) {
-            cfg->option_on[k] = on;
+    for (uint32_t k = 0; k < *count; k++) {
+        if (strcmp(names[k], name) == 0) {
+            ons[k] = on;
             return true;
         }
     }
-    if (cfg->option_count >= O2N_OPTION_MAX) {
+    if (*count >= O2N_OPTION_MAX) {
         return false;
     }
-    o2n_strlcpy(cfg->option_name[cfg->option_count], name, O2N_OPTION_NAME_MAX);
-    cfg->option_on[cfg->option_count++] = on;
+    o2n_strlcpy(names[*count], name, O2N_OPTION_NAME_MAX);
+    ons[(*count)++] = on;
     return true;
+}
+
+bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on)
+{
+    return choice_set(cfg->option_name, cfg->option_on, &cfg->option_count, name, on);
+}
+
+const char *o2n_mode_name(uint32_t mode)
+{
+    return mode == O2N_MODE_HANDHELD ? "handheld" : mode == O2N_MODE_DOCKED ? "docked" : "?";
+}
+
+bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode)
+{
+    return mode < O2N_MODE_COUNT && (cfg->mode[mode].set || cfg->mode[mode].option_count);
+}
+
+/* Whether a choice for option a decides option b too: the same option, or
+   members of one group. */
+static bool choice_covers(const char *a, const char *b)
+{
+    return strcmp(a, b) == 0 || o2n_option_same_group(a, b);
+}
+
+/* Drops the choices in a table that `name` covers. */
+static void choice_drop(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t *count,
+                        const char *name)
+{
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < *count; k++) {
+        if (choice_covers(name, names[k])) {
+            continue;
+        }
+        if (n != k) {
+            memcpy(names[n], names[k], O2N_OPTION_NAME_MAX);
+            ons[n] = ons[k];
+        }
+        n++;
+    }
+    *count = n;
+}
+
+void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out)
+{
+    if (out != cfg) {
+        memcpy(out, cfg, sizeof(*out));
+    }
+    if (mode >= O2N_MODE_COUNT) {
+        return;
+    }
+    const O2nModeSection *m = &out->mode[mode];
+    if (m->set & O2N_MODE_SET_FPS) {
+        out->fps_limit = m->fps_limit;
+    }
+    if (m->set & O2N_MODE_SET_RENDER) {
+        out->render_w = m->render_w;
+        out->render_h = m->render_h;
+        out->render_set = true;
+    }
+    if (m->set & O2N_MODE_SET_DYNAMIC) {
+        out->dynamic = m->dynamic;
+        out->dynamic_set = true;
+    }
+    if (m->set & O2N_MODE_SET_FLOOR) {
+        out->floor_w = m->floor_w;
+        out->floor_h = m->floor_h;
+        out->floor_set = true;
+    }
+    if (m->set & O2N_MODE_SET_UPSCALING) {
+        memcpy(out->upscaling, m->upscaling, sizeof(out->upscaling));
+        out->upscaling_set = true;
+    }
+    if (m->set & O2N_MODE_SET_TEXTURE) {
+        out->texture_size = m->texture_size;
+        out->texture_size_set = true;
+    }
+    /* The section's choices replace the base's for what they cover, then
+       go after the base's that are left (in their own order, which
+       o2n_option_on reads for a group). */
+    for (uint32_t i = 0; i < m->option_count; i++) {
+        choice_drop(out->option_name, out->option_on, &out->option_count, m->option_name[i]);
+    }
+    for (uint32_t i = 0; i < m->option_count && out->option_count < O2N_OPTION_MAX; i++) {
+        o2n_strlcpy(out->option_name[out->option_count], m->option_name[i], O2N_OPTION_NAME_MAX);
+        out->option_on[out->option_count++] = m->option_on[i];
+    }
+}
+
+bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name)
+{
+    choice_drop(dst->option_name, dst->option_on, &dst->option_count, name);
+    for (uint32_t i = 0; i < src->option_count; i++) {
+        if (!choice_covers(name, src->option_name[i])) {
+            continue;
+        }
+        if (dst->option_count >= O2N_OPTION_MAX) {
+            return false;
+        }
+        o2n_strlcpy(dst->option_name[dst->option_count], src->option_name[i],
+                    O2N_OPTION_NAME_MAX);
+        dst->option_on[dst->option_count++] = src->option_on[i];
+    }
+    return true;
+}
+
+void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t outsz)
+{
+    if (i >= cfg->ignored_n || i >= O2N_IGNORED_MAX) {
+        o2n_snprintf(out, outsz, "?");
+        return;
+    }
+    const O2nIgnoredLine *g = &cfg->ignored[i];
+    const char *sec = g->section < O2N_MODE_COUNT ? o2n_mode_name(g->section) : g->key;
+    switch (g->reason) {
+    case O2N_IGNORED_SECTION:
+        o2n_snprintf(out, outsz,
+                     "%s line %u: section [%s] is not [handheld] or [docked]; it and its "
+                     "lines are ignored",
+                     O2N_SETTINGS_NAME, g->line, g->key);
+        break;
+    case O2N_IGNORED_VALUE:
+        o2n_snprintf(out, outsz, "%s line %u: [%s] %s: a value it does not take; ignored",
+                     O2N_SETTINGS_NAME, g->line, sec, g->key);
+        break;
+    case O2N_IGNORED_FULL:
+        o2n_snprintf(out, outsz, "%s line %u: [%s] option: no room for more than %u choices; "
+                     "ignored",
+                     O2N_SETTINGS_NAME, g->line, sec, O2N_OPTION_MAX);
+        break;
+    default:
+        o2n_snprintf(out, outsz,
+                     "%s line %u: [%s] %s is not a per-mode setting (fps_limit, render, "
+                     "dynamic, dynamic_floor, upscaling, texture_size, option); ignored",
+                     O2N_SETTINGS_NAME, g->line, sec, g->key);
+        break;
+    }
+}
+
+static void ignore_line(O2nConfig *cfg, uint32_t line, uint32_t reason, uint32_t section,
+                        const char *key)
+{
+    if (cfg->ignored_n < O2N_IGNORED_MAX) {
+        O2nIgnoredLine *g = &cfg->ignored[cfg->ignored_n];
+        g->line = (uint16_t)(line > 0xffffu ? 0xffffu : line);
+        g->reason = (uint8_t)reason;
+        g->section = (uint8_t)section;
+        o2n_strlcpy(g->key, key, sizeof(g->key));
+    }
+    cfg->ignored_n++;
+}
+
+/* fps_limit's value: off or O2N_FPS_LIMIT_MIN..MAX. */
+static bool parse_fps_limit(const char *val, uint32_t *out)
+{
+    uint64_t n;
+    if (strcmp(val, "off") == 0) {
+        *out = 0;
+        return true;
+    }
+    if (parse_u64(val, &n) && n >= O2N_FPS_LIMIT_MIN && n <= O2N_FPS_LIMIT_MAX) {
+        *out = (uint32_t)n;
+        return true;
+    }
+    return false;
+}
+
+/* upscaling's value: none (empty) or the value part of a member's name. */
+static bool parse_upscaling(const char *val, char out[O2N_OPTION_NAME_MAX])
+{
+    size_t n = strlen(val);
+    if (strcmp(val, "none") == 0) {
+        out[0] = 0;
+        return true;
+    }
+    if (option_name_valid(val, n) && !strchr(val, ':')) {
+        memcpy(out, val, n + 1);
+        return true;
+    }
+    return false;
+}
+
+/* option = <name> on|off: the name in name, 0 off, 1 on, -1 a bad line. */
+static int parse_option_line(char *val, char name[O2N_OPTION_NAME_MAX])
+{
+    size_t n = word_len(val);
+    if (!option_name_valid(val, n)) {
+        return -1;
+    }
+    memcpy(name, val, n);
+    name[n] = 0;
+    return lookup(trim(val + n), k_onoff, 2);
+}
+
+/* A key = value line in section `mode`. */
+static void mode_key(O2nConfig *cfg, uint32_t mode, uint32_t line, const char *key, char *val)
+{
+    O2nModeSection *m = &cfg->mode[mode];
+    uint16_t w, h;
+    uint32_t u32;
+    int i;
+    bool ok = true;
+    if (strcmp(key, "fps_limit") == 0) {
+        if ((ok = parse_fps_limit(val, &u32))) {
+            m->fps_limit = u32;
+            m->set |= O2N_MODE_SET_FPS;
+        }
+    } else if (strcmp(key, "render") == 0) {
+        if ((ok = parse_wxh(val, &w, &h))) {
+            m->render_w = w;
+            m->render_h = h;
+            m->set |= O2N_MODE_SET_RENDER;
+        }
+    } else if (strcmp(key, "dynamic_floor") == 0) {
+        if ((ok = parse_wxh(val, &w, &h))) {
+            m->floor_w = w;
+            m->floor_h = h;
+            m->set |= O2N_MODE_SET_FLOOR;
+        }
+    } else if (strcmp(key, "dynamic") == 0) {
+        if ((ok = (i = lookup(val, k_onoff, 2)) >= 0)) {
+            m->dynamic = i == 1;
+            m->set |= O2N_MODE_SET_DYNAMIC;
+        }
+    } else if (strcmp(key, "upscaling") == 0) {
+        if ((ok = parse_upscaling(val, m->upscaling))) {
+            m->set |= O2N_MODE_SET_UPSCALING;
+        }
+    } else if (strcmp(key, "texture_size") == 0) {
+        if ((ok = parse_texture_size(val, &u32))) {
+            m->texture_size = u32;
+            m->set |= O2N_MODE_SET_TEXTURE;
+        }
+    } else if (strcmp(key, "option") == 0) {
+        char name[O2N_OPTION_NAME_MAX];
+        if ((i = parse_option_line(val, name)) < 0) {
+            ok = false;
+        } else if (!choice_set(m->option_name, m->option_on, &m->option_count, name, i == 1)) {
+            ignore_line(cfg, line, O2N_IGNORED_FULL, mode, key);
+            return;
+        }
+    } else {
+        ignore_line(cfg, line, O2N_IGNORED_KEY, mode, key);
+        return;
+    }
+    if (!ok) {
+        ignore_line(cfg, line, O2N_IGNORED_VALUE, mode, key);
+    }
 }
 
 bool o2n_config_load(O2nConfig *cfg, const char *path)
@@ -632,18 +881,44 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         return true;
     }
     char line[640];
+    /* -1: the base keys; O2N_MODE_*: in that section; O2N_MODE_COUNT: in a
+       section the runtime does not know (its lines are skipped). */
+    int section = -1;
+    uint32_t lineno = 0;
     while (fgets(line, sizeof(line), f)) {
+        lineno++;
         char *s = trim(line);
         if (!*s || *s == '#' || *s == ';') {
             continue;
         }
+        if (*s == '[') {
+            char *end = strchr(s, ']');
+            char name[24];
+            if (end) {
+                *end = 0;
+            }
+            o2n_strlcpy(name, trim(s + 1), sizeof(name));
+            if (strcmp(name, "handheld") == 0) {
+                section = O2N_MODE_HANDHELD;
+            } else if (strcmp(name, "docked") == 0) {
+                section = O2N_MODE_DOCKED;
+            } else {
+                section = O2N_MODE_COUNT;
+                ignore_line(cfg, lineno, O2N_IGNORED_SECTION, O2N_MODE_COUNT, name);
+            }
+            continue;
+        }
         char *eq = strchr(s, '=');
-        if (!eq) {
+        if (!eq || section == O2N_MODE_COUNT) {
             continue;
         }
         *eq = 0;
         char *key = trim(s);
         char *val = trim(eq + 1);
+        if (section >= 0) {
+            mode_key(cfg, (uint32_t)section, lineno, key, val);
+            continue;
+        }
         int i;
         uint64_t u;
         uint32_t u32;
@@ -680,12 +955,7 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->perf_profile_set = true;
         } else if (strcmp(key, "upscaling") == 0) {
             /* none, or the value part of an upscale group member's name. */
-            size_t n = strlen(val);
-            if (strcmp(val, "none") == 0) {
-                cfg->upscaling[0] = 0;
-                cfg->upscaling_set = true;
-            } else if (option_name_valid(val, n) && !strchr(val, ':')) {
-                memcpy(cfg->upscaling, val, n + 1);
+            if (parse_upscaling(val, cfg->upscaling)) {
                 cfg->upscaling_set = true;
             }
         } else if (strcmp(key, "retry_stop") == 0) {
@@ -715,22 +985,14 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
         } else if (strcmp(key, "draw_dump_sticks") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_dump_sticks = i == 1;
         } else if (strcmp(key, "fps_limit") == 0) {
-            uint64_t n;
-            if (strcmp(val, "off") == 0) {
-                cfg->fps_limit = 0;
-            } else if (parse_u64(val, &n) && n >= O2N_FPS_LIMIT_MIN && n <= O2N_FPS_LIMIT_MAX) {
-                cfg->fps_limit = (uint32_t)n;
+            if (parse_fps_limit(val, &u32)) {
+                cfg->fps_limit = u32;
             }
         } else if (strcmp(key, "option") == 0) {
             /* option = <name> on|off; anything else is ignored. */
-            size_t n = word_len(val);
             char name[O2N_OPTION_NAME_MAX];
-            if (option_name_valid(val, n)) {
-                memcpy(name, val, n);
-                name[n] = 0;
-                if ((i = lookup(trim(val + n), k_onoff, 2)) >= 0) {
-                    o2n_config_set_option(cfg, name, i == 1);
-                }
+            if ((i = parse_option_line(val, name)) >= 0) {
+                o2n_config_set_option(cfg, name, i == 1);
             }
         }
     }
@@ -786,6 +1048,44 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]);
     for (uint32_t k = 0; k < cfg->option_count; k++) {
         fprintf(f, "option = %s %s\n", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]);
+    }
+    /* The per-mode sections, last: every key after a header is that
+       section's. */
+    for (uint32_t md = 0; md < O2N_MODE_COUNT; md++) {
+        const O2nModeSection *m = &cfg->mode[md];
+        if (!o2n_config_mode_has(cfg, md)) {
+            continue;
+        }
+        fprintf(f, "\n[%s]\n", o2n_mode_name(md));
+        if (m->set & O2N_MODE_SET_FPS) {
+            if (m->fps_limit) {
+                fprintf(f, "fps_limit = %u\n", m->fps_limit);
+            } else {
+                fprintf(f, "fps_limit = off\n");
+            }
+        }
+        if (m->set & O2N_MODE_SET_RENDER) {
+            fprintf(f, "render = %ux%u\n", m->render_w, m->render_h);
+        }
+        if (m->set & O2N_MODE_SET_DYNAMIC) {
+            fprintf(f, "dynamic = %s\n", k_onoff[m->dynamic ? 1 : 0]);
+        }
+        if (m->set & O2N_MODE_SET_FLOOR) {
+            fprintf(f, "dynamic_floor = %ux%u\n", m->floor_w, m->floor_h);
+        }
+        if (m->set & O2N_MODE_SET_UPSCALING) {
+            fprintf(f, "upscaling = %s\n", m->upscaling[0] ? m->upscaling : "none");
+        }
+        if (m->set & O2N_MODE_SET_TEXTURE) {
+            if (m->texture_size) {
+                fprintf(f, "texture_size = %u\n", m->texture_size);
+            } else {
+                fprintf(f, "texture_size = full\n");
+            }
+        }
+        for (uint32_t k = 0; k < m->option_count; k++) {
+            fprintf(f, "option = %s %s\n", m->option_name[k], k_onoff[m->option_on[k] ? 1 : 0]);
+        }
     }
     bool ok = fflush(f) == 0;
     return fclose(f) == 0 && ok;
@@ -2307,6 +2607,143 @@ bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool
         }
     }
     return gi->option[k].default_on;
+}
+
+bool o2n_option_live(const O2nGameInfo *gi, uint32_t k)
+{
+    if (k >= gi->option_count) {
+        return false;
+    }
+    for (uint32_t m = 0; m < gi->option_count; m++) {
+        if (!choice_covers(gi->option[k].name, gi->option[m].name)) {
+            continue;
+        }
+        if (gi->max_aniso_opt[m] || (gi->scene_fxaa && gi->scene_fxaa_opt == m + 1)) {
+            return false;
+        }
+        for (uint32_t i = 0; i < gi->patch_count; i++) {
+            if (gi->patch[i].option == m + 1) {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < gi->shader_swap_count; i++) {
+            if (gi->shader_swap[i].option == m + 1) {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < gi->shader_depth_off_count; i++) {
+            if (gi->shader_depth_off[i].option == m + 1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Whether a and b give the same choices for option `name` (for a group
+   member: its whole group): with gi, what is on; else the choice lines. */
+static bool same_choice(const O2nGameInfo *gi, const O2nConfig *a, const O2nConfig *b,
+                        const char *name)
+{
+    if (gi) {
+        for (uint32_t k = 0; k < gi->option_count; k++) {
+            if (choice_covers(name, gi->option[k].name) &&
+                o2n_option_on(gi, a, k, NULL) != o2n_option_on(gi, b, k, NULL)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /* By the lines: the same names with the same values, in order. */
+    uint32_t i = 0, j = 0;
+    for (;;) {
+        while (i < a->option_count && !choice_covers(name, a->option_name[i])) {
+            i++;
+        }
+        while (j < b->option_count && !choice_covers(name, b->option_name[j])) {
+            j++;
+        }
+        if (i >= a->option_count || j >= b->option_count) {
+            return i >= a->option_count && j >= b->option_count;
+        }
+        if (strcmp(a->option_name[i], b->option_name[j]) != 0 ||
+            a->option_on[i] != b->option_on[j]) {
+            return false;
+        }
+        i++;
+        j++;
+    }
+}
+
+/* Whether option name belongs to gi's upscale group (upscaling decides it). */
+static bool upscale_member(const O2nGameInfo *gi, const char *name)
+{
+    size_t g = gi ? strlen(gi->upscale_group) : 0;
+    return g && o2n_option_group_len(name) == g && strncmp(name, gi->upscale_group, g) == 0;
+}
+
+bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
+                           const O2nConfig *view)
+{
+    if (mode >= O2N_MODE_COUNT) {
+        return false;
+    }
+    O2nModeSection *m = &cfg->mode[mode];
+    O2nModeSection old = *m;
+    memset(m, 0, sizeof(*m));
+    if (view->fps_limit != cfg->fps_limit) {
+        m->set |= O2N_MODE_SET_FPS;
+        m->fps_limit = view->fps_limit;
+    }
+    if (view->render_w != cfg->render_w || view->render_h != cfg->render_h) {
+        m->set |= O2N_MODE_SET_RENDER;
+        m->render_w = view->render_w;
+        m->render_h = view->render_h;
+    }
+    if (view->dynamic != cfg->dynamic) {
+        m->set |= O2N_MODE_SET_DYNAMIC;
+        m->dynamic = view->dynamic;
+    }
+    if (view->floor_w != cfg->floor_w || view->floor_h != cfg->floor_h) {
+        m->set |= O2N_MODE_SET_FLOOR;
+        m->floor_w = view->floor_w;
+        m->floor_h = view->floor_h;
+    }
+    if (strcmp(view->upscaling, cfg->upscaling) != 0) {
+        m->set |= O2N_MODE_SET_UPSCALING;
+        memcpy(m->upscaling, view->upscaling, sizeof(m->upscaling));
+    }
+    if (view->texture_size != cfg->texture_size) {
+        m->set |= O2N_MODE_SET_TEXTURE;
+        m->texture_size = view->texture_size;
+    }
+    /* Option choices, per option or group, in view's order: those of the
+       game's options (with gi) or of view's lines (without). */
+    uint32_t n = gi ? gi->option_count : view->option_count;
+    for (uint32_t k = 0; k < n; k++) {
+        const char *name = gi ? gi->option[k].name : view->option_name[k];
+        bool seen = false;
+        for (uint32_t e = 0; e < k && !seen; e++) {
+            seen = choice_covers(name, gi ? gi->option[e].name : view->option_name[e]);
+        }
+        if (seen || upscale_member(gi, name) || same_choice(gi, cfg, view, name)) {
+            continue;
+        }
+        /* With gi every member's state is written, so the section also
+           holds where view gets the game's default and the base has a line
+           (an empty section would leave the base's). */
+        uint32_t lines = gi ? gi->option_count : view->option_count;
+        for (uint32_t i = 0; i < lines; i++) {
+            const char *mn = gi ? gi->option[i].name : view->option_name[i];
+            bool on = gi ? o2n_option_on(gi, view, i, NULL) : view->option_on[i];
+            if (choice_covers(name, mn) &&
+                !choice_set(m->option_name, m->option_on, &m->option_count, mn, on)) {
+                *m = old;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 /* The render sizes on offer before the size_step grid picks from them. */

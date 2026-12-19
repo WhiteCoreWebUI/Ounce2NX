@@ -91,6 +91,57 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
+/* Per-mode settings (settings.ini [handheld] and [docked] sections), indexed
+   by the console's operation mode as am gives it: 0 handheld, 1 docked. */
+enum {
+    O2N_MODE_HANDHELD = 0,
+    O2N_MODE_DOCKED = 1,
+    O2N_MODE_COUNT = 2,
+};
+/* Which keys a section sets (O2nModeSection set). */
+enum {
+    O2N_MODE_SET_FPS = 1u << 0,       /* fps_limit */
+    O2N_MODE_SET_RENDER = 1u << 1,    /* render */
+    O2N_MODE_SET_DYNAMIC = 1u << 2,   /* dynamic */
+    O2N_MODE_SET_FLOOR = 1u << 3,     /* dynamic_floor */
+    O2N_MODE_SET_UPSCALING = 1u << 4, /* upscaling */
+    O2N_MODE_SET_TEXTURE = 1u << 5,   /* texture_size */
+};
+/* The keys of one mode's section: each one set (set bit, or an option
+   choice) overrides the base settings in that mode (o2n_config_for_mode).
+   Values as the base keys take them. */
+typedef struct {
+    uint32_t set; /* O2N_MODE_SET_* */
+    uint32_t fps_limit;
+    uint16_t render_w, render_h;
+    bool dynamic;
+    uint16_t floor_w, floor_h;
+    char upscaling[O2N_OPTION_NAME_MAX]; /* empty: none */
+    uint32_t texture_size;
+    /* option = <name> on|off lines. A choice for a member of a group
+       ("<group>:<value>") replaces the base choices for the whole group in
+       that mode; the section's lines for that group then decide it as the
+       base lines do (o2n_option_on). */
+    char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
+    bool option_on[O2N_OPTION_MAX];
+    uint32_t option_count;
+} O2nModeSection;
+/* A settings.ini line in or after a section that was ignored: the boot logs
+   each one (o2n_config_ignored_text); it never stops the boot. */
+enum {
+    O2N_IGNORED_KEY = 1,     /* a key that is not per mode (or unknown) */
+    O2N_IGNORED_VALUE = 2,   /* a per-mode key with a value it does not take */
+    O2N_IGNORED_SECTION = 3, /* a section other than [handheld] and [docked] */
+    O2N_IGNORED_FULL = 4,    /* an option choice past O2N_OPTION_MAX */
+};
+#define O2N_IGNORED_MAX 8
+typedef struct {
+    uint16_t line;   /* 1-based */
+    uint8_t reason;  /* O2N_IGNORED_* */
+    uint8_t section; /* O2N_MODE_*, or O2N_MODE_COUNT for an unknown section */
+    char key[24];    /* the key or section name, cut to fit */
+} O2nIgnoredLine;
+
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
@@ -186,15 +237,49 @@ typedef struct {
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
+    /* Per-mode profiles: optional [handheld] and [docked] sections after
+       the base keys (every key after a section header belongs to that
+       section). Their keys override the base settings while the console is
+       in that mode (the console's real mode, not console_mode): fps_limit,
+       render, dynamic, dynamic_floor, upscaling, texture_size and option
+       lines. The runtime picks the section of the mode the console is in
+       at boot and follows dock changes while the game runs
+       (src/runtime/modeprof.c); the settings app keeps the sections when it
+       rewrites the file. */
+    O2nModeSection mode[O2N_MODE_COUNT];
+    /* Lines of the sections that were ignored (the first O2N_IGNORED_MAX;
+       ignored_n counts them all). */
+    O2nIgnoredLine ignored[O2N_IGNORED_MAX];
+    uint32_t ignored_n;
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
-/* Missing file: defaults, returns true. Unknown keys are ignored. */
+/* Missing file: defaults, returns true. Unknown keys are ignored (in a
+   section: recorded in cfg->ignored). */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
+/* Writes the base keys, then the [handheld] and [docked] sections that set
+   anything (in a fixed order; comments and ignored lines are not kept). */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on);
+/* "handheld", "docked", or "?" for another value. */
+const char *o2n_mode_name(uint32_t mode);
+/* Whether mode's section sets anything. */
+bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode);
+/* out = cfg with mode's section on top (out may be cfg): each key the
+   section sets replaces the base one (its *_set flag set too), and its
+   option choices replace the base choices for the same option, or for a
+   group member the base choices for every member of that group. Sections
+   and the ignored lines are copied as they are. A mode without a section
+   (or out of range) gives cfg. */
+void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out);
+/* Replaces dst's choices for option `name` (for a group member: for every
+   member of its group) by src's. False when dst has no room. */
+bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name);
+/* The ignored line i (< min(ignored_n, O2N_IGNORED_MAX)) as one sentence
+   for the log. */
+void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t outsz);
 
 typedef enum {
     O2N_MEMORY_LAZY = 0, /* heap mapped on first touch (o2n/commit.h); default */
@@ -1513,6 +1598,22 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
    ("option = up:fsr1 on ..."), else none. Boot and the settings app call
    it after loading both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
+/* Section edits (the settings app): sets mode's
+   section from view, a full set of settings for that mode: each per-mode
+   key whose value differs from cfg's base value is stored, the others are
+   dropped (the base then decides), and so are option choices (per option,
+   or per group) that give what the base gives: with gi, by what is on
+   (o2n_option_on, the upscale group excluded: upscaling decides it);
+   without, by the choice lines themselves. False when the section has no
+   room for the option choices. */
+bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
+                           const O2nConfig *view);
+/* Whether option k's choice can change while the game runs: no member of
+   its group (or k alone) has a patch, a shader swap, a shader_depth_off
+   line, a gpu_max_anisotropy line or a scene_fxaa line, whose effects are
+   set at boot (code words, shaders as loaded, samplers, the upscaler's
+   set-up); gpu_skip lines switch live (src/runtime/modeprof.c). */
+bool o2n_option_live(const O2nGameInfo *gi, uint32_t k);
 /* The one packer of cold lazy memory a run has: the LZ4 packing
    (src/runtime/pack.c, memory_pack) and RAM compression (src/runtime/zram.c,
    ram_compression) both take chunks of the lazy heap and bring them back in

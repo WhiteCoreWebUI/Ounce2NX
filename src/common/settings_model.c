@@ -481,23 +481,34 @@ const char *o2n_fps_note(const O2nGameInfo *gi, const O2nConfig *cfg)
     return cfg->fps_limit ? "Dynamic resolution aims for this" : "Dynamic resolution needs a limit";
 }
 
-void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+/* Keeps the choices in a table (the base's or a section's) for options gi
+   declares, outside the upscale group. */
+static void prune_table(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t *count,
+                        const O2nGameInfo *gi)
 {
     uint32_t keep = 0;
-    for (uint32_t i = 0; i < cfg->option_count; i++) {
+    for (uint32_t i = 0; i < *count; i++) {
         bool known = false;
         for (uint32_t k = 0; k < gi->option_count; k++) {
-            known |= strcmp(cfg->option_name[i], gi->option[k].name) == 0 &&
-                     !in_upscale_group(gi, k);
+            known |= strcmp(names[i], gi->option[k].name) == 0 && !in_upscale_group(gi, k);
         }
         if (known) {
             if (keep != i) {
-                memmove(cfg->option_name[keep], cfg->option_name[i], O2N_OPTION_NAME_MAX);
+                memmove(names[keep], names[i], O2N_OPTION_NAME_MAX);
             }
-            cfg->option_on[keep++] = cfg->option_on[i];
+            ons[keep++] = ons[i];
         }
     }
-    cfg->option_count = keep;
+    *count = keep;
+}
+
+void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+{
+    prune_table(cfg->option_name, cfg->option_on, &cfg->option_count, gi);
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        prune_table(cfg->mode[m].option_name, cfg->mode[m].option_on, &cfg->mode[m].option_count,
+                    gi);
+    }
 }
 
 /* A game whose frames are shown for whole refreshes each: with a present

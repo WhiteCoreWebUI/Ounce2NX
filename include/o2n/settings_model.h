@@ -107,7 +107,8 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz);
 const char *o2n_fps_note(const O2nGameInfo *gi, const O2nConfig *cfg);
 
 /* Drops choices for options the game no longer declares, and for the
-   upscale group (the upscaling setting decides it). Only call it with a
+   upscale group (the upscaling setting decides it), in the base settings
+   and in the per-mode sections. Only call it with a
    game.ini that loaded, so a missing file loses nothing. */
 void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi);
 
