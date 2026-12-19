@@ -90,6 +90,7 @@ mesh questions in issue #39. Stacked PRs say so in their text.
 | [#140](https://github.com/traumzip/Ounce2NX/pull/140) | `cpu_boost_mode` |
 | [#141](https://github.com/traumzip/Ounce2NX/pull/141) | `shader_dumps` |
 | [#142](https://github.com/traumzip/Ounce2NX/pull/142) | `ipc_trace = all` logs RomFS reads |
+| [#183](https://github.com/traumzip/Ounce2NX/pull/183) | `runtime_threads = lean`: no optional helper threads (Zelda uses 93 of 96) |
 
 The fork hard-codes the Zelda data of `gpu_flow_half`, `gpu_light_cap` and `gpu_fog_grid`; the
 PRs move it to game.ini keys, which the Zelda profile PR sets.
@@ -110,6 +111,7 @@ PRs move it to game.ini keys, which the Zelda profile PR sets.
 | [#149](https://github.com/traumzip/Ounce2NX/pull/149) | `gpu_mesh_batch` |
 | [#150](https://github.com/traumzip/Ounce2NX/pull/150) | `gpu_skip` for mesh draws |
 | [#151](https://github.com/traumzip/Ounce2NX/pull/151) | `gpu_skip_shadow` |
+| [#184](https://github.com/traumzip/Ounce2NX/pull/184) | `shader_mesh_direct`: mesh bodies store in place (EVT167) |
 
 ### Host tools
 
@@ -138,6 +140,14 @@ PRs move it to game.ini keys, which the Zelda profile PR sets.
 [#159](https://github.com/traumzip/Ounce2NX/pull/159) (draft): `games/zelda-oot`, each key naming its PR. Its PROGRESS.md and pictures stay
 in the fork.
 
+It also needs P4rfa1t's [#54](https://github.com/traumzip/Ounce2NX/pull/54) for its movies (the fork's later-SDK `nn::codec` hooks,
+deferred decoder worker and libvpx cap are in it); `help/pr54-on-v0.1.6.1` on this fork is #54
+merged into v0.1.6.1, offered to its author.
+
+`integration/all-prs` on this fork is v0.1.6.1 with every open PR above (and #54) merged, the
+conflicts between them resolved: it builds, and the Zelda profile passes sdftp and the runtime's
+parser. It is the build to try on a console.
+
 ## Not proposed, and why
 
 Branches marked (pushed) are on this fork without a PR.
@@ -149,6 +159,8 @@ Branches marked (pushed) are on this fork without a PR.
   only its own kind; agl SHAB/NDSR scanning; the list-entry cap (v0.1.5 splits at 512).
 - Covered by others' open PRs: in-flight Map/UnmapPhysicalMemory (#57); extractor speed-up (#10);
   uam early return and negative multiply (#52).
+- Build options with no measurement of their own: `--direct-task` (came with EVT172's other
+  changes) and the mesh `maxregs.txt` caps (measured only with the Zelda-only `--one-probe`).
 - No evidence or no gain: thread-limit boost (pushed; `96 -> 96` in every Zelda log, and it
   would raise later apps' limit too); push-constant block as 32 bits (pushed; no known case);
   draw pools fallback (pushed; never seen acting); memory callbacks switch (EVT63 gave nothing);
