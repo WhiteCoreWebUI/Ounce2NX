@@ -2747,6 +2747,18 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### EVT209 (12-19)
+
+**Change.** Charging profiles as sys-clk has them: `[handheld_charging]`, `[handheld_charging_usb]`
+and `[handheld_charging_official]` in settings.ini, with sys-clk's fallback (usb or official, then
+charging, then handheld). The runtime reads the charger through psm at boot and at most once a
+second after; the settings app offers the new profiles. The card's shader fix pack has the four
+foliage mesh shaders the meshsw build had left out (a203347bb7bdbd03, 3a6340a04bf09797,
+28f82c129deea140, 58d06e7230b59741): no mesh draw is skipped now, but a white strip shows on Hyrule
+Field; the field's ridged ground is older and not from the texture cut (texture_size full too).
+
+**Result.** Not tested yet.
+
 ### EVT208 (12-19)
 
 **Change.**
