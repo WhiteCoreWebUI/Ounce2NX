@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-FIRST = '#define RAW_MAX 4096u\n'
+FIRST = '#define RAW_MAX '
 LAST = '/* A GPU buffer copy into a candidate\'s storage'
 
 # Each of these mistakes must fail the model.
