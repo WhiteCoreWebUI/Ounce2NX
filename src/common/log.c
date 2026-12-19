@@ -231,3 +231,10 @@ uint64_t o2n_log_dropped(void)
 {
     return __atomic_load_n(&g_dropped, __ATOMIC_RELAXED);
 }
+
+uint64_t o2n_log_backlog(void)
+{
+    uint64_t head = __atomic_load_n(&g_head, __ATOMIC_ACQUIRE);
+    uint64_t tail = __atomic_load_n(&g_tail, __ATOMIC_RELAXED);
+    return head > tail ? head - tail : 0;
+}

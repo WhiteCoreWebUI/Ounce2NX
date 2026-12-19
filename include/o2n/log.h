@@ -46,6 +46,9 @@ size_t o2n_log_drain(O2nLogSink sink, void *ctx);
    that moment is skipped. Any thread. Returns the number of lines. */
 size_t o2n_log_recent(char *out, size_t cols, size_t n);
 uint64_t o2n_log_dropped(void);
+/* Lines committed and not drained yet (any thread; a read that may be a line
+   or two behind). */
+uint64_t o2n_log_backlog(void);
 
 #define O2N_ERR(...) o2n_log(O2N_LOG_ERROR, __VA_ARGS__)
 #define O2N_INFO(...) o2n_log(O2N_LOG_INFO, __VA_ARGS__)

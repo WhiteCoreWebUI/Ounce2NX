@@ -1355,6 +1355,32 @@ static bool g_no_new_threads;
    waits for memory but the next pass for it must wait (o2n_reclaim_oom_ready). */
 #define SUPERVISE_OOM_NS 2000000ull
 
+/* While a thread waits for memory the supervisor comes round every 5 ms
+   (O2N_COMMIT_OOM_WAIT_NS), and each round wrote the log and flushed it to
+   the card. EVT210's three log writes of 1 to 2.6 s (frames 922, 1220 and
+   1579) all fell in such times, inside its "a map found no memory" spans,
+   with the card busy reading and writing packed memory; the supervisor ran
+   no reclaim pass for the waiting threads meanwhile. Then the log is
+   written once every SUP_LOG_OOM_NS, or at once with SUP_LOG_OOM_LINES lines
+   waiting (the ring holds 8192); otherwise every round, as before. The stop
+   path and the watchdogs write it as before. */
+#define SUP_LOG_OOM_NS 500000000ull
+#define SUP_LOG_OOM_LINES 2048u
+static uint64_t g_sup_log_put_off;
+
+static bool sup_log_due(void)
+{
+    static u64 last;
+    const u64 now = armGetSystemTick();
+    if (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) && last &&
+        armTicksToNs(now - last) < SUP_LOG_OOM_NS && o2n_log_backlog() < SUP_LOG_OOM_LINES) {
+        g_sup_log_put_off++;
+        return false;
+    }
+    last = now;
+    return true;
+}
+
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
@@ -1499,6 +1525,16 @@ static void supervise(Handle game_thread)
                 last_bytes = bytes;
                 last_ticks = ticks;
             }
+            {
+                static uint64_t told_off;
+                if (g_sup_log_put_off != told_off) {
+                    told_off = g_sup_log_put_off;
+                    O2N_INFO("supervisor: %lu rounds so far wrote no log while a thread waited "
+                             "for memory (the log goes out every %lu ms then)",
+                             (unsigned long)told_off,
+                             (unsigned long)(SUP_LOG_OOM_NS / 1000000ull));
+                }
+            }
             SUP_STATUS("commit status", o2n_commit_log_status(false));
             SUP_STATUS("phys status", o2n_gate_phys_status(false));
             SUP_STATUS("reclaim status", o2n_reclaim_log_status(false));
@@ -1520,7 +1556,9 @@ static void supervise(Handle game_thread)
                 }
             }
         }
-        SUP_STEP("log write", o2n_logfile_pump());
+        if (sup_log_due()) {
+            SUP_STEP("log write", o2n_logfile_pump());
+        }
         g_o2n_step = "waiting";
     }
 
