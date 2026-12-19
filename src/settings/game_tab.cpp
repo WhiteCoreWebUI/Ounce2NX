@@ -129,9 +129,11 @@ class GameTab : public Page
     uint32_t nrows = 0;
     O2nContent onCard; // the game's versions and DLC on the SD card
     std::deque<Setting> settings; // rows keep references to their own element
-    // Settings per mode ([handheld] and [docked] in settings.ini): with them
-    // on, the per-mode rows show and change modeCfg, the settings of
-    // editMode (o2n_mode_view), which save() stores as that mode's section.
+    // Settings per mode (the profile sections in settings.ini, sys-clk's
+    // handheld, handheld_charging, handheld_charging_usb,
+    // handheld_charging_official and docked): with them on, the per-mode rows
+    // show and change modeCfg, the settings of the profile editMode
+    // (o2n_mode_view), which save() stores as that profile's section.
     bool perMode = false;
     uint32_t editMode = O2N_MODE_HANDHELD;
     O2nConfig modeCfg;
@@ -303,9 +305,9 @@ class GameTab : public Page
         return c;
     }
 
-    // Settings per mode: the toggle, and which mode's settings the
+    // Settings per mode: the toggle, and which profile's settings the
     // per-mode rows below show (only while it is on). Turning it on saves
-    // nothing until a row changes; turning it off drops both sections.
+    // nothing until a row changes; turning it off drops every section.
     void addPerMode()
     {
         settings.emplace_back();
@@ -319,8 +321,8 @@ class GameTab : public Page
             } else if (!o2n_per_mode_on(&cfg)) {
                 perMode = false;
             } else {
-                confirm("Drop the handheld and docked settings? Both modes then use the same "
-                        "settings again.",
+                confirm("Drop the settings per mode (handheld, charging and docked)? Every "
+                        "mode then uses the same settings again.",
                         "Drop",
                         [this] {
                             o2n_per_mode_clear(&cfg);
@@ -334,28 +336,38 @@ class GameTab : public Page
         s.cell = cell;
         s.refresh = [this, cell, &s] {
             cell->setOn(perMode, false);
-            setNote(s, perMode ? "Handheld and docked each keep their own graphics and game "
-                                 "options. The game switches when the console is docked or "
-                                 "taken out"
-                               : "One set of settings for handheld and docked");
+            setNote(s, perMode ? "Handheld, charging and docked can each keep their own graphics "
+                                 "and game options, as sys-clk's profiles. The game switches "
+                                 "when the console is docked or a charger goes in or out"
+                               : "One set of settings for handheld, charging and docked");
         };
         addSetting(content, s);
 
         settings.emplace_back();
         Setting& m = settings.back();
         auto modes = new brls::SelectorCell();
-        modes->init("Settings for", {"Handheld", "Docked"}, (int)editMode, [this](int i) {
-            editMode = i == 1 ? O2N_MODE_DOCKED : O2N_MODE_HANDHELD;
-            syncView();
-            refreshAll();
-        });
+        std::vector<std::string> labels;
+        for (uint32_t i = 0; i < o2n_mode_choice_count(); i++) {
+            labels.push_back(o2n_mode_label(o2n_mode_choice(i)));
+        }
+        modes->init("Settings for", labels, (int)o2n_mode_choice_index(editMode),
+                    [this](int i) {
+                        editMode = o2n_mode_choice((uint32_t)i);
+                        syncView();
+                        refreshAll();
+                    });
         m.cell = modes;
         m.refresh = [this, modes, &m] {
-            modes->setSelection((int)editMode, true);
+            modes->setSelection((int)o2n_mode_choice_index(editMode), true);
             modes->getParent()->setVisibility(perMode ? brls::Visibility::VISIBLE
                                                       : brls::Visibility::GONE);
-            setNote(m, "The resolution, FPS, texture and game option rows show and change this "
-                       "mode's settings");
+            // What this profile falls back to: a charger profile to
+            // Handheld (charging), that one to Handheld, those and Docked
+            // to the shared settings.
+            char n[160];
+            o2n_mode_fallback_note(&cfg, editMode, n, sizeof(n));
+            setNote(m, std::string(n) + ". The resolution, FPS, texture and game option rows "
+                                        "show and change this profile's settings");
         };
         addSetting(content, m);
     }

@@ -255,15 +255,18 @@ the home screen.
 (how sharp textures are, lower leaves more memory free) and the sizes of
 its shadow maps.
 
-**Settings per mode**, at the top of **Graphics**, gives handheld and
-docked their own settings. With it on, **Settings for** picks
-**Handheld** or **Docked**, and the FPS limit, resolution, upscaling,
-texture size and game option rows show and change that mode's settings.
-The game switches when the console is docked or taken out; a row whose
-choice cannot switch while the game runs says "Applies at the next start
-in handheld mode" (or docked). The other rows hold for both modes. Turning
-it off drops the handheld and docked settings
-([Settings per mode](#settings-per-mode-handheld-and-docked)).
+**Settings per mode**, at the top of **Graphics**, gives handheld,
+charging and docked their own settings, as sys-clk's profiles do. With it
+on, **Settings for** picks **Handheld**, **Handheld (charging)**,
+**Handheld (USB charger)**, **Handheld (official charger)** or **Docked**,
+and the FPS limit, resolution, upscaling, texture size and game option rows
+show and change that profile's settings. Its note says what a profile
+without settings of its own uses instead. The game switches when the
+console is docked or a charger goes in or out; a row whose choice cannot
+switch while the game runs says "Applies at the next start in handheld
+mode" (or on a USB charger, and so on). The other rows hold for every
+profile. Turning it off drops all of them
+([Settings per mode](#settings-per-mode-handheld-charging-and-docked)).
 
 **Console** has **Console mode**, the mode the game is told: **Handheld**
 (the default), **Docked** or **Auto** (the console's own). With Handheld, a
@@ -314,29 +317,44 @@ The settings are saved per game in
 | `log_level` | `off`, `error`, `info`, `debug`, `trace` | how much goes into the log (default `info`) |
 | `diagnostics` | `off`, `on` | rendering dumps; slow, leave off to play |
 
-### Settings per mode (handheld and docked)
+### Settings per mode (handheld, charging and docked)
 
-After the settings above, `settings.ini` can have a `[handheld]` and a
-`[docked]` section. Their lines override the settings above while the
-console is in that mode, as sys-clk's profiles do: lighter settings in
-handheld, everything on when docked. The mode is the console's real one
-(docked in the dock or not), whatever `console_mode` tells the game. Every
-line after a section header belongs to that section, so the sections come
-last. The settings app writes them (**Settings per mode**) with only what
-differs from the settings above, which stay the defaults of both modes,
-and keeps them when it saves the file.
+After the settings above, `settings.ini` can have sections named after
+sys-clk's profiles: `[handheld]`, `[handheld_charging]`,
+`[handheld_charging_usb]`, `[handheld_charging_official]` and `[docked]`.
+Their lines override the settings above while the console is in that
+profile: lighter settings in handheld, more on a charger, everything on
+when docked. Every line after a section header belongs to that section, so
+the sections come last. The settings app writes them (**Settings per
+mode**) with only what differs from what the profile falls back to, and
+keeps them when it saves the file.
+
+The console's profile is picked as sys-clk does: docked in the dock;
+otherwise by the charger the system reports: the official charger (enough
+power) is `handheld_charging_official`, a lower-power USB-PD charger is
+`handheld_charging_usb`, no charger (or one the console cannot use) is
+`handheld`. Docked is the console's real mode, whatever `console_mode`
+tells the game. A setting a profile's section does not have falls back, as
+in sys-clk: `handheld_charging_usb` and `handheld_charging_official` to
+`handheld_charging`, that to `handheld`, and `handheld` and `docked` to
+the settings above. So `[handheld_charging]` holds for both chargers, and
+`[handheld]` also holds while charging unless a charging section changes
+it.
 
 A section takes `fps_limit`, `render`, `dynamic`, `dynamic_floor`,
 `upscaling`, `texture_size` and `option` lines, with the same values as
 above. Any other line in a section, a value it does not take, or a section
 with another name is written to the log and skipped; the game still starts.
-An `option` line for one choice of a group (`fog:off`) replaces the
-settings' choices for the whole group in that mode.
+An `option` line for one choice of a group (`fog:off`) replaces the choices
+below it for the whole group in that profile.
 
-The game starts with the settings of the mode the console is in. When the
-console is docked or taken out while the game runs (Ounce2NX sees it when
-the game asks the system for the mode again, as games do after the dock
-change), Ounce2NX switches what it can at once, between two frames:
+The game starts with the settings of the profile the console is in. When
+the profile changes while the game runs, Ounce2NX switches what it can at
+once, between two frames. It sees a dock change when the game asks the
+system for the mode again, as games do after it, and a charger change
+within about a second (it asks the system once a second, off the graphics
+path). If it cannot ask about the charger, the log says so once and only
+handheld and docked apply. What switches at once:
 
 - options whose only effect is leaving shaders out (`gpu_skip`), such as
   Zelda's fog and tree leaves;
@@ -349,14 +367,16 @@ change), Ounce2NX switches what it can at once, between two frames:
 
 The rest (options that change the game's code, such as Zelda's texture
 memory, `texture_size`, resolution sizes written into the game at start)
-takes effect at the next start in that mode. The log has one line for each
-switch, with what changed and what waits for the next start:
+takes effect at the next start in that profile. The log has one line for
+each switch, naming the profile and the charger, with what changed and what
+waits for the next start:
 
 ```text
-mode profile: console docked: [docked] over the base settings; live: gpu_skip 20 shader(s) (was 37), option fog:game, option leaves:game, fps_limit 60; at the next start in this mode: texture_size full
+mode profile: docked (console docked, official charger (enough power)): [docked] over the base settings; live: gpu_skip 20 shader(s) (was 37), option fog:game, option leaves:game, fps_limit 60; at the next start in this profile: texture_size full
 ```
 
-Zelda (options only), handheld lighter, docked everything on:
+Zelda (options only), handheld lighter, leaves back on a charger, docked
+everything on:
 
 ```ini
 render = 960x540
@@ -371,9 +391,16 @@ option = fog:off on
 option = leaves:off on
 texture_size = 512
 
+[handheld_charging]
+option = leaves:off off
+
 [docked]
 fps_limit = 60
 ```
+
+On the official charger this gives fog off and leaves on (from
+`[handheld_charging]`), and 512 textures (from `[handheld]`, for the next
+start).
 
 Pokopia (resolution sites), a smaller picture and a lower floor in
 handheld:

@@ -181,9 +181,11 @@ option = fog:off off Volumetric fog: Off
 gpu_skip = @fog:off 9e6b00b050e30801 6ad776ca0a3d72b4
 ```
 
-With the player's per-mode settings (`[handheld]` and `[docked]` in
-`settings.ini`, [usage.md](usage.md)), a choice whose only effects are
-`gpu_skip` lines switches as soon as the console is docked or taken out. A
+With the player's per-mode settings (`[handheld]`, `[handheld_charging]`,
+`[handheld_charging_usb]`, `[handheld_charging_official]` and `[docked]` in
+`settings.ini`, sys-clk's profiles, [usage.md](usage.md)), a choice whose
+only effects are `gpu_skip` lines switches as soon as the console is docked
+or a charger goes in or out. A
 choice of a group in which any choice has a patch, a shader swap, a
 `shader_depth_off`, `gpu_max_anisotropy` or `scene_fxaa` line takes effect
 at the next start in that mode: those are set when the game starts. So keep

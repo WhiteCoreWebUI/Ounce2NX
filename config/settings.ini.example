@@ -54,13 +54,21 @@ diagnostics = off
 # default applies.
 # option = example_set off
 
-# Per-mode settings: lines in a [handheld] or [docked] section (last in the
-# file) override the ones above while the console is in that mode, docked
-# or not (not console_mode). They take fps_limit, render, dynamic,
-# dynamic_floor, upscaling, texture_size and option lines (docs/usage.md).
+# Per-mode settings, as sys-clk's profiles: lines in a [handheld],
+# [handheld_charging], [handheld_charging_usb], [handheld_charging_official]
+# or [docked] section (last in the file) override the ones above while the
+# console is in that profile: docked in the dock (not console_mode), else by
+# its charger (official: enough power; usb: a lower-power USB-PD charger;
+# none: handheld). A key a section does not have falls back: the two charger
+# profiles to [handheld_charging], that to [handheld], handheld and docked to
+# the lines above. They take fps_limit, render, dynamic, dynamic_floor,
+# upscaling, texture_size and option lines (docs/usage.md).
+# [docked]
+# fps_limit = 60
+#
+# [handheld_charging]
+# option = example_set off
+#
 # [handheld]
 # render = 960x540
 # option = example_set on
-#
-# [docked]
-# fps_limit = 60
