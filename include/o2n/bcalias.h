@@ -11,7 +11,10 @@
  * target an alias image instead (src/runtime/nvn_dk.c target_view,
  * third_party/deko3d/o2n_dk_alias.cpp):
  *
- *  - a 2D image of the view's format, one level, one layer;
+ *  - an image of the view's format, one level: 2D and one layer for 2D,
+ *    array and cube map textures (at the layer's offset, deko3d's layer
+ *    stride), 3D of the level's slices for 3D textures (the target's slice
+ *    is picked as for any 3D target);
  *  - as large as the targeted level in blocks (texels / block size, rounded
  *    up);
  *  - with the block height deko3d gives that level in the chain
@@ -19,7 +22,8 @@
  *    with DkImageFlags_CustomTileSize: deko3d's own pick from the alias's
  *    size can differ from the one the chain's packaged or NVN block height
  *    shrinks to;
- *  - at the level's offset in the chain (plus the layer's).
+ *  - at the level's offset in the chain (plus the layer's); a 3D level's
+ *    block depth likewise.
  *
  * Rows of blocks and texels are then the same bytes: the same width in
  * bytes (a GOB row is 64 bytes either way), the same rows, the same block
@@ -27,7 +31,8 @@
  * texels, the chain's halve texels before they are cut into blocks (a
  * 20-texel BC level 1 is 3 blocks wide, 20 / 4 = 5 halved is 2). The level
  * math is deko3d 0.5.0's (dk_image.cpp calcLevelOffset, alignLayerSize) for
- * 2D images of one sample; the runtime checks it against deko3d's own
+ * images of one sample, 2D per layer or 3D; the runtime checks it against
+ * deko3d's own
  * functions each time it makes an alias. Host-tested
  * (tests/bc_alias.c).
  *
@@ -43,28 +48,34 @@
 
 #include "o2n/blocklinear.h"
 
-/* A block-linear 2D chain (deko3d's image, from the texture_size cut on). */
+/* A block-linear chain (deko3d's image, from the texture_size cut on): 2D
+   per layer (2D, arrays, cube maps: depth 1, tile_d 0), or 3D (layers 1;
+   deko3d keeps a 3D image's block height at one GOB, tile_h 0, and takes
+   its block depth as the tile size). */
 typedef struct {
-    uint32_t width, height; /* level 0, in texels */
+    uint32_t width, height, depth; /* level 0, in texels (depth: 3D slices, else 1) */
     uint32_t levels, layers;
     uint32_t bw, bh, bpb;   /* block size in texels, bytes a block (a power of two) */
     uint32_t tile_h;        /* the chain's block height, log2 GOBs (deko3d m_tileH) */
+    uint32_t tile_d;        /* the chain's block depth, log2 slices (deko3d m_tileD) */
 } O2nBcaChain;
 
 /* One level of a chain, or the alias of it. */
 typedef struct {
-    uint32_t w, h;       /* blocks across and down */
+    uint32_t w, h, d;    /* blocks across and down, slices */
     uint32_t row_bytes;  /* w * bpb, rounded up to a GOB's 64 */
     uint32_t tile_h;     /* the level's block height (log2 GOBs) */
+    uint32_t tile_d;     /* the level's block depth (log2 slices) */
     uint64_t offset;     /* where it starts in its layer */
     uint64_t bytes;      /* what it takes, whole blocks of GOBs */
 } O2nBcaLevel;
 
 /* What o2n_dk_image_alias made (the runtime's log lines). */
 typedef struct {
-    uint32_t w, h, tile_h;
+    uint32_t w, h, d, tile_h, tile_d;
     uint64_t offset; /* from the image's start: level and layer */
     uint64_t bytes;
+    uint64_t layer_size; /* the image's layer stride (deko3d m_layerSize) */
 } O2nBcaAlias;
 
 /* Blocks along a side of `size` texels at `level`. */
@@ -75,21 +86,35 @@ static inline uint32_t o2n_bca_side(uint32_t size, uint32_t level, uint32_t bloc
     return (s + block - 1) / block;
 }
 
+/* deko3d's adjustTileSize(shift, unit, dim): a block of 1 << shift units
+   halved while half of it still covers dim. */
+static inline uint32_t o2n_bca_adjust(uint32_t shift, uint32_t unit, uint32_t dim)
+{
+    while (shift && dim <= (unit << (shift - 1))) {
+        shift--;
+    }
+    return shift;
+}
+
 /* Level `level` of chain c (deko3d calcLevelOffset: each level by its own
-   blocks, the chain's block height halved while the level is no taller
-   than half a block). */
+   blocks and slices, the chain's block height and depth halved while the
+   level is no taller, or no deeper, than half a block). */
 static inline O2nBcaLevel o2n_bca_level(const O2nBcaChain *c, uint32_t level)
 {
-    O2nBcaLevel l = {0, 0, 0, 0, 0, 0};
+    O2nBcaLevel l = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t i = 0; i <= level; i++) {
         uint32_t w = o2n_bca_side(c->width, i, c->bw), h = o2n_bca_side(c->height, i, c->bh);
-        uint32_t t = o2n_bl_level_tile_h(c->tile_h, h);
-        uint64_t n = o2n_bl_size(w * c->bpb, h, t);
+        uint32_t d = o2n_bca_side(c->depth ? c->depth : 1, i, 1);
+        uint32_t th = o2n_bca_adjust(c->tile_h, 8, h), td = o2n_bca_adjust(c->tile_d, 1, d);
+        uint64_t n = o2n_bl_size(w * c->bpb, h, th) * (((uint64_t)d + (1u << td) - 1) >> td)
+                     << td;
         if (i == level) {
             l.w = w;
             l.h = h;
+            l.d = d;
             l.row_bytes = (w * c->bpb + 63u) & ~63u;
-            l.tile_h = t;
+            l.tile_h = th;
+            l.tile_d = td;
             l.bytes = n;
         } else {
             l.offset += n;
@@ -100,7 +125,7 @@ static inline O2nBcaLevel o2n_bca_level(const O2nBcaChain *c, uint32_t level)
 
 /* A layer's bytes (deko3d: calcLevelOffset of all levels, for an array
    rounded up to a block of the chain's block height as level 0's rows
-   shrink it, alignLayerSize). */
+   shrink it, alignLayerSize; arrays are never 3D). */
 static inline uint64_t o2n_bca_layer_size(const O2nBcaChain *c, bool layered)
 {
     O2nBcaLevel last = o2n_bca_level(c, c->levels ? c->levels - 1 : 0);
@@ -108,39 +133,43 @@ static inline uint64_t o2n_bca_layer_size(const O2nBcaChain *c, bool layered)
     if (!layered) {
         return n;
     }
-    uint32_t t = o2n_bl_level_tile_h(c->tile_h, o2n_bca_side(c->height, 0, c->bh));
+    uint32_t t = o2n_bca_adjust(c->tile_h, 8, o2n_bca_side(c->height, 0, c->bh));
     uint64_t unit = 1ull << (9 + t);
     return (n + unit - 1) / unit * unit;
 }
 
 /* The alias of level `level`: a one-level chain of 1x1 blocks of the same
-   bytes, the level's size in blocks and its block height. */
+   bytes, the level's size in blocks (and slices) and its block height (and
+   depth). */
 static inline O2nBcaChain o2n_bca_alias_chain(const O2nBcaChain *c, uint32_t level)
 {
     O2nBcaLevel l = o2n_bca_level(c, level);
-    O2nBcaChain a = {l.w, l.h, 1, 1, 1, 1, c->bpb, l.tile_h};
+    O2nBcaChain a = {l.w, l.h, l.d, 1, 1, 1, 1, c->bpb, l.tile_h, l.tile_d};
     return a;
 }
 
 /* Whether the alias of `level` lies on exactly the level's bytes: the same
-   row bytes, rows, block height and size. deko3d addresses level 0 of an
-   image (targets, copies) with the chain's block height as set, but sizes
-   it with the halved one (calcLevelOffset); where the two differ (a block
-   height taller than twice level 0, which NVN's own rule never picks, only
-   a packaged layout can ask for) there is no one alias for both, and none
-   is made. An alias's own level 0 keeps its block height as set (it is
-   already the level's). */
+   row bytes, rows, slices, block height and depth and size. deko3d
+   addresses level 0 of an image (targets, copies) with the chain's block
+   height and depth as set, but sizes it with the halved ones
+   (calcLevelOffset); where they differ (a block taller than twice level 0,
+   which NVN's own rule never picks, only a packaged layout can ask for, or
+   deeper than twice its slices) there is no one alias for both, and none
+   is made. An alias's own level 0 keeps its block as set (it is already
+   the level's). */
 static inline bool o2n_bca_alias_matches(const O2nBcaChain *c, uint32_t level)
 {
     if (level == 0 &&
-        o2n_bl_level_tile_h(c->tile_h, o2n_bca_side(c->height, 0, c->bh)) != c->tile_h) {
+        (o2n_bca_adjust(c->tile_h, 8, o2n_bca_side(c->height, 0, c->bh)) != c->tile_h ||
+         o2n_bca_adjust(c->tile_d, 1, c->depth ? c->depth : 1) != c->tile_d)) {
         return false;
     }
     O2nBcaLevel l = o2n_bca_level(c, level);
     O2nBcaChain ac = o2n_bca_alias_chain(c, level);
     O2nBcaLevel a = o2n_bca_level(&ac, 0);
-    return a.w == l.w && a.h == l.h && a.row_bytes == l.row_bytes && a.tile_h == l.tile_h &&
-           ac.tile_h == l.tile_h && a.bytes == l.bytes && a.offset == 0;
+    return a.w == l.w && a.h == l.h && a.d == l.d && a.row_bytes == l.row_bytes &&
+           a.tile_h == l.tile_h && a.tile_d == l.tile_d && ac.tile_h == l.tile_h &&
+           ac.tile_d == l.tile_d && a.bytes == l.bytes && a.offset == 0;
 }
 
 /* --- host decoders --------------------------------------------------------- */

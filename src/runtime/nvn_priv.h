@@ -1361,8 +1361,9 @@ const char *o2n_dk_image_alias(DkImage *out, const DkImage *base, DkDevice dev, 
 /* The boot self-test of such aliases (nvn_selftest.c bca_test): 0 not run,
    1 passed, 2 failed, 3 running. Only 1 and 3 let render target, clear and
    copy views of block-compressed textures through an alias (nvn_dk.c
-   target_view); else they are skipped as before. */
-extern uint8_t g_nvn_bca_test;
+   target_view); else they are skipped as before. g_nvn_bca_test3: the same
+   for views of 3D textures (their own test, run after the first passed). */
+extern uint8_t g_nvn_bca_test, g_nvn_bca_test3;
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual

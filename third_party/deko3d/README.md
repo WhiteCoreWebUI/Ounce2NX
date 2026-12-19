@@ -102,12 +102,16 @@ would size that target in the image's texels and with the view format's own
 block height, four times as wide as the level for BC formats, so the
 runtime binds the alias instead (`src/runtime/nvn_dk.c`, `bca_view`): a
 one-level 2D image of the level's size in blocks, with the level's block
-height as a custom tile size, at the level's address. The file needs
-`source/dk_image.h` (upstream's, unmodified) for the image's fields, and
-checks every alias against the library's own `ImageLayout::calcLevelOffset`
-and `ImageInfo::fromImageView` (the level in the image's own format against
-the alias: address, width in bytes, rows, tile mode); it changes nothing in
-the library.
+height as a custom tile size, at the level's address plus, for an array or
+cube map, the layer times the image's layer stride (`m_layerSize`). For a 3D
+image the alias is a one-level 3D image of the level's blocks and slices,
+with the level's block depth as the tile size; the runtime picks the slice
+as it does for the image itself. The file needs `source/dk_image.h`
+(upstream's, unmodified) for the image's fields, and checks every alias
+against the library's own `ImageLayout::calcLevelOffset`, `m_layerSize` and
+`ImageInfo::fromImageView` (the level and layer in the image's own format
+against the alias: address, width in bytes, rows, slices, tile mode); it
+changes nothing in the library.
 
 ## How it is built
 
