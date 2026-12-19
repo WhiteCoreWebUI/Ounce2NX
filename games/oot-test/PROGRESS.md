@@ -2827,6 +2827,14 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### EVT213 (12-19)
+
+**Change.** `memory_pack_burst = auto` is the default: bursts by what packing costs (see "Burst
+packing by what it costs" below); Texture memory loses its 512 MiB choice (GPU errors, no gain,
+fork issue #11).
+
+**Result.** Not tested yet.
+
 ### EVT212 (12-19)
 
 **Change.** `memory_pack_burst = urgent` (not the profile's default) and burst ticks counted by
