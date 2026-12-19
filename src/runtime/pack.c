@@ -55,10 +55,12 @@ static uint32_t g_lock;
 static uint64_t g_nchunks;
 static Slot *g_lslot; /* the lazy heap's chunks */
 /* The game's own memory (o2n/giveback.h covered range): slots in segments
-   of OSEG chunks, made by the supervisor as it first reads a segment. */
-#define OSEG_SHIFT 14u
+   of OSEG chunks, made by the supervisor as it first reads a segment.
+   Keep segments small (32 KiB) so they still allocate cleanly out of a
+   fragmented 80 MiB runtime heap late in a long session. */
+#define OSEG_SHIFT 10u
 #define OSEG (1u << OSEG_SHIFT)
-#define OSEG_MAX 64u
+#define OSEG_MAX 1024u
 static Slot *g_oseg[OSEG_MAX];
 static uint64_t g_obase, g_onchunks;
 static uint32_t g_osegs;
@@ -75,7 +77,7 @@ static struct {
     uint64_t packed_now, own_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
-        held_ticks, quiet, ran_on, held_set, kept, kept_full;
+        held_ticks, quiet, ran_on, held_set, kept, kept_full, oseg_failed;
     /* memory_pack_card. */
     uint64_t card_writes, card_wrote, card_write_ticks, card_write_max, card_write_failed,
         card_drops, card_dropped, card_drop_failed, card_reads, card_read_bytes, card_read_ticks,
@@ -444,11 +446,15 @@ static bool where(uint64_t chunk, bool make, Where *w)
     uint64_t seg = idx >> OSEG_SHIFT;
     Slot *s = __atomic_load_n(&g_oseg[seg], __ATOMIC_ACQUIRE);
     if (!s) {
-        if (!make || g_osegs >= OSEG_MAX) {
+        if (!make || seg >= OSEG_MAX || g_osegs >= OSEG_MAX) {
+            if (make) {
+                g_st.oseg_failed++;
+            }
             return false;
         }
         s = calloc(OSEG, sizeof(Slot));
         if (!s) {
+            g_st.oseg_failed++;
             return false;
         }
         g_osegs++;
@@ -1913,7 +1919,7 @@ void o2n_pack_log(bool final)
     O2N_INFO_LONG("memory packing: %lu MiB packed now (%lu MiB of it the game's own memory) in %lu "
              "MiB of store (%lu packs in all, %lu of the game's own memory; packed to %lu%%); "
              "came back: %lu by touch, %lu for an SVC or a pool (%lu of the game's own); %lu "
-             "dropped; %lu left for good; %u own segments",
+             "dropped; %lu left for good; %u own segments (%lu failed)",
              (unsigned long)((g_st.packed_now * CHUNK) >> 20),
              (unsigned long)((g_st.own_now * CHUNK) >> 20),
              (unsigned long)((g_room.pages * CHUNK) >> 20), (unsigned long)g_st.packs,
@@ -1921,7 +1927,7 @@ void o2n_pack_log(bool final)
              (unsigned long)(g_st.raw ? g_st.comp * 100 / g_st.raw : 0),
              (unsigned long)g_st.faults, (unsigned long)g_st.ranges,
              (unsigned long)g_st.own_back, (unsigned long)g_st.discards,
-             (unsigned long)g_st.gave_up, g_osegs);
+             (unsigned long)g_st.gave_up, g_osegs, (unsigned long)g_st.oseg_failed);
     O2N_INFO("memory packing:   %lu not worth it or changing, %lu changed before the pause, %lu "
              "cancelled, %lu unmaps refused, %lu restores failed, %lu without the alias (moved "
              "%lu times, now 0x%lx), %lu store pages refused; %lu unreadable, %lu no plain "
