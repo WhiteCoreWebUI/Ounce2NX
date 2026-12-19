@@ -86,5 +86,20 @@ class OneProbe(unittest.TestCase):
         hidden=mb.hidden_list(ROOT/'games/oot-test/hidden-mesh.txt')
         self.assertTrue(set(hidden)<=set(p))
 
+    def test_dominant_probe_in_main_needs_no_seeds(self):
+        vs = shader().replace('void o2n_mesh_body()', 'void main()').replace('void main()\n{\n}\n', '')
+        t, f = op.one_probe(vs, None, body='main')
+        self.assertEqual(f['probe blocks'], 1)
+        self.assertEqual(t.count('LoadMultiRawV4('), 3)
+        self.assertEqual(t.count('LoadMultiRaw('), 8)
+        self.assertNotIn('o2n_p0h', t)
+        self.assertNotIn('o2n_p0u', t)
+        order = re.findall(r'o2n_p0k = (?:temp_\d+ > o2n_p0c \? )?(temp_\d+)', t)
+        cmps = re.findall(r'o2n_p0k = (temp_\d+) > o2n_p0c \?', t)
+        self.assertEqual(len(order), 8)
+        self.assertEqual(len(cmps), 7)
+        self.assertEqual({int(x[5:]) - 10 for x in order}, set(range(8)))
+        self.assertEqual([int(x[5:]) - 30 for x in cmps], [int(x[5:]) - 10 for x in order][1:])
+
 
 if __name__=='__main__':unittest.main()
