@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.5
+APP_VERSION := 0.1.6.1
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -161,8 +161,9 @@ $(OFILES_SRC): $(HFILES_BIN)
 # game thread (its helpers' start-up allocates on the launcher thread only).
 # zram.o is not here: it calls newlib's memcpy, and the exception entry saves
 # every SIMD register around o2n_zram_fault.
-GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o \
-                    commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o pacga.o pack.o giveback.o \
+GAME_THREAD_OBJS := gate.o ipc.o iface.o gfx.o crash.o log.o util.o romfs.o romfs_io.o dlc.o \
+                    commit.o nvn_cmd.o s2only.o gamelog.o zerofill.o spinsleep.o spinlook.o \
+                    heapfree.o freedrop.o freekeep.o pack.o giveback.o \
                     misalign.o packcard_io.o heapalias.o pinfault.o
 $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-patterns
 # The NVN entry points (nvn.o, with the format table) run on game threads too,

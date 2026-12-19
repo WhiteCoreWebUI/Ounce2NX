@@ -101,6 +101,9 @@ typedef struct {
     uint64_t lazy_b;
     uint64_t lazy_side;   /* 0: no side range */
     uint64_t pack_store;  /* below lazy_side: packed memory's store (o2n/pack.h); 0: none */
+    /* RAM compression's store (o2n/zram.h), below the side range: the alias
+       region the game sees ends there instead (0: no store). */
+    uint64_t lazy_store;
     uint64_t lazy_alias;  /* alias region start */
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */
@@ -160,7 +163,8 @@ uint64_t o2n_gate_thread_tls(uint8_t at);
 /* A game thread's own priority: what CreateThread or the game's last
    SetThreadPriority gave it. svcGetThreadPriority answers the priority it
    runs at, which is a waiting thread's while it holds a mutex one waits for
-   (the kernel's priority inheritance). -1: not known. The calling thread's: */
+   (the kernel's priority inheritance). -1: not known. The calling thread's;
+   *tid, if given, gets its id. */
 int32_t o2n_gate_own_priority(uint64_t *tid);
 /* The thread at place at (0 to O2N_GATE_MAX_THREADS - 1) of the list; false:
    none there. Any thread. */
@@ -209,8 +213,9 @@ extern uint64_t g_o2n_hid_shmem;
 /* For a memory reclaim, with the game's threads paused: calls fn(ctx, addr,
    size) for the memory each game thread's SVC in flight may still use (its
    arguments, IPC buffers, and the 256 KiB after each heap address in a short
-   message or buffer). Returns false if that is not known for every thread
-   (a reclaim must not run then). */
+   message or buffer) and the range of a MapPhysicalMemory or
+   UnmapPhysicalMemory in flight. Returns false if that is not known for
+   every thread (a reclaim must not run then). */
 typedef void (*O2nGateRangeFn)(void *ctx, uint64_t addr, uint64_t size);
 bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx);
 
@@ -243,6 +248,11 @@ void o2n_gate_inflight_slots(uint32_t *taken, uint32_t *without);
    thread). A pass that started before the call may still take pages back:
    the caller tries its map again. */
 void o2n_gate_hold(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size);
+
+/* False while the calling game thread is in one of the SDK's critical
+   sections (its disable counter, o2n/pinfault.h): the kernel then refuses it
+   nearly every SVC, and a refused one ends the process. */
+bool o2n_gate_may_svc(void);
 
 /* Lazy memory: maps every unmapped chunk of the range now, waiting for
    reclaims when memory runs short as the exception entry does. 0, or the

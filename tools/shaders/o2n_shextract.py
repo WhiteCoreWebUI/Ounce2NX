@@ -1,10 +1,13 @@
 """Finds every NVN2 shader in a Switch 2 dump: the first step of a shader pack.
 
-usage: o2n_shextract.py [-j N] [--nro <file>]... <exefs dir> <romfs dir> <out dir>
+usage: o2n_shextract.py [-j N] [--nro <file>]... [--romfs <label>=<dir>]...
+                       <exefs dir> <romfs dir> <out dir>
 
 Every <build ID>.nro in the modules folder next to <exefs dir> (where
 scripts/sdftp.py pull-modules puts the modules the runtime saved on the
-console) is read as if given with --nro.
+console) is read as if given with --nro. --romfs adds another RomFS read
+like <romfs dir>, a DLC's: its files are named <label>:/<path> (a label of
+letters, digits, _ and -); files a dump tool adds (.listing) are left out.
 
 Writes into <out dir>:
   parts/<n>.bin  the shaders found in a file or batch (omitted if empty):
@@ -1592,6 +1595,7 @@ def scan_jobs(jobs, parts, workers, nros, skipped, programs, dictionaries=()):
 
 
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
+DUMP_TOOL_FILES = (".listing",)  # no game files (tools/host/o2n_nup.py ARTIFACTS)
 
 
 def saved_modules(beside, given):
@@ -1663,12 +1667,19 @@ def romfs_jobs(files, nros, skipped, parts=8):
 def main():
     args = sys.argv[1:]
     jobs_n = os.cpu_count() or 4
-    nros = []
-    while len(args) >= 2 and args[0] in ("-j", "--nro"):
+    nros, extra = [], {}
+    while len(args) >= 2 and args[0] in ("-j", "--nro", "--romfs"):
         if args[0] == "-j":
             jobs_n = int(args[1])
-        else:
+        elif args[0] == "--nro":
             nros.append(args[1])
+        else:
+            label, eq, d = args[1].partition("=")
+            if not eq or not re.fullmatch(r"[A-Za-z0-9_-]+", label) or label in extra:
+                sys.exit("o2n_shextract: --romfs takes <label>=<dir>, each label once")
+            if not os.path.isdir(d):
+                sys.exit("o2n_shextract: no folder %s" % d)
+            extra[label] = d
         args = args[2:]
     if len(args) != 3:
         sys.exit(__doc__)
@@ -1683,7 +1694,12 @@ def main():
     jobs.extend(ScanJob(n, "nro:" + os.path.basename(n), os.path.getsize(n), order)
                 for order, n in enumerate(nros, 1))
     skipped = collections.Counter()
-    jobs.extend(romfs_jobs(romfs_files(romfs), nros, skipped, max(jobs_n, 8)))
+    files = romfs_files(romfs)
+    for label, d in sorted(extra.items()):
+        files += [(path, "%s:%s" % (label, name.replace(os.sep, "/")), size)
+                  for path, name, size in romfs_files(d)
+                  if os.path.basename(path) not in DUMP_TOOL_FILES]
+    jobs.extend(romfs_jobs(files, nros, skipped, max(jobs_n, 8)))
     jobs.sort(key=job_order)
     parts = os.path.join(out, "parts")
     os.makedirs(parts, exist_ok=True)

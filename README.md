@@ -16,6 +16,7 @@ Each game has a profile in `games/`, with a page of its own:
 | Mario Tennis Fever | [games/mariotennis](games/mariotennis/README.md) | In progress |
 | Fast Fusion | [games/fast-fusion](games/fast-fusion/README.md) | In progress |
 | Donkey Kong Bananza | [games/bananza](games/bananza/) | Experimental, needs overclocking |
+| Mewgenics | [games/mewgenics](games/mewgenics/) | Experimental |
 | Zelda: Ocarina of Time | [games/oot-test](games/oot-test/README.md) | Experimental, in this fork: see below |
 
 The desktop app shows experimental games. To hide them, set
@@ -58,9 +59,11 @@ More about it:
 
 ## What you need
 
-- A Switch 1 with Atmosphère, signature patches and an NSP installer
+- A Switch 1 on firmware 23.5.0 or newer, with Atmosphère, signature
+  patches and an NSP installer
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
+- Optional: your own dumps of the game's DLC
 - Your console's keys (`prod.keys`)
 - A PC with Linux, or Windows with WSL2
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a

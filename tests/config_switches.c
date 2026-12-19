@@ -463,10 +463,11 @@ int main(int argc, char **argv)
     CHECK(gi->pool_share_bad_line == 0 && gi->pool_share_kib == 0);
     free(gi);
 
-    /* EVT168's two: off without a line, and a bad value keeps the last good one. */
+    /* EVT168's two: gpu_readback_cached off without a line, caller_priority
+       own (upstream v0.1.6's default), and a bad value keeps the last good one. */
     gi = load(dir, "gpu_trails = on\n");
     CHECK(!gi->readback_cached && !gi->readback_cached_bad_line);
-    CHECK(!gi->caller_prio_own && !gi->caller_prio_bad_line);
+    CHECK(gi->caller_prio_own == 1 && !gi->caller_prio_bad_line);
     free(gi);
     gi = load(dir, "gpu_readback_cached = on\n"
                    "caller_priority = own\n");

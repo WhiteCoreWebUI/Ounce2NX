@@ -90,7 +90,7 @@ The first two need a pack built by `tools/shaders/o2n_meshbuild.py`.
 
 | Key | Values | What it does |
 |---|---|---|
-| `game_mode` | `console`, `handheld` | `handheld`: the game keeps its handheld settings when docked too. The runtime's own picture and the clocks still follow the console. |
+| `game_mode` | `console`, `handheld` | `handheld`: the game keeps its handheld settings when docked too. The runtime's own picture and the clocks still follow the console. With `handheld` it wins over the settings' **Console mode** (`console_mode`, v0.1.6), which then changes nothing for the game; `console` (or no line) leaves that setting in charge. |
 | `gpu_probe_every` | `1`, to 60, above 1 also followed by `alternate` | The game draws a face of its environment map (the scene around the camera, for reflections and ambient light) in one frame of that many, so the light follows later. A whole map at a scene change stays. Needs a `cube_faces` line ([profile.md](profile.md#how-often-an-environment-map-is-drawn)). |
 | `gpu_timestamps` | `ns`, `raw` | The unit of the timestamps in the game's GPU reports: nanoseconds, or the Switch 1's own 614.4 ticks a microsecond. |
 
