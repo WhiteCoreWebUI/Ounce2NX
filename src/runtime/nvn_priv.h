@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/bcalias.h"
 #include "o2n/gfx.h"
 #include "o2n/gmem.h"
 #include "o2n/gsfold.h"
@@ -1350,6 +1351,18 @@ extern uint32_t g_nvn_ts_want, g_nvn_ts_done;
 /* The CPU address and value of the GPU semaphore a queue fence waits for
    (third_party/deko3d/o2n_dk_fence.cpp); false for other fences. */
 bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t *value);
+/* An uncompressed alias of level `level`, layer `layer` of block-compressed
+   image base in DkImageFormat format, whose texel must be base's block
+   (third_party/deko3d/o2n_dk_alias.cpp, include/o2n/bcalias.h): NULL when
+   made into *out (what it covers in *info), else why not. Checked against
+   deko3d's own layout of the level. */
+const char *o2n_dk_image_alias(DkImage *out, const DkImage *base, DkDevice dev, uint32_t level,
+                               uint32_t layer, uint32_t format, O2nBcaAlias *info);
+/* The boot self-test of such aliases (nvn_selftest.c bca_test): 0 not run,
+   1 passed, 2 failed, 3 running. Only 1 and 3 let render target, clear and
+   copy views of block-compressed textures through an alias (nvn_dk.c
+   target_view); else they are skipped as before. */
+extern uint8_t g_nvn_bca_test;
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual

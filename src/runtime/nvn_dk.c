@@ -7214,10 +7214,13 @@ static void cut_log(void)
              (unsigned long)(g_fine_bytes >> 20));
 }
 
+static void bca_log(void);
+
 static void top_log(void)
 {
     gb_status();
     cut_log();
+    bca_log();
     nv_mem_log();
     static uint32_t logged = ~0u;
     if (logged == g_top_changes || !g_top_n) {
@@ -7287,6 +7290,17 @@ static void target_size(const RecTarget *t, uint32_t *w, uint32_t *h)
     uint32_t lv = (t->view.set & NVN_VIEW_LEVELS) ? t->view.base_level : 0;
     *w = th && lv < 16 ? (th->width >> lv ? th->width >> lv : 1) : 0;
     *h = th && lv < 16 ? (th->height >> lv ? th->height >> lv : 1) : 0;
+    /* A block-compressed texture through a view whose texel is its block
+       (an uncompressed alias, bca_view): the target is one texel a block. */
+    uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
+    if (th && (t->view.set & NVN_VIEW_FORMAT)) {
+        o2n_nvn_block_size(th->format, &bw, &bh);
+        o2n_nvn_block_size(t->view.format, &vbw, &vbh);
+    }
+    if ((bw > 1 || bh > 1) && vbw == 1 && vbh == 1) {
+        *w = (*w + bw - 1) / bw;
+        *h = (*h + bh - 1) / bh;
+    }
 }
 
 /* Targets of different sizes bound together, each distinct case once: the
@@ -9328,26 +9342,172 @@ static uint32_t queue_fini(uint32_t slot)
 
 static void dd_kept(uint32_t slot, const NvnTexHost *h);
 
+/* Render target, clear and copy views of a block-compressed texture in a
+   format whose texel is the image's block (include/o2n/bcalias.h: a game
+   that encodes BC textures on the GPU draws one texel per block). deko3d
+   sizes such a target in texels of the image and would write past it, so
+   the view becomes an alias image of the targeted level and layer
+   (o2n_dk_image_alias), once the boot self-test passed (g_nvn_bca_test).
+   Aliases live in a ring: a command's views are used before the ring comes
+   round (deko3d reads an image when it records the target or copy). Service
+   thread; the memory summary reads the counters. */
+#define BCA_RING 32u
+#define BCA_PAIRS 16u
+uint8_t g_nvn_bca_test;
+static DkImage g_bca_img[BCA_RING];
+static uint32_t g_bca_next;
+/* Views drawn, cleared or copied through an alias; views deko3d's layout
+   gave none (skipped); views skipped while the self-test had not passed;
+   format pairs seen (texture << 16 | view). */
+static uint64_t g_bca_used;
+static uint32_t g_bca_failed, g_bca_off;
+static uint32_t g_bca_pair[BCA_PAIRS], g_bca_npairs;
+
+static bool bca_on(void)
+{
+    uint8_t t = __atomic_load_n(&g_nvn_bca_test, __ATOMIC_ACQUIRE);
+    return t == 1 || t == 3;
+}
+
+/* Whether NVN formats tf (a texture's) and vf (a view's) are a compressed
+   format and one whose 1x1 texel is as many bytes as its block. */
+static bool bca_pair(uint32_t tf, uint32_t vf)
+{
+    const O2nNvnFormat *t = o2n_nvn_format(tf), *v = o2n_nvn_format(vf);
+    uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
+    uint32_t b = t && t->image ? o2n_dk_format_block(t->image, &bw, &bh) : 0;
+    uint32_t vb = v && v->image ? o2n_dk_format_block(v->image, &vbw, &vbh) : 0;
+    return b && b == vb && (bw > 1 || bh > 1) && vbw == 1 && vbh == 1 &&
+           !(v->flags & O2N_FMT_DEPTH);
+}
+
+/* A use of the alias path: each format pair logged once. */
+static void bca_note(uint32_t slot, const NvnTexHost *h, uint32_t vf, uint32_t level,
+                     uint32_t layer, const O2nBcaAlias *a)
+{
+    __atomic_add_fetch(&g_bca_used, 1, __ATOMIC_RELAXED);
+    uint32_t key = (h->format & 0xFFFFu) << 16 | (vf & 0xFFFFu);
+    for (uint32_t i = 0; i < g_bca_npairs; i++) {
+        if (g_bca_pair[i] == key) {
+            return;
+        }
+    }
+    if (g_bca_npairs >= BCA_PAIRS) {
+        return;
+    }
+    g_bca_pair[g_bca_npairs] = key;
+    __atomic_store_n(&g_bca_npairs, g_bca_npairs + 1, __ATOMIC_RELEASE);
+    O2N_INFO("NVN: texture %u (%ux%u, NVN format 0x%x, pool %u +0x%lx, image at 0x%lx) is a "
+             "render target, clear or copy in NVN format 0x%x: drawn through an uncompressed "
+             "alias of level %u (from the cut on), layer %u: %ux%u texels, block height %u "
+             "GOBs, at image +0x%lx, 0x%lx bytes (first use of this format pair)",
+             slot, h->width, h->height, h->format, h->pool, (unsigned long)h->poff,
+             (unsigned long)tex_img_gpu(h), vf, level, layer, a->w, a->h, 1u << a->tile_h,
+             (unsigned long)a->offset, (unsigned long)a->bytes);
+}
+
+/* The memory summary's line (supervisor thread), when it changed. */
+static void bca_log(void)
+{
+    static uint64_t last = ~0ull;
+    uint64_t used = __atomic_load_n(&g_bca_used, __ATOMIC_RELAXED);
+    uint32_t failed = __atomic_load_n(&g_bca_failed, __ATOMIC_RELAXED),
+             off = __atomic_load_n(&g_bca_off, __ATOMIC_RELAXED);
+    uint64_t key = used + failed + off;
+    if (key == last || !key) {
+        return;
+    }
+    last = key;
+    O2N_INFO("NVN: %lu render target, clear or copy views of block-compressed textures drawn "
+             "through an uncompressed alias (%u format pairs); %u got no alias (deko3d lays the "
+             "level out otherwise), %u skipped while the alias self-test had not passed (%u)",
+             (unsigned long)used, __atomic_load_n(&g_bca_npairs, __ATOMIC_ACQUIRE), failed, off,
+             (unsigned)__atomic_load_n(&g_nvn_bca_test, __ATOMIC_ACQUIRE));
+}
+
+/* Whether v is a view of an alias. An alias is one layer: a copy region
+   past its first layer (z, depth) has nothing to go to. */
+static bool bca_is(const DkImageView *v)
+{
+    uintptr_t p = (uintptr_t)v->pImage, lo = (uintptr_t)&g_bca_img[0];
+    return p >= lo && p < lo + sizeof(g_bca_img);
+}
+
+static bool bca_rect_ok(const DkImageView *v, const DkImageRect *r)
+{
+    if (!bca_is(v) || (!r->z && r->depth <= 1)) {
+        return true;
+    }
+    ONCE("NVN: a copy through an uncompressed alias of a block-compressed texture asks for "
+         "layers %u+%u (an alias is one layer); skipped",
+         r->z, r->depth);
+    return false;
+}
+
+/* The view of t through an alias (view_fits said VF_ALIAS). */
+static bool bca_view(const RecTarget *t, const NvnTexHost *h, DkImageView *v)
+{
+    uint32_t level = (t->view.set & NVN_VIEW_LEVELS) ? t->view.base_level : 0;
+    level = h->cut ? (level > h->cut ? level - h->cut : 0) : level;
+    uint32_t layer = (t->view.set & NVN_VIEW_LAYERS) ? t->view.min_layer : 0;
+    const O2nNvnFormat *vf = o2n_nvn_format(t->view.format);
+    DkImage *img = &g_bca_img[g_bca_next % BCA_RING];
+    O2nBcaAlias a;
+    const char *why = vf && vf->image
+                          ? o2n_dk_image_alias(img, &h->img, g_nvn.dev, level, layer, vf->image, &a)
+                          : "the view's format has no image format";
+    if (why) {
+        if (__atomic_add_fetch(&g_bca_failed, 1, __ATOMIC_RELAXED) <= 8) {
+            O2N_ERR("NVN: texture %u (%ux%u, NVN format 0x%x) as a render target, clear or copy "
+                    "in NVN format 0x%x (level %u from the cut on, layer %u) gets no "
+                    "uncompressed alias (%s); skipped",
+                    t->tex, h->width, h->height, h->format, t->view.format, level, layer, why);
+        }
+        return false;
+    }
+    g_bca_next++;
+    bca_note(t->tex, h, t->view.format, level, layer, &a);
+    dkImageViewDefaults(v, img);
+    return true;
+}
+
 /* Whether view (of texture slot h) stays inside its image as a render
-   target, clear or copy. deko3d's release build checks nothing of the
+   target, clear or copy: VF_FITS, VF_ALIAS (a block-compressed texture in a
+   format whose texel is its block, and alias set: the caller binds an alias,
+   bca_view) or VF_NO. deko3d's release build checks nothing of the
    view (dk_image.cpp ImageInfo::fromImageView, debug-only checks): a
    format of more bytes a block than the image's makes the target that
    much wider in memory, and a level or layer past the image's starts past
    its end. The GPU then writes past the image, into other textures or
    unmapped space, where it faults. A layer count past the last layer is
-   cut in target_view. */
-static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
+   cut in target_view. Callers that read a target for the runtime's own
+   use (diagnostics, captures) pass alias false: such views are left out
+   without a line once the alias path is on. */
+enum { VF_NO, VF_FITS, VF_ALIAS };
+static uint32_t view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view, bool alias)
 {
     char why[96];
     why[0] = 0;
+    bool reblock = false;
     if (view->set & NVN_VIEW_FORMAT) {
         const O2nNvnFormat *tf = o2n_nvn_format(h->format), *vf = o2n_nvn_format(view->format);
         uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
         uint32_t b = tf && tf->image ? o2n_dk_format_block(tf->image, &bw, &bh) : 0;
         uint32_t vb = vf && vf->image ? o2n_dk_format_block(vf->image, &vbw, &vbh) : 0;
         if (b && vb && (b != vb || bw != vbw || bh != vbh)) {
-            snprintf(why, sizeof(why), "format 0x%x (%u bytes a %ux%u block, the image's %u a %ux%u)",
-                     view->format, vb, vbw, vbh, b, bw, bh);
+            if (bca_pair(h->format, view->format) && bca_on()) {
+                if (!alias) {
+                    return VF_NO;
+                }
+                reblock = true;
+            } else {
+                if (bca_pair(h->format, view->format)) {
+                    __atomic_add_fetch(&g_bca_off, 1, __ATOMIC_RELAXED);
+                }
+                snprintf(why, sizeof(why),
+                         "format 0x%x (%u bytes a %ux%u block, the image's %u a %ux%u)",
+                         view->format, vb, vbw, vbh, b, bw, bh);
+            }
         }
     }
     if (!why[0] && (view->set & NVN_VIEW_LEVELS) && h->levels) {
@@ -9361,8 +9521,12 @@ static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
     if (!why[0] && (view->set & NVN_VIEW_LAYERS) && h->layers && view->min_layer >= h->layers) {
         snprintf(why, sizeof(why), "layer %u (the image has %u)", view->min_layer, h->layers);
     }
+    if (!why[0] && reblock && (view->set & NVN_VIEW_LAYERS) && view->nlayers > 1) {
+        snprintf(why, sizeof(why), "layers %u+%u through an uncompressed alias (one at a time)",
+                 view->min_layer, view->nlayers);
+    }
     if (!why[0]) {
-        return true;
+        return reblock ? VF_ALIAS : VF_FITS;
     }
     static uint32_t refused;
     if (refused < 16) {
@@ -9372,10 +9536,13 @@ static bool view_fits(uint32_t slot, const NvnTexHost *h, const NvnView *view)
                 "skipped",
                 slot, h->width, h->height, h->format, h->pool, (unsigned long)h->poff, why);
     }
-    return false;
+    return VF_NO;
 }
 
-static bool target_view(const RecTarget *t, DkImageView *v)
+/* The deko3d view of a render target, clear or copy side; alias: a view of
+   a block-compressed texture whose texel is its block may be bound as an
+   alias (view_fits). */
+static bool target_view_as(const RecTarget *t, DkImageView *v, bool alias)
 {
     if (!t->tex) {
         return false;
@@ -9407,8 +9574,12 @@ static bool target_view(const RecTarget *t, DkImageView *v)
                  "commands (on the console a command holds the texture's address)",
                  t->tex, h->width, h->height, h->format);
     }
-    if (t->view.set && !view_fits(t->tex, h, &t->view)) {
+    uint32_t fit = t->view.set ? view_fits(t->tex, h, &t->view, alias) : VF_FITS;
+    if (fit == VF_NO) {
         return false;
+    }
+    if (fit == VF_ALIAS) {
+        return bca_view(t, h, v);
     }
     if (!o2n_nvn_view(t->tex, t->view.set ? &t->view : NULL, v)) {
         return false;
@@ -9432,6 +9603,13 @@ static bool target_view(const RecTarget *t, DkImageView *v)
         v->layerCount = (uint16_t)(h->layers - v->layerOffset);
     }
     return true;
+}
+
+/* A target view for the runtime's own reads of a target (diagnostics,
+   captures, resolves): no alias. */
+static bool target_view(const RecTarget *t, DkImageView *v)
+{
+    return target_view_as(t, v, false);
 }
 
 /* Binds what the bound program's shaders use: the support buffer at binding
@@ -16647,16 +16825,22 @@ static DkImageRect rect(const NvnCopyRegion *r)
 static void copy_extent(const RecTarget *t, uint32_t *w, uint32_t *h)
 {
     const NvnTexHost *x = nvn_tex_host(t->tex);
+    uint32_t bw = 1, bh = 1; /* texels of the texture a texel of the view covers */
     if (x && (t->view.set & NVN_VIEW_FORMAT)) {
         uint32_t vbw, vbh, tbw, tbh;
         o2n_nvn_block_size(t->view.format, &vbw, &vbh);
         o2n_nvn_block_size(x->format, &tbw, &tbh);
-        x = vbw == tbw && vbh == tbh ? x : NULL;
+        if (vbw == 1 && vbh == 1 && (tbw > 1 || tbh > 1) && bca_pair(x->format, t->view.format)) {
+            bw = tbw; /* an uncompressed alias (bca_view): one texel a block */
+            bh = tbh;
+        } else {
+            x = vbw == tbw && vbh == tbh ? x : NULL;
+        }
     }
     uint32_t l = (t->view.set & NVN_VIEW_LEVELS) ? t->view.base_level : 0;
     l = x && l > x->cut ? l - x->cut : 0;
-    *w = x ? (x->width >> l ? x->width >> l : 1) : 0;
-    *h = x ? (x->height >> l ? x->height >> l : 1) : 0;
+    *w = x ? o2n_bca_side(x->width, l, bw) : 0;
+    *h = x ? o2n_bca_side(x->height, l, bh) : 0;
 }
 
 /* An unscaled copy is cut to fit inside both textures: a size patch
@@ -21027,7 +21211,7 @@ static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkI
     uint32_t first_valid = 8;
     uint8_t missing = 0;
     for (uint32_t i = 0; i < r->ncolor && i < 8; i++) {
-        if (!target_view(&r->color[i], &cv[i])) {
+        if (!target_view_as(&r->color[i], &cv[i], true)) {
             if (r->color[i].tex) {
                 const NvnTexHost *h = nvn_tex_host(r->color[i].tex);
                 ONCE("NVN: render target %u (texture %u, NVN format 0x%x, %ux%u, pool %u: %s) "
@@ -22792,7 +22976,7 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         t.view.nlayers = (uint16_t)(r->r.depth > 0 ? r->r.depth : 1);
     }
     DkImageView v;
-    if (!target_view(&t, &v)) {
+    if (!target_view_as(&t, &v, true)) {
         ONCE("NVN: ClearTexture: no view of the texture; skipped");
         return;
     }
@@ -27315,7 +27499,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             }
             break;
         }
-        if (!target_view(&r->dst, &v)) {
+        if (!target_view_as(&r->dst, &v, true)) {
             ONCE("NVN: a buffer-to-texture copy into a texture without an image; skipped");
             break;
         }
@@ -27327,6 +27511,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect dr = rect(&r->r);
         dr.z += view_slice(&r->dst);
+        if (!bca_rect_ok(&v, &dr)) {
+            break;
+        }
         dkCmdBufCopyBufferToImage(cb, &src, &v, &dr, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
         if (r->check_k) {
             copy_check_replay(cb, r);
@@ -27353,7 +27540,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         DkImageView v;
-        if (!target_view(&r->src, &v)) {
+        if (!target_view_as(&r->src, &v, true)) {
             ONCE("NVN: a texture-to-buffer copy from a texture without an image; skipped");
             break;
         }
@@ -27361,6 +27548,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect sr = rect(&r->r);
         sr.z += view_slice(&r->src);
+        if (!bca_rect_ok(&v, &sr)) {
+            break;
+        }
         wlog_buf(q, W_BUF, r->dst, 0);
         dkCmdBufCopyImageToBuffer(cb, &v, &sr, &dst, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
         static uint32_t logged;
@@ -27376,7 +27566,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecCopyT2T *r = pl;
         fp_note(q, true);
         DkImageView sv, dv;
-        if (!target_view(&r->src, &sv) || !target_view(&r->dst, &dv)) {
+        if (!target_view_as(&r->src, &sv, true) || !target_view_as(&r->dst, &dv, true)) {
             ONCE("NVN: a texture copy with a texture that has no image; skipped");
             break;
         }
@@ -27394,6 +27584,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         sr.z += view_slice(&r->src);
         dr.z += view_slice(&r->dst);
+        if (!bca_rect_ok(&sv, &sr) || !bca_rect_ok(&dv, &dr)) {
+            break;
+        }
         uint32_t sbw, sbh, dbw, dbh;
         copy_block(&r->src, &sbw, &sbh);
         copy_block(&r->dst, &dbw, &dbh);
@@ -37085,7 +37278,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     }
     DkImageView v;
     if (!h || !h->ok || !q || !rg || !(read ? dst : src) || rg->width <= 0 || rg->height <= 0 ||
-        rg->depth <= 0 || !target_view(&t, &v)) {
+        rg->depth <= 0 || !target_view_as(&t, &v, true)) {
         ONCE("NVN: texel %s on texture %u: no image, no queue or an empty region; skipped",
              read ? "read" : "write", slot);
         return k_fail;
@@ -37138,6 +37331,9 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
+    if (!bca_rect_ok(&v, &r)) {
+        return k_fail;
+    }
     /* Writes too: on the Switch 2 a texel write is a CPU write that waits
        for no queue. Waiting here for the first game queue to go idle hung
        one game for good: that queue waited for an event the game signals

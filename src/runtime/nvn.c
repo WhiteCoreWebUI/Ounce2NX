@@ -7799,6 +7799,20 @@ static void target(RecTarget *t, const NvnTex *tex, const NvnView *v)
     }
 }
 
+/* Whether view v of texture t has a 1x1 texel as large as t's block (a
+   block-compressed t drawn into one texel a block). */
+static bool view_reblocks(const NvnTex *t, const NvnView *v)
+{
+    if (t->magic != NVN_TEX_MAGIC || !(v->set & NVN_VIEW_FORMAT)) {
+        return false;
+    }
+    const O2nNvnFormat *tf = o2n_nvn_format(t->format), *vf = o2n_nvn_format(v->format);
+    uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
+    uint32_t b = tf && tf->image ? o2n_dk_format_block(tf->image, &bw, &bh) : 0;
+    uint32_t vb = vf && vf->image ? o2n_dk_format_block(vf->image, &vbw, &vbh) : 0;
+    return b && b == vb && (bw > 1 || bh > 1) && vbw == 1 && vbh == 1;
+}
+
 static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *const *ct,
                                              const NvnView *const *cv, const NvnTex *dt,
                                              const NvnView *dv)
@@ -7815,6 +7829,12 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
     raw_drop(dt, true);
     for (int i = 0; i < n && ct; i++) {
         raw_drop(ct[i], true);
+        /* A block-compressed texture drawn through a view whose texel is its
+           block (nvn_dk.c bca_view): the GPU writes its blocks, so its storage
+           is not converted later, as for a copy into it. */
+        if (ct[i] && cv && cv[i] && view_reblocks(ct[i], cv[i])) {
+            nocpu_pend_tex_gone(ct[i], true);
+        }
     }
     target(&r->depth, dt, dv);
     for (int i = 0; i < 8; i++) {
