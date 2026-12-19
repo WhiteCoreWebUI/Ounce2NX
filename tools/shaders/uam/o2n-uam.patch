@@ -5634,7 +5634,7 @@ index 7ce5809..701bfca 100644
  	m_glsl = glsl_program_create(glsl, m_stage);
  	if (!m_glsl) return false;
  
-@@ -432,9 +512,24 @@ void DekoCompiler::GenerateHeaders()
+@@ -432,14 +512,34 @@ void DekoCompiler::GenerateHeaders()
  
  			// Generate output map (Omap)
  			//-----------------------------------------------------------------
@@ -5660,6 +5660,17 @@ index 7ce5809..701bfca 100644
  
  			// There are no "regular" attachments, but the shader still needs to be
  			// executed. It seems like it wants to think that it has some color
+ 			// outputs in order to actually run.
+-			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth)
++			// Ounce2NX change: when "#pragma o2n_omap 0x00000000" explicitly
++			// declares zero colour outputs (as in the Switch 2 shader header),
++			// leave omap_target zero instead of synthesizing RT0 = 0xf, which
++			// otherwise writes uninitialized registers into a bound colour target.
++			if (m_info.prop.fp.numColourResults==0 && !m_info.prop.fp.writesDepth &&
++			    !(m_hasOmap && m_omap == 0))
+ 				m_nvsh.SetPsOmapTarget(0, 0xf);
+ 
+ 			if (m_info.io.sampleMask < PIPE_MAX_SHADER_OUTPUTS)
 @@ -557,6 +652,21 @@ void DekoCompiler::GenerateHeaders()
  							break;
  					}
