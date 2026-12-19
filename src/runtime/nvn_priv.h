@@ -449,7 +449,17 @@ typedef struct NvnRange {
     uint32_t share;
     bool share_uc;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
-    struct NvnRange *next;
+    /* A texture's own block (fine): the live textures whose image is in it
+       (NvnTexHost frange). At 0 it goes, some presents later (nvn_dk.c
+       fine_unref, fine_reap): each block is an nvmap handle and GPU
+       mappings, out of the GPU driver's memory for the process
+       (gfx_service.c). pinned: a buffer or game address was given in it, so
+       it stays with its pool; dying: queued to go (lookups pass over it
+       until a texture over it brings it back); ticket: its latest queue
+       entry's, so an older entry from before it came back passes over it. */
+    uint32_t texrefs, ticket;
+    bool pinned, dying;
+    struct NvnRange *next, *prev;
 } NvnRange;
 
 typedef struct {
@@ -674,6 +684,11 @@ typedef struct {
     /* Finalized by the game; img stays for commands it recorded before
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
+    /* The texture's own block its image is in (NvnRange texrefs), and its
+       pool's range generation then (nvn_dk.c g_range_gen): a pool that
+       went since has freed it. NULL: none. */
+    struct NvnRange *frange;
+    uint32_t frange_gen;
     DkImage img;
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */
@@ -1376,6 +1391,9 @@ extern uint8_t g_nvn_bca_test, g_nvn_bca_test3;
 extern O2nSpanSet g_nvn_gpu_spans;
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off);
 void o2n_nvn_gpu_span_drop(uint32_t slot);
+/* One block's span of pool slot (a texture block that went, nvn_dk.c
+   fine_free). */
+void o2n_nvn_gpu_span_remove(uint32_t slot, uint64_t gpu, uint64_t size);
 /* Buffer addresses in 2 MiB the game's pool memory shares (game threads add
    up; the frame pacing report reads them): looked up, found by the index's
    binary search or by the walk over every pool, and the ticks they took. */

@@ -71,6 +71,7 @@
 #include "o2n/slab.h"
 #include "o2n/textdraw.h"
 #include "o2n/texkeep.h"
+#include "o2n/nvroom.h"
 #include "o2n/util.h"
 #include "o2n/gmem_cache.h"
 #include "o2n/flowhalf.h"
@@ -5176,6 +5177,18 @@ uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)
 /* Partial blocks made so far (the frame pacing report). */
 static uint64_t g_nvn_blocks_made;
 
+/* A new range at the head of its pool's list; prev lets a texture's own
+   block leave the list alone (fine_reap). Service thread. */
+static void range_link(NvnPoolHost *h, NvnRange *e)
+{
+    e->prev = NULL;
+    e->next = h->ranges;
+    if (h->ranges) {
+        h->ranges->prev = e;
+    }
+    h->ranges = e;
+}
+
 /* gpu_pool_share_kib (o2n/config.h): small pools share GPU memory blocks.
    EVT127 made 2608 pools of 64 KiB or less (23 MiB), each with a block of
    its own, in 206 distinct 2 MiB windows of lazy memory; a block took 0.75 to
@@ -5372,8 +5385,7 @@ static NvnRange *share_range(uint32_t slot, NvnPoolHost *h)
     e->share = k + 1;
     e->share_uc = uc;
     o2n_nvn_gpu_span_add(slot, e->gpu, size, 0);
-    e->next = h->ranges;
-    h->ranges = e;
+    range_link(h, e);
     o2n_nvn_gmem_changed();
     if (!h->win[0]) {
         h->win_bytes += size;
@@ -5415,6 +5427,13 @@ static void share_status(void)
 #define NVN_FINE 0x10000ull
 static uint64_t g_fine_bytes;
 static uint32_t g_fine_blocks;
+/* Texture blocks (fine) that went with their last texture (fine_reap), and
+   their bytes; those a texture brought back while queued to go; those a
+   buffer or game address pinned; the queue's refusals (full). Service
+   thread. */
+static uint32_t g_fine_gone, g_fine_back, g_fine_pinned_n, g_fine_qfull, g_fine_low;
+static uint32_t g_fine_dead; /* went with their pool (ranges_destroy) */
+static uint64_t g_fine_gone_bytes;
 /* Buffer blocks (gpu_map_buffer_headroom_mib): made, their bytes, refused.
    A block covers the 256 KiB grains of its buffer, so the small buffers
    around it (pool 73 holds 5622) share it; at most BUF_BLOCKS_MAX are made,
@@ -5426,9 +5445,11 @@ static uint32_t g_buf_blocks, g_buf_refused;
 
 /* buf_room: a buffer's own block (range_gpu) over the NVN_BUF_GRAIN grains
    of [off, off + size) with that headroom, made when its window found no
-   room; 0 for a window (or with fine, a texture's own block). */
+   room; 0 for a window (or with fine, a texture's own block). tex: for a
+   texture's image (range_get_tex), which counts itself in a texture block
+   it gets (tex_init); any other caller pins such a block. */
 static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fine,
-                            uint64_t buf_room)
+                            uint64_t buf_room, bool tex)
 {
     NvnPoolHost *h = &g_nvn.pools[slot - 1];
     if (!size) {
@@ -5454,6 +5475,16 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     }
     for (e = h->ranges; e; e = e->next) {
         if (e->lo <= off && off + size <= e->hi) {
+            if (e->fine && !tex && !e->pinned) {
+                /* A buffer's or a game address's: the texture block stays
+                   with its pool from now on (fine_unref). */
+                e->pinned = true;
+                g_fine_pinned_n++;
+            }
+            if (e->dying) {
+                e->dying = false; /* fine_reap passes it over */
+                g_fine_back++;
+            }
             return e;
         }
     }
@@ -5521,8 +5552,14 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
         mb = memblock_create(&mm);
     }
     if (!mb) {
-        O2N_ERR("NVN: memory pool %u: deko3d memory block over pool offsets 0x%lx..0x%lx failed",
-                slot, (unsigned long)lo, (unsigned long)hi);
+        /* EVT213 logged 7373 of these once the GPU driver's memory ran out. */
+        static uint32_t failed;
+        uint32_t n = ++failed;
+        if (n <= 64 || !(n & (n - 1))) {
+            O2N_ERR("NVN: memory pool %u: deko3d memory block over pool offsets 0x%lx..0x%lx "
+                    "failed (%u so far)",
+                    slot, (unsigned long)lo, (unsigned long)hi, n);
+        }
         return NULL;
     }
     pool_attr_check(slot, h->cpu + lo, hi - lo, mm.flags);
@@ -5541,10 +5578,10 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     e->image = image;
     e->fine = fine;
     /* In the index before any window names it; it stays mapped (and in the
-       index) until the pool goes, also once a larger block covers it. */
+       index) until the pool goes, also once a larger block covers it (a
+       texture's own block: until its last texture goes, fine_reap). */
     o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo, lo);
-    e->next = h->ranges;
-    h->ranges = e;
+    range_link(h, e);
     if (!fine) {
         o2n_nvn_gmem_changed(); /* a texture's own block is not in the table */
     }
@@ -5607,7 +5644,7 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
 
 static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
 {
-    return range_make(slot, off, size, false, 0);
+    return range_make(slot, off, size, false, 0, false);
 }
 
 /* A texture's block: its own over its chunks in a pool of lazy or the game's
@@ -5624,7 +5661,13 @@ static NvnRange *range_get_tex(uint32_t slot, uint64_t off, uint64_t size)
                 !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_COMPRESSIBLE | NVN_POOL_VIRTUAL |
                               NVN_POOL_PHYSICAL | NVN_POOL_CPU_NO_ACCESS)) &&
                 o2n_commit_inside(&g_o2n_commit, (uint64_t)(uintptr_t)h->cpu);
-    return range_make(slot, off, size, fine, 0);
+    /* With the GPU driver's memory short (o2n/nvroom.h), a texture shares
+       its window's block: a block of its own is one more nvmap handle. */
+    if (fine && o2n_nv_room_low()) {
+        fine = false;
+        g_fine_low++;
+    }
+    return range_make(slot, off, size, fine, 0, true);
 }
 
 /* GPU ranges that went, the newest last: blocks that went with their
@@ -6276,11 +6319,18 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
     __real_dkMemBlockDestroy(mb);
 }
 
+/* Each pool's range generation: one more at each ranges_destroy, so a
+   texture or queued block that names a range of the pool from before knows
+   it is freed (NvnTexHost frange_gen, O2nFineItem gen). Service thread. */
+static uint32_t g_range_gen[NVN_MAX_POOLS];
+
 static void ranges_destroy(NvnPoolHost *h)
 {
+    g_range_gen[h - g_nvn.pools]++;
     NvnRange *e = h->ranges;
     while (e) {
         NvnRange *n = e->next;
+        g_fine_dead += e->fine;
         o2n_nvn_ximg_destroy(e->ximg);
         if (e->share) {
             /* Last before the leave: the wrap then does not note it again. */
@@ -6303,6 +6353,127 @@ static void ranges_destroy(NvnPoolHost *h)
     h->range_bytes = 0;
     h->win_bytes = 0;
     o2n_nvn_gmem_changed();
+}
+
+/* --- texture blocks that go with their textures (texture_size) --------------
+ *
+ * A texture's own block (range_get_tex, fine) used to stay until its pool
+ * went. Zelda keeps one pool of 1056 MiB for its loaded textures (pool 129)
+ * for the whole run and makes textures in it all the time, at offsets that
+ * move: EVT213 had 7433 such blocks after 16079 textures in it, far more
+ * than lived, each one an nvmap handle and two GPU mappings out of the GPU
+ * driver's 24 MiB for the process (o2n/nvroom.h). It ran out in the Spirit
+ * Temple and the whole console stopped. Now each texture with an image in
+ * such a block counts itself there (tex_init) until its slot is freed
+ * (tex_free: O2N_TEX_KEEP finalizations after the game's finalize, so
+ * commands recorded before are done with it). At 0 the block is queued and
+ * goes FINE_AGE presents later, when no GPU work from before can still read
+ * it; a texture made over it meanwhile takes it back (range_make). Not for
+ * a block a buffer or game address was given in (pinned), nor in a pool
+ * the CPU does not cache: libnx's nvMapClose makes the memory cached again,
+ * under any other block over it. Service thread. */
+#define FINE_AGE 8u
+#define FINE_AGE_SHORT 2u /* with the GPU driver's memory short */
+static O2nFineQ g_fine_q;
+static uint32_t g_fine_ticket;
+/* The queue was full for a block with no texture left: fine_reap looks
+   for such blocks again once it has room. */
+static bool g_fine_sweep;
+
+/* Range e of pool slot, without textures now: queued to go if it may. */
+static void fine_queue(uint32_t slot, NvnRange *e)
+{
+    const NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    if (e->texrefs || e->pinned || e->dying || !e->fine ||
+        (pool_dk_flags(h) & DkMemBlockFlags_CpuAccessMask) != DkMemBlockFlags_CpuCached) {
+        return;
+    }
+    const O2nFineItem it = {e, slot, g_range_gen[slot - 1], g_bk_presents, ++g_fine_ticket};
+    if (!o2n_fineq_push(&g_fine_q, &it)) {
+        g_fine_qfull++; /* it stays for now; a texture over it may still use it */
+        g_fine_sweep = true;
+        return;
+    }
+    e->ticket = it.ticket;
+    e->dying = true;
+}
+
+static void fine_unref(NvnTexHost *t)
+{
+    NvnRange *e = t->frange;
+    t->frange = NULL;
+    if (!e || !t->pool || t->pool > NVN_MAX_POOLS || g_range_gen[t->pool - 1] != t->frange_gen) {
+        return; /* its pool went (and freed it) since */
+    }
+    if (e->texrefs) {
+        e->texrefs--;
+    }
+    fine_queue(t->pool, e);
+}
+
+/* After a full queue, with room again: the blocks left without textures. */
+static void fine_sweep(void)
+{
+    g_fine_sweep = false;
+    for (uint32_t s = 1, top = nvn_pools_top(); s <= top; s++) {
+        NvnPoolHost *h = &g_nvn.pools[s - 1];
+        for (NvnRange *e = h->used ? h->ranges : NULL; e; e = e->next) {
+            if (e->fine && !e->texrefs && !e->dying && !e->pinned) {
+                fine_queue(s, e);
+                if (g_fine_sweep) {
+                    return; /* full again: the next room goes on */
+                }
+            }
+        }
+    }
+}
+
+/* Range e of pool slot goes: out of the list, its GPU span, its own image
+   mappings and its block, as ranges_destroy does for every range. */
+static void fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)
+{
+    const uint64_t size = e->hi - e->lo;
+    if (e->prev) {
+        e->prev->next = e->next;
+    } else {
+        h->ranges = e->next;
+    }
+    if (e->next) {
+        e->next->prev = e->prev;
+    }
+    o2n_nvn_gpu_span_remove(slot, e->gpu, size);
+    o2n_nvn_ximg_destroy(e->ximg);
+    /* Last before the destroy: the wrap then does not note it again. */
+    o2n_nvn_gone_note(slot, e->gpu, size);
+    dkMemBlockDestroy(e->mb);
+    g_nvn.pool_bytes -= size;
+    g_fine_gone++;
+    g_fine_gone_bytes += size;
+    free(e);
+}
+
+/* At each present: the queued texture blocks old enough go. */
+static void fine_reap(void)
+{
+    const uint32_t age = o2n_nv_room_low() ? FINE_AGE_SHORT : FINE_AGE;
+    O2nFineItem it;
+    while (o2n_fineq_pop_aged(&g_fine_q, g_bk_presents, age, &it)) {
+        if (!it.slot || it.slot > NVN_MAX_POOLS || g_range_gen[it.slot - 1] != it.gen) {
+            continue; /* its pool went, with the block */
+        }
+        NvnRange *e = it.range;
+        if (!e->dying || e->ticket != it.ticket) {
+            continue; /* a texture took it back (and it may be queued again since) */
+        }
+        e->dying = false;
+        if (e->texrefs || e->pinned) {
+            continue;
+        }
+        fine_free(it.slot, &g_nvn.pools[it.slot - 1], e);
+    }
+    if (g_fine_sweep && g_fine_q.n < O2N_FINEQ_MAX / 2) {
+        fine_sweep();
+    }
 }
 
 static uint32_t pool_block(uint32_t slot, bool destroy);
@@ -6342,6 +6513,14 @@ void o2n_nvn_gpu_span_drop(uint32_t slot)
     (void)o2n_spanset_drop(&g_nvn_gpu_spans, slot);
 }
 
+void o2n_nvn_gpu_span_remove(uint32_t slot, uint64_t gpu, uint64_t size)
+{
+    __atomic_add_fetch(&g_raw_gen, 1, __ATOMIC_RELEASE);
+    if (gpu && size) {
+        (void)o2n_spanset_remove(&g_nvn_gpu_spans, gpu, gpu + size, slot);
+    }
+}
+
 /* Textures the game finalized whose images stay for commands it recorded
    before (o2n/texkeep.h). Service thread only. */
 static O2nTexKeep g_tex_keep;
@@ -6352,6 +6531,7 @@ static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        fine_unref(h);
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -6425,7 +6605,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data,
     NvnRange *e = range_get(slot, off, size);
     if (!e && buf) {
         if (g_buf_blocks < BUF_BLOCKS_MAX) {
-            e = range_make(slot, off, size, false, g_map_buffer_headroom);
+            e = range_make(slot, off, size, false, g_map_buffer_headroom, false);
         } else {
             ONCE("NVN: %u buffer blocks made, no more (gpu_map_buffer_headroom_mib); later "
                  "buffers without room read the stand-in block",
@@ -7180,13 +7360,25 @@ static uint32_t top_add(const NvnTex *t, uint64_t bytes, uint32_t pool, uint64_t
    changed. */
 static void nv_mem_log(void)
 {
-    static char last[96];
-    char st[96];
+    static char last[224];
+    static uint32_t last_gone, last_fine;
+    char st[224];
     o2n_nv_status_text(st, sizeof(st));
-    if (!strcmp(st, last)) {
+    if (!strcmp(st, last) && last_gone == g_fine_gone && last_fine == g_fine_blocks) {
         return;
     }
     memcpy(last, st, sizeof(last));
+    last_gone = g_fine_gone;
+    last_fine = g_fine_blocks;
+    if (g_fine_blocks) {
+        O2N_INFO("memory: texture blocks of their own (texture_size): %u live of %u made, %u gone "
+                 "with their textures (%lu MiB), %u brought back, %u queued to go, %u pinned, queue "
+                 "full %u times; %u textures shared a window instead, the GPU driver's memory "
+                 "being short",
+                 g_fine_blocks - g_fine_gone - g_fine_dead, g_fine_blocks, g_fine_gone,
+                 (unsigned long)(g_fine_gone_bytes >> 20), g_fine_back, g_fine_q.n,
+                 g_fine_pinned_n, g_fine_qfull, g_fine_low);
+    }
     if (g_map_quick) {
         O2N_INFO("memory: GPU driver memory %s; %lu GPU memory blocks made; %u small GPU maps "
                  "made at once (gpu_map_quick), %u of them refused by the kernel and made after "
@@ -7677,6 +7869,12 @@ static uint32_t tex_init(NvnCall *c)
         /* Partial blocks, also in a shader code pool (its whole-pool
            address only names shaders). */
         NvnRange *e = range_get_tex(h->pool, ioff, isize);
+        if (e && e->fine) {
+            /* Counted until the slot is freed (tex_free), image or not. */
+            e->texrefs++;
+            h->frange = e;
+            h->frange_gen = g_range_gen[h->pool - 1];
+        }
         if (e) {
             mb = e->mb;
             moff = ioff - e->lo;
@@ -30690,6 +30888,7 @@ static void present_reached(uint32_t q, bool qok)
 {
     frame_fence(q, qok);
     bk_tick();
+    fine_reap();
     copy_check_present();
 }
 

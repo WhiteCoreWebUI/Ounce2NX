@@ -50,6 +50,9 @@ bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag, uint
 uint32_t o2n_spanset_cap(const O2nSpanSet *s);
 /* The writer. Takes out every span with tag; returns how many. */
 uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag);
+/* The writer. Takes out the span [lo, hi) with tag, if the set has it
+   (a lost set may not); false otherwise. */
+bool o2n_spanset_remove(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag);
 /* Any thread. 1: a span holds a (*tag its tag), 0: none does, -1: no answer
    (the writer was at work for every try, or lost is set). */
 int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag);

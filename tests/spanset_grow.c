@@ -1,5 +1,6 @@
 /* The span set past its own array (o2n/spanset.h): grows, keeps every span
-   findable, drops by tag, refuses an overlap and stops at O2N_SPANSET_MAX.
+   findable, drops by tag, removes one span, refuses an overlap and stops at
+   O2N_SPANSET_MAX.
    Built by tests/test_spanset.py. */
 
 #include "o2n/spanset.h"
@@ -39,6 +40,38 @@ int main(void)
     for (uint64_t k = 0; k < n; k++) {
         uint32_t tag = 0;
         CHECK(o2n_spanset_find(&g_a, base + k * step, &tag) == (k % 1000 == 4 ? 0 : 1));
+    }
+    /* One span out (a texture block that went, nvn_dk.c fine_free): the
+       others stay findable, and its GPU range can be added again (a new
+       block there) without the overlap that would make finds give up. */
+    {
+        const uint64_t k = 777, lo = base + k * step;
+        uint32_t t = 0, n0 = g_a.n;
+        CHECK(!o2n_spanset_remove(&g_a, lo, lo + size, (uint32_t)(k % 1000) + 2)); /* tag */
+        CHECK(!o2n_spanset_remove(&g_a, lo, lo + size - 1, (uint32_t)(k % 1000) + 1)); /* end */
+        CHECK(!o2n_spanset_remove(&g_a, lo + 1, lo + size, (uint32_t)(k % 1000) + 1)); /* start */
+        CHECK(o2n_spanset_remove(&g_a, lo, lo + size, (uint32_t)(k % 1000) + 1));
+        CHECK(g_a.n == n0 - 1);
+        CHECK(o2n_spanset_find(&g_a, lo + 0x10, &t) == 0);
+        CHECK(o2n_spanset_find(&g_a, lo - step + 0x10, &t) == 1 && t == (uint32_t)((k - 1) % 1000) + 1);
+        CHECK(o2n_spanset_find(&g_a, lo + step + 0x10, &t) == 1 && t == (uint32_t)((k + 1) % 1000) + 1);
+        CHECK(!o2n_spanset_remove(&g_a, lo, lo + size, (uint32_t)(k % 1000) + 1)); /* gone */
+        CHECK(o2n_spanset_add(&g_a, lo, lo + 0x8000, 9999, 3));
+        CHECK(o2n_spanset_find(&g_a, lo + 0x10, &t) == 1 && t == 9999);
+        CHECK(o2n_spanset_remove(&g_a, lo, lo + 0x8000, 9999));
+        /* The first and the last span. */
+        O2nSpanSet *c = calloc(1, sizeof(*c));
+        CHECK(c);
+        for (uint64_t j = 0; j < 3; j++) {
+            CHECK(o2n_spanset_add(c, base + j * step, base + j * step + size, 1, 0));
+        }
+        CHECK(o2n_spanset_remove(c, base, base + size, 1));
+        CHECK(o2n_spanset_remove(c, base + 2 * step, base + 2 * step + size, 1));
+        CHECK(c->n == 1 && o2n_spanset_find(c, base + step, &t) == 1);
+        CHECK(o2n_spanset_find(c, base, &t) == 0 && o2n_spanset_find(c, base + 2 * step, &t) == 0);
+        CHECK(o2n_spanset_remove(c, base + step, base + step + size, 1) && c->n == 0);
+        CHECK(!o2n_spanset_remove(c, base + step, base + step + size, 1));
+        free(c);
     }
     /* An overlap: refused, and finds give up from then on. */
     CHECK(!o2n_spanset_add(&g_a, base + 8, base + 16, 7, 0));
