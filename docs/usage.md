@@ -304,6 +304,85 @@ The settings are saved per game in
 | `log_level` | `off`, `error`, `info`, `debug`, `trace` | how much goes into the log (default `info`) |
 | `diagnostics` | `off`, `on` | rendering dumps; slow, leave off to play |
 
+### Settings per mode (handheld and docked)
+
+After the settings above, `settings.ini` can have a `[handheld]` and a
+`[docked]` section. Their lines override the settings above while the
+console is in that mode, as sys-clk's profiles do: lighter settings in
+handheld, everything on when docked. The mode is the console's real one
+(docked in the dock or not), whatever `console_mode` tells the game. Every
+line after a section header belongs to that section, so the sections come
+last. The settings app keeps them when it saves the file.
+
+A section takes `fps_limit`, `render`, `dynamic`, `dynamic_floor`,
+`upscaling`, `texture_size` and `option` lines, with the same values as
+above. Any other line in a section, a value it does not take, or a section
+with another name is written to the log and skipped; the game still starts.
+An `option` line for one choice of a group (`fog:off`) replaces the
+settings' choices for the whole group in that mode.
+
+The game starts with the settings of the mode the console is in. When the
+console is docked or taken out while the game runs (Ounce2NX sees it when
+the game asks the system for the mode again, as games do after the dock
+change), Ounce2NX switches what it can at once, between two frames:
+
+- options whose only effect is leaving shaders out (`gpu_skip`), such as
+  Zelda's fog and tree leaves;
+- `fps_limit`, in games without a present gate, frame steps or
+  resolution sites;
+- the upscaler, between none and the one the game started with;
+- `render`, `dynamic_floor` and `dynamic` in games whose resolution
+  Ounce2NX moves itself (live resolution sites), when nothing else about
+  the picture changes (`dynamic` only if the game started with it on).
+
+The rest (options that change the game's code, such as Zelda's texture
+memory, `texture_size`, resolution sizes written into the game at start)
+takes effect at the next start in that mode. The log has one line for each
+switch, with what changed and what waits for the next start:
+
+```text
+mode profile: console docked: [docked] over the base settings; live: gpu_skip 20 shader(s) (was 37), option fog:game, option leaves:game, fps_limit 60; at the next start in this mode: texture_size full
+```
+
+Zelda (options only), handheld lighter, docked everything on:
+
+```ini
+render = 960x540
+fps_limit = 30
+option = fog:game on
+option = fog:off off
+option = leaves:game on
+option = leaves:off off
+
+[handheld]
+option = fog:off on
+option = leaves:off on
+texture_size = 512
+
+[docked]
+fps_limit = 60
+```
+
+Pokopia (resolution sites), a smaller picture and a lower floor in
+handheld:
+
+```ini
+render = 1280x720
+dynamic = on
+dynamic_floor = 640x360
+
+[handheld]
+render = 960x540
+dynamic_floor = 512x288
+```
+
+Pokopia writes its sizes into the game's code at start, so a dock change
+switches them at the next start; the log says so.
+
+An older Ounce2NX ignores the section headers and reads their lines as
+normal settings (the last one wins), so update the runtime and the settings
+app together.
+
 ## Logs
 
 Logs are on by default. **Log detail** in the game's **Troubleshooting**
