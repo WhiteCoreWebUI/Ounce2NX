@@ -92,6 +92,28 @@ the GPU and timing keys:
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
 
+## Language
+
+`language = <code>` tells the game which language to use in place of the
+console's: when the game asks the system for its language
+(IApplicationFunctions 21, GetDesiredLanguage), it gets this code. The
+codes are the system's: `ja`, `en-US`, `fr`, `de`, `it`, `es`, `zh-CN`,
+`ko`, `nl`, `pt`, `ru`, `zh-TW`, `en-GB`, `fr-CA`, `es-419`, `zh-Hans`,
+`zh-Hant` and `pt-BR` (letters, digits and `-`, at most 7 characters). A
+value that is not a code stops the boot with the line. The key goes in
+`profile.ini` like the other game keys, and from there into `game.ini`:
+
+```
+language = pt-BR
+```
+
+A player does not need to edit `game.ini`: **Language** in the settings
+app (under **Console**) writes `language` to the game's `settings.ini`,
+which goes over the profile's. The game is told, in this order:
+`settings.ini`'s `language`, `game.ini`'s, the console's own. **Game's
+default** (`language = game`, or no line) leaves it to `game.ini` and the
+console ([usage.md](usage.md)).
+
 ## Patches
 
 A patch replaces one 32-bit word in the game's code or read-only data. The

@@ -142,19 +142,22 @@ typedef struct {
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
 } O2nModeSection;
-/* A settings.ini line in or after a section that was ignored: the boot logs
-   each one (o2n_config_ignored_text); it never stops the boot. */
+/* A settings.ini line that was ignored: one in or after a section, or a
+   base key that logs a bad value (language). The boot logs each one
+   (o2n_config_ignored_text); it never stops the boot. */
 enum {
     O2N_IGNORED_KEY = 1,     /* a key that is not per mode (or unknown) */
     O2N_IGNORED_VALUE = 2,   /* a per-mode key with a value it does not take */
-    O2N_IGNORED_SECTION = 3, /* a section other than [handheld] and [docked] */
+    O2N_IGNORED_SECTION = 3, /* a section other than the profiles' */
     O2N_IGNORED_FULL = 4,    /* an option choice past O2N_OPTION_MAX */
+    O2N_IGNORED_BASE = 5,    /* a base key with a value it does not take */
 };
 #define O2N_IGNORED_MAX 8
 typedef struct {
     uint16_t line;   /* 1-based */
     uint8_t reason;  /* O2N_IGNORED_* */
-    uint8_t section; /* O2N_MODE_*, or O2N_MODE_COUNT for an unknown section */
+    uint8_t section; /* O2N_MODE_*, or O2N_MODE_COUNT for an unknown section or
+                        a base key */
     char key[24];    /* the key or section name, cut to fit */
 } O2nIgnoredLine;
 
@@ -223,6 +226,13 @@ typedef struct {
        at all times, also after the console is docked or taken out; auto
        passes the console's own answers. Default handheld. */
     uint32_t console_mode;
+    /* language = <code>|game: the language the game is told
+       (IApplicationFunctions 21, GetDesiredLanguage), a language code as
+       o2n_language_valid takes them, over game.ini's language. Empty (no
+       line, or game): game.ini's, else the console's (o2n_language). Not
+       per mode. A bad value keeps what came before and is recorded in
+       ignored (O2N_IGNORED_BASE); the boot logs it and goes on. */
+    char language[8];
     /* performance_profile = 0x<configuration>: one of o2n_perf_profiles,
        what the runtime asks apm for in handheld mode (boot.c).
        perf_profile_set: it came from the file (or the settings app); until
@@ -265,8 +275,8 @@ typedef struct {
        (src/runtime/modeprof.c); the settings app keeps the sections when it
        rewrites the file. */
     O2nModeSection mode[O2N_MODE_COUNT];
-    /* Lines of the sections that were ignored (the first O2N_IGNORED_MAX;
-       ignored_n counts them all). */
+    /* Lines that were ignored: the sections' and bad language lines (the
+       first O2N_IGNORED_MAX; ignored_n counts them all). */
     O2nIgnoredLine ignored[O2N_IGNORED_MAX];
     uint32_t ignored_n;
 } O2nConfig;
@@ -275,8 +285,9 @@ void o2n_config_defaults(O2nConfig *cfg);
 /* Missing file: defaults, returns true. Unknown keys are ignored (in a
    section: recorded in cfg->ignored). */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
-/* Writes the base keys, then the [handheld] and [docked] sections that set
-   anything (in a fixed order; comments and ignored lines are not kept). */
+/* Writes the base keys, then the profile sections that set anything (in a
+   fixed order; comments and ignored lines are not kept). language is
+   written only when set. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
@@ -645,8 +656,9 @@ typedef struct {
     uint32_t exefs_hide_bad_line;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
-       such as "en-US". Empty: the console's answer. An invalid value sets
-       language_bad_line; the boot then refuses. */
+       such as "en-US" (o2n_language_valid). Empty: the console's answer.
+       settings.ini's language goes over it (o2n_language). An invalid
+       value sets language_bad_line; the boot then refuses. */
     char language[8];
     uint32_t language_bad_line;
     /* Memory the stall report shows for a waiting thread (o2n/peek.h). An
@@ -1572,6 +1584,14 @@ typedef struct {
 
 /* False if the file is missing or has no valid title_id. */
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
+/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
+   letters, digits and '-', starting with a letter, at most 7 bytes. */
+bool o2n_language_valid(const char *v);
+/* The language the game is told: settings.ini's (cfg->language), else
+   game.ini's (gi->language), else "" (the console's own answer). *from
+   (may be NULL): O2N_SETTINGS_NAME, O2N_GAME_INFO_NAME or NULL for the
+   console. gi or cfg may be NULL. */
+const char *o2n_language(const O2nGameInfo *gi, const O2nConfig *cfg, const char **from);
 /* Whether option k (0-based index into gi->option) is on: the player's
    choice in cfg if there is one (*chosen = true), else the default. For a
    member of a group, a choice for any member decides: the first member

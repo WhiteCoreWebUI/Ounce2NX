@@ -803,3 +803,123 @@ void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size
         o2n_snprintf(out, outsz, "Rows it does not change follow %s", to);
     }
 }
+
+/* --- the Language row (O2nConfig language) ---------------------------------- */
+
+/* The system's languages, in nn's language code order (nn::settings
+   LanguageCode, the system's Language enum), with readable names. */
+static const struct {
+    const char *code, *name;
+} k_languages[O2N_LANGUAGE_COUNT] = {
+    {"ja", "Japanese"},
+    {"en-US", "English (US)"},
+    {"fr", "French"},
+    {"de", "German"},
+    {"it", "Italian"},
+    {"es", "Spanish"},
+    {"zh-CN", "Chinese"},
+    {"ko", "Korean"},
+    {"nl", "Dutch"},
+    {"pt", "Portuguese"},
+    {"ru", "Russian"},
+    {"zh-TW", "Taiwanese"},
+    {"en-GB", "English (UK)"},
+    {"fr-CA", "French (Canada)"},
+    {"es-419", "Spanish (Latin America)"},
+    {"zh-Hans", "Chinese (Simplified)"},
+    {"zh-Hant", "Chinese (Traditional)"},
+    {"pt-BR", "Portuguese (Brazil)"},
+};
+
+const char *o2n_language_code(uint32_t index)
+{
+    return index < O2N_LANGUAGE_COUNT ? k_languages[index].code : "";
+}
+
+/* The index of code in k_languages, or -1. */
+static int language_index(const char *code)
+{
+    for (uint32_t i = 0; i < O2N_LANGUAGE_COUNT; i++) {
+        if (strcmp(code, k_languages[i].code) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+const char *o2n_language_name(const char *code)
+{
+    int i = code ? language_index(code) : -1;
+    return i >= 0 ? k_languages[i].name : NULL;
+}
+
+uint32_t o2n_language_choices(const O2nConfig *cfg)
+{
+    bool own = cfg->language[0] && language_index(cfg->language) < 0;
+    return 1 + O2N_LANGUAGE_COUNT + (own ? 1 : 0);
+}
+
+uint32_t o2n_language_choice(const O2nConfig *cfg)
+{
+    if (!cfg->language[0]) {
+        return 0;
+    }
+    int i = language_index(cfg->language);
+    return i >= 0 ? (uint32_t)i + 1 : 1 + O2N_LANGUAGE_COUNT;
+}
+
+void o2n_language_set(O2nConfig *cfg, uint32_t choice)
+{
+    if (choice == 0) {
+        cfg->language[0] = 0;
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_strlcpy(cfg->language, k_languages[choice - 1].code, sizeof(cfg->language));
+    }
+    /* Past the list: the code set by hand stays. */
+}
+
+void o2n_language_value(const O2nConfig *cfg, uint32_t choice, char *out, size_t outsz)
+{
+    if (choice == 0) {
+        o2n_strlcpy(out, "Game's default", outsz);
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_snprintf(out, outsz, "%s - %s", k_languages[choice - 1].name,
+                     k_languages[choice - 1].code);
+    } else {
+        o2n_strlcpy(out, cfg->language, outsz);
+    }
+}
+
+/* A code's readable name, else the code itself. */
+static const char *language_text(const char *code)
+{
+    const char *n = o2n_language_name(code);
+    return n ? n : code;
+}
+
+void o2n_language_note(const O2nGameInfo *gi, const O2nConfig *cfg, const char *console,
+                       char *out, size_t outsz)
+{
+    static const char k_later[] = "Applies at the next start";
+    bool known = console && o2n_language_valid(console);
+    const char *ini = gi && gi->language[0] ? gi->language : NULL;
+    if (cfg->language[0]) {
+        const char *now = language_text(cfg->language);
+        if (ini) {
+            o2n_snprintf(out, outsz, "%s, over %s's %s. %s", now, O2N_GAME_INFO_NAME,
+                         language_text(ini), k_later);
+        } else if (known) {
+            o2n_snprintf(out, outsz, "%s, over the console's %s. %s", now,
+                         language_text(console), k_later);
+        } else {
+            o2n_snprintf(out, outsz, "%s, over the console's language. %s", now, k_later);
+        }
+    } else if (ini) {
+        o2n_snprintf(out, outsz, "%s, from %s. %s", language_text(ini), O2N_GAME_INFO_NAME,
+                     k_later);
+    } else if (known) {
+        o2n_snprintf(out, outsz, "%s, from the console. %s", language_text(console), k_later);
+    } else {
+        o2n_snprintf(out, outsz, "The console's language. %s", k_later);
+    }
+}

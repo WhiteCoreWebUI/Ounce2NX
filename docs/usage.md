@@ -271,6 +271,13 @@ profile. Turning it off drops all of them
 **Console** has **Console mode**, the mode the game is told: **Handheld**
 (the default), **Docked** or **Auto** (the console's own). With Handheld, a
 docked console shows the game as in handheld mode, scaled to the TV.
+**Language** picks the language the game is told: **Game's default** or
+one of the system's languages, such as **English (US) - en-US** or
+**Portuguese (Brazil) - pt-BR**. Game's default is the language the game's
+profile sets (`language` in its `game.ini`), else the console's own. The
+note under the row says which language is in effect and where it comes
+from (game.ini or the console). It holds for every mode and applies at the
+next start.
 **Performance profile** picks the clocks in handheld mode, shown by the
 system's name and number, such as
 **Cpu1020MhzGpu460MhzEmc1600Mhz (0x92220007)**.
@@ -310,6 +317,7 @@ The settings are saved per game in
 | `fourth_core` | `off`, `service`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `on` also for game threads that ask for it |
 | `ram_compression` | `off`, `on` | when memory runs short, pack away memory the game is not using |
 | `console_mode` | `handheld`, `docked`, `auto` | the mode the game is told (default `handheld`) |
+| `language` | `game` or a language code: `ja`, `en-US`, `fr`, `de`, `it`, `es`, `zh-CN`, `ko`, `nl`, `pt`, `ru`, `zh-TW`, `en-GB`, `fr-CA`, `es-419`, `zh-Hans`, `zh-Hant`, `pt-BR` | the language the game is told, over `game.ini`'s `language`; `game` or no line: `game.ini`'s, else the console's. A bad value is logged and ignored |
 | `performance_profile` | `0x92220007`, `0x92220008`, `0x00020004`, `0x00010000` | the clocks in handheld mode (default `0x92220007`) |
 | `option` | `<name> on` or `<name> off` | one of the game's options |
 | `overlay` | `off`, `on` | a status strip at the bottom of the screen |
@@ -343,7 +351,8 @@ it.
 
 A section takes `fps_limit`, `render`, `dynamic`, `dynamic_floor`,
 `upscaling`, `texture_size` and `option` lines, with the same values as
-above. Any other line in a section, a value it does not take, or a section
+above (`language` holds for every profile, so it stays above the
+sections). Any other line in a section, a value it does not take, or a section
 with another name is written to the log and skipped; the game still starts.
 An `option` line for one choice of a group (`fog:off`) replaces the choices
 below it for the whole group in that profile.

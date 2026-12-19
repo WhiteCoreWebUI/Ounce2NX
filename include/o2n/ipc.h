@@ -214,9 +214,10 @@ void o2n_ipc_set_ro(O2nIpcFn serve, O2nIpcRunFn run, uint32_t timeout_ms);
 
 /* Boot, before the game runs: the language code (at most 7 bytes) the game
    gets from IApplicationFunctions 21 (GetDesiredLanguage) in place of the
-   console's answer (game.ini language). NULL or "": the console's answer.
-   The console's answer is logged once either way. */
-void o2n_ipc_set_language(const char *code);
+   console's answer (o2n_language: settings.ini's, else game.ini's). NULL
+   or "": the console's answer. from names the file it came from, for the
+   log (NULL: "settings"). The console's answer is logged once either way. */
+void o2n_ipc_set_language(const char *code, const char *from);
 
 /* The check that game memory may be read (the gate's o2n_gate_readable),
    for the argument bytes in the library applet log. NULL, the default and

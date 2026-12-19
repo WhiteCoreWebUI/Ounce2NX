@@ -41,6 +41,12 @@ fps_limit = 30
 # handheld | docked | auto: the mode the game is told. handheld: also in a
 # docked console, which scales the picture to the TV; auto: the console's own.
 console_mode = handheld
+# The language the game is told, as a language code: ja, en-US, fr, de, it,
+# es, zh-CN, ko, nl, pt, ru, zh-TW, en-GB, fr-CA, es-419, zh-Hans, zh-Hant or
+# pt-BR. It goes over the language line of the game's game.ini. Without the
+# line, or with game: game.ini's language, else the console's. A value that
+# is not a language code is written to the log and ignored. Not per mode.
+# language = game
 # The clocks in handheld mode: 0x92220007, 0x92220008, 0x00020004 or
 # 0x00010000. Without the line: the default of the game's profile (0x92220007
 # if it names none).

@@ -81,6 +81,10 @@ class GameTab : public Page
             o2n_config_prune_options(&cfg, gi);
         }
         perMode = o2n_per_mode_on(&cfg);
+        char lang[16];
+        if (o2n_ui_console_language(lang, sizeof(lang))) {
+            consoleLang = lang;
+        }
         syncView();
         nrows = g.hasInfo ? o2n_option_rows(gi, rows, O2N_OPTION_MAX) : 0;
         build(g);
@@ -137,6 +141,7 @@ class GameTab : public Page
     bool perMode = false;
     uint32_t editMode = O2N_MODE_HANDHELD;
     O2nConfig modeCfg;
+    std::string consoleLang; // the console's language code, "" when unknown
 
     // The settings the per-mode rows show and change.
     O2nConfig* pm()
@@ -243,6 +248,7 @@ class GameTab : public Page
 
         content->addView(section("Console"));
         addConsoleMode();
+        addLanguage();
         addPerfProfile();
 
         content->addView(section("Extras"));
@@ -619,6 +625,40 @@ class GameTab : public Page
                     [this] { return cfg.console_mode < 3 ? (int)cfg.console_mode : 0; },
                     [this](int i) { cfg.console_mode = (uint32_t)i; },
                     [] { return std::string(); });
+    }
+
+    // The language the game is told (language, not per mode): the game's
+    // default (game.ini's, else the console's) or one of the system's
+    // languages. A code set by hand outside that list is one more choice.
+    std::vector<std::string> languages()
+    {
+        std::vector<std::string> v;
+        for (uint32_t i = 0; i < o2n_language_choices(&cfg); i++) {
+            char t[64];
+            o2n_language_value(&cfg, i, t, sizeof(t));
+            v.push_back(t);
+        }
+        return v;
+    }
+
+    void addLanguage()
+    {
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto cell = new brls::SelectorCell();
+        cell->init("Language", languages(), (int)o2n_language_choice(&cfg), [this](int i) {
+            o2n_language_set(&cfg, (uint32_t)i);
+            save();
+        });
+        s.cell = cell;
+        s.refresh = [this, cell, &s] {
+            cell->setData(languages());
+            cell->setSelection((int)o2n_language_choice(&cfg), true);
+            char n[256];
+            o2n_language_note(giLoaded, &cfg, consoleLang.c_str(), n, sizeof(n));
+            setNote(s, n);
+        };
+        addSetting(content, s);
     }
 
     // The handheld clocks, by the system's name and number of each

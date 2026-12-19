@@ -106,6 +106,38 @@ static bool parse_texture_size(const char *v, uint32_t *out)
     return false;
 }
 
+bool o2n_language_valid(const char *v)
+{
+    size_t n = strlen(v);
+    if (n == 0 || n > 7 || !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z'))) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char c = v[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char *o2n_language(const O2nGameInfo *gi, const O2nConfig *cfg, const char **from)
+{
+    const char *code = "", *src = NULL;
+    if (cfg && cfg->language[0]) {
+        code = cfg->language;
+        src = O2N_SETTINGS_NAME;
+    } else if (gi && gi->language[0]) {
+        code = gi->language;
+        src = O2N_GAME_INFO_NAME;
+    }
+    if (from) {
+        *from = src;
+    }
+    return code;
+}
+
 /* Profile keys the runtime no longer takes, and what replaced them (all
    gone profile keys: scripts/o2n_profile.py GONE_KEYS). */
 static const struct {
@@ -806,6 +838,17 @@ void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t
         o2n_snprintf(out, outsz, "%s line %u: [%s] %s: a value it does not take; ignored",
                      O2N_SETTINGS_NAME, g->line, sec, g->key);
         break;
+    case O2N_IGNORED_BASE:
+        if (strcmp(g->key, "language") == 0) {
+            o2n_snprintf(out, outsz,
+                         "%s line %u: language: not a language code such as en-US (or game); "
+                         "ignored",
+                         O2N_SETTINGS_NAME, g->line);
+        } else {
+            o2n_snprintf(out, outsz, "%s line %u: %s: a value it does not take; ignored",
+                         O2N_SETTINGS_NAME, g->line, g->key);
+        }
+        break;
     case O2N_IGNORED_FULL:
         o2n_snprintf(out, outsz, "%s line %u: [%s] option: no room for more than %u choices; "
                      "ignored",
@@ -1009,6 +1052,16 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->fourth_core_set = true;
         } else if (strcmp(key, "console_mode") == 0 && (i = lookup(val, k_console, 3)) >= 0) {
             cfg->console_mode = (uint32_t)i;
+        } else if (strcmp(key, "language") == 0) {
+            /* game: game.ini's language (or the console's); a bad value is
+               logged at boot and keeps what came before. */
+            if (strcmp(val, "game") == 0) {
+                cfg->language[0] = 0;
+            } else if (o2n_language_valid(val)) {
+                o2n_strlcpy(cfg->language, val, sizeof(cfg->language));
+            } else {
+                ignore_line(cfg, lineno, O2N_IGNORED_BASE, O2N_MODE_COUNT, key);
+            }
         } else if (strcmp(key, "performance_profile") == 0 && parse_u64(val, &u) &&
                    u <= UINT32_MAX && o2n_perf_profile_index((uint32_t)u) >= 0) {
             cfg->perf_profile = (uint32_t)u;
@@ -1091,6 +1144,10 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     fprintf(f, "ram_compression = %s\n", k_onoff[cfg->ram_compression ? 1 : 0]);
     fprintf(f, "fourth_core = %s\n", k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
     fprintf(f, "console_mode = %s\n", k_console[cfg->console_mode < 3 ? cfg->console_mode : 0]);
+    if (cfg->language[0]) {
+        /* Without the line: game.ini's language, else the console's. */
+        fprintf(f, "language = %s\n", cfg->language);
+    }
     fprintf(f, "performance_profile = 0x%08x\n",
             o2n_perf_profile_index(cfg->perf_profile) >= 0 ? cfg->perf_profile
                                                            : o2n_perf_profiles[0].id);
@@ -1158,8 +1215,6 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     return fclose(f) == 0 && ok;
 }
 
-/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
-   letters, digits and '-', starting with a letter, at most 7 bytes. */
 /* present_gate = <module>+0x<offset> 0x<word there> w<n> [max<k>] [note]: the entry
    form of a patch line, then the register (w0..w15, or x0..x15: the ones the
    probe veneer puts back from what the runtime wrote) at the start of what
@@ -1393,22 +1448,6 @@ static bool scene_gpu_time_parse(const char *val, O2nGameInfo *gi)
     gi->scene_gpu_hold = (uint16_t)hold;
     gi->scene_gpu_over_n = (uint8_t)over_n;
     gi->scene_gpu_under_n = (uint8_t)under_n;
-    return true;
-}
-
-static bool language_valid(const char *v)
-{
-    size_t n = strlen(v);
-    if (n == 0 || n > 7 || !((v[0] >= 'a' && v[0] <= 'z') || (v[0] >= 'A' && v[0] <= 'Z'))) {
-        return false;
-    }
-    for (size_t i = 0; i < n; i++) {
-        char c = v[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '-')) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -1664,7 +1703,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->exefs_hide_bad_line = lineno;
             }
         } else if (strcmp(key, "language") == 0) {
-            if (language_valid(val)) {
+            if (o2n_language_valid(val)) {
                 o2n_strlcpy(gi->language, val, sizeof(gi->language));
             } else if (!gi->language_bad_line) {
                 gi->language_bad_line = lineno;

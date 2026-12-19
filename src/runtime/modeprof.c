@@ -119,7 +119,7 @@ void o2n_modeprof_log_boot(const O2nConfig *base, uint32_t mode)
         O2N_ERR("%s", t);
     }
     if (base->ignored_n > O2N_IGNORED_MAX) {
-        O2N_ERR("%s: %u more ignored lines in the per-mode sections", O2N_SETTINGS_NAME,
+        O2N_ERR("%s: %u more ignored lines", O2N_SETTINGS_NAME,
                 base->ignored_n - O2N_IGNORED_MAX);
     }
     if (!any_section(base)) {

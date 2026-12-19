@@ -300,20 +300,22 @@ static const O2nDlcSet *dlc_served(void)
 }
 
 static char g_lang[8];
+static const char *g_lang_from;
 static uint32_t g_lang_logged;
 
-void o2n_ipc_set_language(const char *code)
+void o2n_ipc_set_language(const char *code, const char *from)
 {
     o2n_memset(g_lang, 0, sizeof(g_lang));
     for (size_t i = 0; code && code[i] && i < sizeof(g_lang) - 1; i++) {
         g_lang[i] = code[i];
     }
+    g_lang_from = from ? from : "settings";
     g_lang_logged = 0;
 }
 
 /* GetDesiredLanguage's reply: a LanguageCode, 8 bytes of text, NUL-padded.
-   The console's answer depends on its system language; game.ini's language
-   replaces it. */
+   The console's answer depends on its system language; the language of
+   settings.ini or game.ini replaces it. */
 static void desired_language(uint8_t *p)
 {
     char got[9];
@@ -331,8 +333,8 @@ static void desired_language(uint8_t *p)
     if (first) {
         if (g_lang[0]) {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"; the game is told "
-                     "\"%s\" (game.ini language)",
-                     got, g_lang);
+                     "\"%s\" (%s language)",
+                     got, g_lang, g_lang_from);
         } else {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"", got);
         }

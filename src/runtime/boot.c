@@ -861,8 +861,8 @@ static void log_header(const O2nConfig *cfg, const char *game)
     O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
              "overlay %s, video_capture %s, render %ux%u, upscaling %s, dynamic %s, "
              "dynamic_floor %ux%u, texture_size %u, docked_output %u, fps_limit %u, "
-             "fourth_core %s, console_mode %s, performance_profile 0x%08x, diagnostics %s, "
-             "draw_timing %s, draw_dump_sticks %s",
+             "fourth_core %s, console_mode %s, language %s, performance_profile 0x%08x, "
+             "diagnostics %s, draw_timing %s, draw_dump_sticks %s",
              o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
              o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
              cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
@@ -875,7 +875,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
              cfg->console_mode == O2N_CONSOLE_HANDHELD ? "handheld"
              : cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked"
                                                        : "auto",
-             cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
+             cfg->language[0] ? cfg->language : "game", cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
              cfg->draw_dump_sticks ? "on" : "off");
     O2N_INFO("launcher image o2n at 0x%lx..0x%lx, heap base 0x%lx",
              (unsigned long)g_o2n_self_start, (unsigned long)g_o2n_self_end,
@@ -2818,7 +2818,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ro_setup(&g_b.opt);
     o2n_ro_set_patches(g_b.nro_patches, g_b.nro_patch_count, boot_text, &g_b.text);
     o2n_ro_set_entries(gi->game_log, gi->game_log_count, g_probes, g_probe_n);
-    o2n_ipc_set_language(gi->language);
+    const char *lang_from = NULL;
+    const char *lang = o2n_language(gi, cfg, &lang_from);
+    o2n_ipc_set_language(lang, lang_from);
     o2n_ipc_set_readable(o2n_gate_readable);
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
@@ -2830,9 +2832,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("settings: the game is told the console is %s at all times (console_mode)",
                  cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked" : "handheld");
     }
-    if (gi->language[0]) {
-        O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
-                 gi->language);
+    if (lang[0] && gi->language[0] && lang_from && strcmp(lang_from, O2N_SETTINGS_NAME) == 0) {
+        O2N_INFO("%s: the game is told its language is %s (language; %s has %s)",
+                 O2N_SETTINGS_NAME, lang, O2N_GAME_INFO_NAME, gi->language);
+    } else if (lang[0]) {
+        O2N_INFO("%s: the game is told its language is %s (language)", lang_from, lang);
     }
     o2n_stall_set_dumps(gi->stall_dump, gi->stall_dump_count);
     o2n_game_log_set_peeks(gi->stall_dump, gi->stall_dump_count);

@@ -8,6 +8,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -39,6 +40,10 @@ typedef struct {
 uint32_t o2n_ui_icon_compare(uint64_t tid, O2nUiIcon *out);
 /* Empties the home screen's icon and name cache (ns command 401). */
 uint32_t o2n_ui_icon_cache_clear(void);
+
+/* The console's system language as a language code ("en-US", set:
+   GetLanguageCode); false and out empty when it cannot be read. */
+bool o2n_ui_console_language(char *out, size_t outsz);
 
 #ifdef __cplusplus
 }

@@ -3291,7 +3291,7 @@ def cmd_pull_modules(card, args):
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
                  "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
                  "texture_size", "ram_compression", "fourth_core", "console_mode",
-                 "performance_profile", "docked_output", "fps_limit", "diagnostics",
+                 "language", "performance_profile", "docked_output", "fps_limit", "diagnostics",
                  "draw_timing", "draw_dump_sticks")
 
 
@@ -3327,12 +3327,17 @@ def cmd_set(card, args):
         else:
             pat = re.compile(r"\s*%s\s*=" % re.escape(key))
             new = "%s = %s" % (key, value)
-        hits = [i for i, l in enumerate(lines) if pat.match(l + " ")]
+        # The base keys only: every line after a section header ([docked],
+        # [handheld], ...) is that section's.
+        base = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+        hits = [i for i, l in enumerate(lines[:base]) if pat.match(l + " ")]
         if hits:
             lines[hits[0]] = new
             lines = [l for i, l in enumerate(lines) if i not in hits[1:]]
         else:
-            lines.append(new)
+            while base and not lines[base - 1].strip():
+                base -= 1
+            lines.insert(base, new)
         print("  %s" % new)
     card.put_bytes(("\n".join(lines) + "\n").encode(), remote)
 

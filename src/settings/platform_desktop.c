@@ -7,7 +7,9 @@
    can show each state:
      O2N_SD_ROOT      the Ounce2NX folder (default ./sd)
      O2N_UI_APP_TID   a running application's program ID (hex)
-     O2N_UI_ICON      "same" or "different": the icon comparison */
+     O2N_UI_ICON      "same" or "different": the icon comparison
+     O2N_UI_LANGUAGE  the console's language code (default en-US; "none":
+                      not known) */
 
 const char *o2n_ui_root(void)
 {
@@ -48,4 +50,20 @@ uint32_t o2n_ui_icon_compare(uint64_t tid, O2nUiIcon *out)
 uint32_t o2n_ui_icon_cache_clear(void)
 {
     return 0;
+}
+
+bool o2n_ui_console_language(char *out, size_t outsz)
+{
+    const char *v = getenv("O2N_UI_LANGUAGE");
+    if (!v || !*v) {
+        v = "en-US";
+    } else if (strcmp(v, "none") == 0) {
+        v = "";
+    }
+    if (!outsz) {
+        return false;
+    }
+    strncpy(out, v, outsz - 1);
+    out[outsz - 1] = 0;
+    return out[0] != 0;
 }
