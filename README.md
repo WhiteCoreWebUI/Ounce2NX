@@ -43,7 +43,9 @@ This fork works toward the Switch 2's Zelda: Ocarina of Time. Status on
   fewer lights, fog cells and environment map faces. The trees' leaves are
   drawn. The settings app has Object detail and Foliage distance rows
   (EVT200, EVT201), and a Frame rate row (EVT204: adaptive 20/30/60). Keep
-  detail at Lower, as Lowest loses water. Docked (GPU at 922 MHz), Hyrule
+  detail at Lower, as Lowest loses water. Optional rows, off by default:
+  Volumetric fog, Tree leaves, 30 FPS logic and Texture memory
+  ([the profile's page](games/oot-test/README.md#optional-rows)). Docked (GPU at 922 MHz), Hyrule
   Field and the market run at 15 to 29 fps.
 - **The author's research ideas are done for now.** What is left untried is
   listed at the end of [PROGRESS.md](games/oot-test/PROGRESS.md#where-this-stands-12-16).
