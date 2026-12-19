@@ -30329,7 +30329,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     w->presents++;
     g_shown_gen++;
     bisect_tick(w->presents);
-    /* A dock change: the mode profile's live settings, between frames. */
+    /* A dock or charger change: the mode profile's live settings, between frames. */
     o2n_modeprof_poll();
     g_sc_nimg = w->nimg;
     fp_present(qslot);

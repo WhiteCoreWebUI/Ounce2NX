@@ -1422,6 +1422,8 @@ static void supervise(Handle game_thread)
         SUP_STEP("frame gap check", o2n_stall_gap_tick());
         /* one write of a diagnostic file, if one is queued */
         SUP_STEP("diagnostic file", o2n_diagfile_tick());
+        /* The charger, for the mode profiles (a psm call once a second). */
+        SUP_STEP("charger", o2n_modeprof_charger_tick());
         g_o2n_step = "status";
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
             last = armGetSystemTick();

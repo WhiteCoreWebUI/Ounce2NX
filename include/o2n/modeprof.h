@@ -6,10 +6,12 @@
 #include "o2n/config.h"
 
 /*
- * Per-mode profiles (settings.ini [handheld] and [docked] sections,
- * o2n/config.h O2nModeSection): the runtime takes the section of the mode
- * the console is in at boot, and when the console is docked or taken out
- * while the game runs it applies what can change live:
+ * Per-mode profiles (settings.ini sections named after sys-clk's profiles,
+ * o2n/config.h O2N_MODE_*): the runtime takes the profile the console is in
+ * at boot (docked by am's operation mode, else handheld or a charger profile
+ * by psm's charger type, o2n_mode_profile), and when it changes while the
+ * game runs (a dock change, a charger in or out) it applies what can change
+ * live:
  *   - gpu_skip keys of options whose effects are all live (o2n_option_live);
  *   - fps_limit, for a game whose frame rate the boot does not build into
  *     anything (no present gate, frame steps, scene GPU time or scene_size
@@ -32,15 +34,22 @@
  */
 
 /* Boot, first thing: the console's mode now (from the launcher's applet;
-   it seeds o2n_ipc_real_operation_mode) and out = base with that mode's
-   section (o2n_config_for_mode). Returns the mode (O2N_MODE_*). */
+   it seeds o2n_ipc_real_operation_mode) and its charger (opens psm, which
+   stays open for o2n_modeprof_charger_tick; without psm, handheld and
+   docked only), and out = base with that profile's sections
+   (o2n_config_for_mode). Returns the profile (O2N_MODE_*). */
 uint32_t o2n_modeprof_boot(const O2nConfig *base, O2nConfig *out);
-/* Boot: logs which settings the boot took and the ignored section lines. */
+/* Boot: logs which settings the boot took, the ignored section lines and a
+   psm that did not open. */
 void o2n_modeprof_log_boot(const O2nConfig *base, uint32_t mode);
 /* Boot, before the game: what o2n_modeprof_poll needs (base and boot are
    copied; gi must stay valid while the game runs). */
 void o2n_modeprof_init(const O2nGameInfo *gi, const O2nConfig *base, const O2nConfig *boot,
                        uint32_t mode);
+/* The supervisor, each round: reads psm's charger type, at most once a
+   second (an IPC, so never on the graphics path). A failed read turns the
+   charger profiles off, logged once. */
+void o2n_modeprof_charger_tick(void);
 /* The graphics service thread, at each present: switches the profile when
-   the console's real mode changed. */
+   the console's real mode or its charger changed (two words; no IPC). */
 void o2n_modeprof_poll(void);
