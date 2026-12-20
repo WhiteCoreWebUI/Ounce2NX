@@ -40,8 +40,8 @@
 //! base = 0x100
 //! option = bake:game off Baked lighting: Game's choice (5 sharp cells)
 //! option = bake:3 off Baked lighting: 3 sharp cells
-//! option = bake:2 on Baked lighting: 2 sharp cells
-//! option = bake:1 off Baked lighting: 1 sharp cell
+//! option = bake:2 off Baked lighting: 2 sharp cells
+//! option = bake:1 on Baked lighting: 1 sharp cell
 //! option = bake:0 off Baked lighting: No sharp cells
 //! note = bake:game The game's lighting pools: 773 MiB
 //! note = bake:3 Untested: 252 MiB less; more cells near you use the 1024 level
