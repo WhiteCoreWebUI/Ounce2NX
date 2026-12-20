@@ -1994,13 +1994,16 @@ def mesh_build(opts):
     r = subprocess.run([sys.executable, "-I", MESHBUILD, opts.uam, jp, gd, out] + args,
                        capture_output=True, text=True, env=env)
     for line in r.stdout.splitlines():
-        if line.startswith(("mesh and task shaders built", "FAIL")):
+        if line.startswith(("mesh and task shaders built", "FALLBACK", "FAIL")):
             print("o2n_shbuild: " + line, flush=True)
     if not os.path.isdir(os.path.join(out, "dksh")):
         die("o2n_meshbuild.py made nothing: %s" % (r.stdout + r.stderr).strip()[-500:])
     shutil.rmtree(ind, ignore_errors=True)
-    with open(stamp_path, "w") as f:
-        json.dump(stamp, f, sort_keys=True)
+    # Kept for the next build only when o2n_meshbuild.py built every shader: a rerun tries the
+    # others again instead of keeping a pack without them.
+    if not nonempty(os.path.join(out, "failed.txt")):
+        with open(stamp_path, "w") as f:
+            json.dump(stamp, f, sort_keys=True)
     return out
 
 
