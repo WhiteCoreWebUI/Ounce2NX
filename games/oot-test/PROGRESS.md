@@ -2945,6 +2945,38 @@ the mesh build for the next one only when nothing failed. A tester whose log nam
 missing rebuilds with `o2n_shbuild.py --keys logs/shaders-missing.txt` (its usage). Nothing changes on
 our card.
 
+### zelda/next (no run yet)
+
+**What it is.** One test build that puts the Zelda branches and the runtime-wide fixes from the
+Mario Kart World work together (runtime 94F730101389EC63):
+- The Zelda line: pool windows packing (EVT221), Steady frame rate (fps:steady), far grass shaded as
+  one (EVT223, Far grass: Even) and the water's quad-uniform shadowed-light loop (8 swaps,
+  0e0e0e0e0e0e0015 to 001c).
+- The pool window pin race fix (o2n_win_pin reads the index again on every pin).
+- mkw-main's runtime fixes: the LZ4 packer's pauses go past a thread not started yet, reads that may
+  fault run at the supervisor's priority, the indirect count wait (fence and flush, 250 ms at most;
+  Zelda draws none), spin locks that sleep after 16 yields, the graphics service's supervisor and SD
+  watch, sparse texture layouts and one virtual image range per page kind (Zelda's virtual pools 14
+  and 15 hold the render targets: their depth range becomes one range per depth kind).
+- Card reads ahead of the runtime's own SD writes (pack store pieces of 128 KiB by default, was 512)
+  and the thread census every 30 s, between frames.
+- The mesh build's fallback (tools only) and Volumetric fog Off as two swaps that write zeros
+  (0e0e0e0e0e0e0030/31, read at boot), merged last so it can be dropped.
+
+The Mario Kart World rows and keys (game_cores, runtime_threads, gpu_driver_mib, its gpu_pool_parts,
+Baked lighting, Texture memory) are profile keys; Zelda's game.ini is the same as before, line for
+line. The fix pack is 225-water-fog (EVT223's with the water and fog swaps).
+
+**Questions for a run.** The frame pacing `SD card reads:` lines: reads that began behind a pack
+store write, and how long; the 250 ms frames filled by card reads against runs 224/232/233. One
+census line every 30 s, right after a present, and fewer long frames next to it. Steady frame rate:
+few interval changes. The water: no orange outlines over Zora's River and Lake Hylia. Hyrule Field
+as adult: the far hills one carpet of grass. Fog Off from boot: no haze, steady, in the Forest
+Temple and the Meadow. Any `image range ... for page kind` or `reserved plain, not sparse` lines for pools
+14-17, and the GPU driver memory in the nvdrv lines against EVT221.
+
+**Result.** Not tested yet.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
