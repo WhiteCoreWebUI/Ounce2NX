@@ -490,7 +490,7 @@ static bool vdec_complete(bool log)
     }
     for (uint32_t g = 0; g < g_o2n_vdec_need_one_count && !missing; g++) {
         bool any = false;
-        for (uint32_t k = 0; k < 4 && !any; k++) {
+        for (uint32_t k = 0; k < O2N_VDEC_NEED_ONE_MAX && !any; k++) {
             const char *n = g_o2n_vdec_need_one[g][k];
             any = n[0] && find_sym(n, false);
         }
