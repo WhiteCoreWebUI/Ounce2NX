@@ -2874,7 +2874,12 @@ need; late writes of 64-110 KiB at scattered offsets ran at 3.6-9 MiB/s against 
 2 MiB writes. EVT219 long run (8232 frames, a fight in Hyrule Field at f7000-7983): 0-5 MiB free,
 167 chunks a second came back within 30 s of packing, 64 card reads a second.
 
-**Result.** Not tested yet.
+**Result.** Console, battery (3147 frames, a fight in Hyrule Field): 29.6 frames of 100 ms or
+more per 1000 (EVT219: 26.5 short run, 58.5 long run), 8.6 of 250 ms, 1.9 of 1000 ms. The player
+found fights better. The worst frame, 8770 ms at f2286, was a scene load (texture init 5454 ms,
+636 shader loads, 1241 packed chunks restored, 399 card reads in 932 ms). The store wrote 2 MiB
+in 16 writes of 64 pieces per 5 s; reads behind a store piece 17-39 ms at most. The churn line
+put 63-120 MiB of the working set out of memory around that load, then 13-44 MiB.
 
 ### EVT219 (12-20)
 
