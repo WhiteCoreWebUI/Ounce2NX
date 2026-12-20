@@ -2861,6 +2861,27 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT221 (12-20)
+
+**Change.** Two things:
+- Grass shadows are drawn again, by default. Their pixel shaders (cd609edc78b467d8,
+  2a7c48d595feaaeb) test the blade texture's alpha at the point's sprite coordinate, which they
+  read as generic 5; no mesh output writes it here, so each point passed or failed whole and
+  drew a square. Two shader swaps (custom_shaders/0e0e0e0e0e0e0011 and 0012) read
+  gl_PointCoord instead. With the map left out the grass colour shaders (1019c4564aa0d265,
+  96dbc0392691b437), which scale ambient by 0.25 + 0.75 x its term near the camera, drew the
+  grass far too bright by day (BakedMountain92, fork issue #11). The fix pack on the card is
+  209a-hoist plus the two swaps.
+- `memory_pack_windows = on`: a 2 MiB window block of the texture heap with no live texture is
+  freed 300 presents after its last texture went, and packing takes its memory. Replayed on
+  the long EVT219 run: 30-97 MiB from present 2400 to 3600, then 104-124 MiB; nothing in
+  EVT220's short run.
+
+**Questions for a run.** No squares on the grass, and is it darker by day than with Grass
+shadows off? What does `memory: pool windows packing` give, and how long do restores take?
+
+**Result.** Not tested yet.
+
 ### EVT220 (12-20)
 
 **Change.** The pack store's card file is a log: writes take the slots at a write head, one after
