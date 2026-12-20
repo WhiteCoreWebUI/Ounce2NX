@@ -2861,6 +2861,56 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT222 (12-20)
+
+**Change.** The look of Hyrule Field as adult Link at sunset (EVT221's run, 12-20 14:41 to
+14:57: dark wedge blocks in rows near Link, bands in the middle distance, a dimmer picture).
+What the logs and the game's files say:
+- The run's 16.7 minutes of clips and photos are the 17.3 minutes of its log (uptime 1250 to
+  2289 s). The screen's shadow resolve was 9aa7f545bb5abcae, which reads the grass shadow map,
+  from 1743 s, and d9ea345e8318e542 from 2115 s to the end. d9ea345e writes the grass term as
+  1 and reads no grass map. The photos with the blocks (14:57:41 to 45) are from that part, so
+  the grass shadow map did not draw them.
+- The blocks are the turf cards, which this run drew with Grass: On (test) and Tall grass and
+  ivy: On (test): turf1 3fa631a86435d3e8 + 1019c4564aa0d265 and turf4 edeefae4c37b0257 +
+  96dbc0392691b437, with their depth pre-passes a667b8bba94befa2 + 2392ad4a651bdffa and
+  a934ed1af79131cc + d811b607553e2313. A card is one triangle (UVs 1,0.8 / 0,0.5 / 0.5,0).
+  The pre-pass cuts a tuft shape out of it with a formula, not a texture: a tent across and a
+  ramp up, which makes the wedge. The cards are laid on a grid, so they stand in rows, and far
+  away the rows alias into bands at 640x360. They drew 6,000 to 13,000 pixels a frame for 2 to
+  5 ms each.
+- The adult field's turf (ResTurf HyruleFile_Adult_A and B) is Foliage_Turf_DeathMtTrail_A,
+  the tan-brown layer of the turf texture, at colour scales of 1.0 to 1.2. Kokiri's Default
+  uses the green layer at 1.24 to 1.74. A browner, darker field as adult is the game's.
+- Turf1's colour and pre-pass shaders compute their positions op for op the same, so the
+  equal depth test does not fail through the translation (turf4's could not be proved this
+  way).
+- The texture the grass shadow points test, Foliage_Turf_Alb (64x128, 4 layers, BC3), has alpha
+  255 in every texel of every level of every layer. The turf's ResTexName has MaskRate 0 and
+  Poly2 the whole square. Each point is a whole square in the game too, and EVT221's two
+  swaps change nothing on screen.
+- Where 9aa7f545 runs, it compares a single texel of the grass shadow map from c4[64].x out,
+  0 or 1, and relies on the game's upscaler, which jitters and accumulates frames. The
+  runtime's stand-in does neither.
+
+So the change is a new row, Grass shadow edges (read at boot), Smooth by default. A swap of
+9aa7f545 for custom_shaders/0e0e0e0e0e0e0013 weights the map's four nearest texels
+bilinearly, with the weights of the game's own near filter, from one gather in place of one
+fetch. Game's keeps the one-texel compare. The fix pack is 221-grass plus that one shader.
+
+What darkens the inside of the cards is still open. Three of the turf colour shader's terms
+can do it: the screen's sun term (the resolve's x and y), the volume branch (its extinction
+with the fog grid left unfilled by Volumetric fog: Off), and the per-vertex ambient
+(attribute 1). A draw dump settles it: drawdump.txt holding `on sticks frames 1` in the
+game folder, or Glitch capture in the settings app, then both sticks pressed in where the
+blocks show.
+
+**Questions for a run.** In the same place at sunset as adult: with Grass shadow edges on
+Smooth and on Game's, are the bands far out gone or softer? With Grass: Off and Tall grass and
+ivy: Off, do the blocks go? A draw dump where they show.
+
+**Result.** Not tested yet.
+
 ### EVT221 (12-20)
 
 **Change.** Two things:
