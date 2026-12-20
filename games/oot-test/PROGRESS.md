@@ -2827,6 +2827,19 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### Fix pack 209a-hoist on EVT216 (12-20)
+
+**Change.** The card's fixpack209a with 32 mesh shaders rebuilt with `--hoist` (o2n_hoist.py):
+same registers, spill bytes a thread 17,920 -> 10,400 in all; the grass 3fa631a8 688 -> 112.
+13 of the 45 shaders hoist kept came out worse than the card's with today's toolchain and were
+left as they were (toolchain drift since fixpack209a; look into it before a whole-pack rebuild).
+
+**Result.** On battery, Temple of Time then Hyrule Field, 4163 frames: the grass ran at 6.9-7.5 us
+a workgroup against 8.2-9.1 in EVT216's run (averages 7.13 against 8.47, -16%), about 1.5 ms a
+frame at ~1150 workgroups. No visual change reported. Hitches were dominated by the scene
+arrivals (502 shader loads in 1319 ms with only 66 ms reading; 269 in 1142 ms), so this short run
+does not compare with EVT216's long one on that count.
+
 ### EVT216 (12-20)
 
 **Change.** EVT215's texture blocks plus the first mesh pass: gpu_mesh_cond_ind = alternate
