@@ -24335,16 +24335,21 @@ static uint32_t multi_draw_args(uint64_t *base, uint32_t n, uint32_t stride, uin
 
 /* nvnCommandBufferMultiDraw*IndirectCount: deko3d draws a known number of
    indirect draws only, so the count is read on the CPU: the commands so far
-   are submitted and waited for. A stall; logged once. */
+   are submitted and waited for (at most MDC_WAIT_MS: mdc_wait). A stall;
+   logged once. */
 static void list_split(NvnQueueHost *q);
+static bool mdc_wait(NvnQueueHost *q);
 
 static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
 {
     ONCE("NVN: MultiDraw*IndirectCount: the draw count is read on the CPU (the queue waits for "
-         "the GPU each time)");
+         "the GPU each time, at most 250 ms)");
     ring_submit(q);
-    dkQueueWaitIdle(q->q);
+    const bool idle = mdc_wait(q);
     ring_begin(q);
+    if (!idle) {
+        return; /* the GPU has not written the count: no draws (mdc_wait) */
+    }
     DkCmdBuf cb = q->cb;
     const uint8_t *p = cap_cpu(r->count, 4); /* a whole block or a partial one */
     if (!p) {
@@ -24426,6 +24431,110 @@ typedef struct {
     uint32_t value, mode;
 } EvSeen;
 static EvSeen g_ev_seen[NVN_MAX_QUEUES][2];
+
+/* multi_draw_count's wait for the GPU: at most MDC_WAIT_MS, as the ring's
+   wait for a slice (RING_SPILL_AFTER_MS, EVT149). The queue's GPU may wait
+   for an event a game thread sets, or a list of another queue not sent yet,
+   while that thread waits for this service's mailbox: a wait for good
+   stops the game (the EVT148 deadlock's kind). MKW 1.0.0 run 227 stopped so
+   at present 669: the service waited in dkQueueWaitIdle here for good
+   while five game threads waited for the mailbox (nvnTextureInitialize).
+   Past the bound the draws are left out and the service goes on; later
+   counts on that queue leave theirs out too until the GPU passes the fence
+   that ran late (no second wait on a queue known to be blocked). */
+#define MDC_WAIT_MS 250u
+static DkFence g_mdc_fence[NVN_MAX_QUEUES];
+static bool g_mdc_blocked[NVN_MAX_QUEUES];
+/* In the frame pacing window: waits, ticks in them, the longest; waits
+   past the bound; counts left out at once on a queue still blocked. */
+static uint64_t g_mdc_n, g_mdc_ticks, g_mdc_max, g_mdc_late, g_mdc_still;
+static uint64_t g_mdc_late_all;
+static uint32_t g_mdc_lines;
+static uint8_t wt_event_src(uint64_t gpu);
+static const char *wt_who(uint8_t src, char *buf, size_t size);
+
+/* The queue's GPU has passed the commands sent so far; false (draws left
+   out) past MDC_WAIT_MS or while an earlier wait's fence is still ahead. */
+static bool mdc_wait(NvnQueueHost *q)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi >= NVN_MAX_QUEUES) {
+        dkQueueWaitIdle(q->q);
+        return true;
+    }
+    if (g_mdc_blocked[qi]) {
+        if (dkFenceWait(&g_mdc_fence[qi], 0) != DkResult_Success) {
+            g_mdc_still++;
+            return false;
+        }
+        g_mdc_blocked[qi] = false;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    dkQueueSignalFence(q->q, &g_mdc_fence[qi], true);
+    const bool ok =
+        dkFenceWait(&g_mdc_fence[qi], (int64_t)MDC_WAIT_MS * 1000000) == DkResult_Success;
+    const uint64_t d = armGetSystemTick() - t0;
+    g_mdc_n++;
+    g_mdc_ticks += d;
+    if (d > g_mdc_max) {
+        g_mdc_max = d;
+    }
+    if (ok) {
+        return true;
+    }
+    g_mdc_late++;
+    g_mdc_late_all++;
+    g_mdc_blocked[qi] = true;
+    if (g_mdc_lines < 16 || (g_mdc_late_all & 63) == 0) {
+        g_mdc_lines++;
+        /* Why: a failed channel, or the queue's last event wait not reached
+           by its word (who sets it: the queue that last signalled it, or a
+           game thread). */
+        const EvSeen *v = &g_ev_seen[qi][0];
+        const uint8_t *p = v->gpu ? gpu_cpu_any(v->gpu, 4) : NULL;
+        uint32_t now = 0;
+        if (p) {
+            armDCacheFlush((void *)(uintptr_t)p, 4);
+            memcpy(&now, p, 4);
+        }
+        char who[24], ev[192];
+        if (v->gpu) {
+            snprintf(ev, sizeof(ev),
+                     "its last event wait (record %lu of %lu) is for %u at GPU 0x%lx, last "
+                     "signalled by %s; the word reads %u%s",
+                     (unsigned long)v->rec, (unsigned long)q->records, v->value,
+                     (unsigned long)v->gpu, wt_who(wt_event_src(v->gpu), who, sizeof(who)), now,
+                     !p                                  ? " (no CPU address)"
+                     : (int32_t)(now - v->value) >= 0 ? " (reached)"
+                                                      : " (NOT reached: the GPU waits there)");
+        } else {
+            snprintf(ev, sizeof(ev), "it has made no event wait");
+        }
+        O2N_ERR("NVN: MultiDraw*IndirectCount: queue %u's GPU did not pass the commands before "
+                "it in %u ms (present %lu, %lu such in all; channel %s, an event wait %s); its "
+                "draws are left out and the service goes on; %s",
+                qi + 1, MDC_WAIT_MS, (unsigned long)g_presents_seen,
+                (unsigned long)g_mdc_late_all,
+                dkQueueIsInErrorState(q->q) ? "FAILED" : "not in error",
+                ev_wait_ahead(&g_rings[qi]) ? "may be ahead" : "not ahead", ev);
+    }
+    return false;
+}
+
+/* With each frame pacing summary (frames: the window's). */
+static void mdc_window_log(uint64_t frames)
+{
+    if (!frames || (!g_mdc_n && !g_mdc_still)) {
+        return;
+    }
+    O2N_INFO("NVN: MultiDraw*IndirectCount: %lu waits for the GPU to read a count in these "
+             "frames, %lu ms in all, the longest %lu ms; %lu ran past %u ms and %lu more found "
+             "the queue still blocked (their draws left out)",
+             (unsigned long)g_mdc_n, (unsigned long)(armTicksToNs(g_mdc_ticks) / 1000000ull),
+             (unsigned long)(armTicksToNs(g_mdc_max) / 1000000ull), (unsigned long)g_mdc_late,
+             MDC_WAIT_MS, (unsigned long)g_mdc_still);
+    g_mdc_n = g_mdc_ticks = g_mdc_max = g_mdc_late = g_mdc_still = 0;
+}
 
 /* NVN event signals and waits: GPU semaphores on the event's word. */
 /* Diagnostics: O2N_SD_ROOT "/drawfix.txt" holds a mask (read once, at the
@@ -35370,6 +35479,7 @@ static void fp_window_log(void)
     }
     wt_window_log(n);
     dkq_window_log(n);
+    mdc_window_log(n);
     uint64_t ld = armTicksToNs(g_fp.w.ld) / n / 100000ull;
     uint64_t ldr = armTicksToNs(g_fp.w.ld_read) / n / 100000ull;
     uint64_t bk = armTicksToNs(g_fp.w.blk) / n / 100000ull;
