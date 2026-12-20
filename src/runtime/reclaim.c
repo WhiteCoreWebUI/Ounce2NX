@@ -94,6 +94,10 @@ extern uint64_t g_o2n_unpin_count; /* commit_asm.s: pinned threads let go at the
 #define RECLAIM_HURRY_PRIORITY 27
 #define RECLAIM_HURRY_CORE 1
 #define RECLAIM_HURRY_CORES 0x6
+/* A read of the game's memory that may fault, from a thread lowered for one
+   of those (o2n_reclaim_read_up): the supervisor's own priority (boot.c
+   SUPERVISOR_PRIORITY), above every game thread. */
+#define RECLAIM_READ_PRIORITY 24
 #define RECLAIM_MAX_RUNS 16384
 /* A prescan reads at most this many chunks (1 GiB at 64 KiB); the next one
    goes on from there. */
@@ -336,7 +340,8 @@ static bool g_block_readable;
    user exception slot, which a game thread waiting for memory after a
    failed map holds for up to 2 s (commit_asm.s) while it waits for this
    very pass. The reads still go through o2n_safe_all_zero for a page locked
-   after the query. */
+   after the query (an IPC request's buffer), at the supervisor's own priority
+   (scan_chunk, o2n_reclaim_read_up). */
 static int scan_all_zero(const void *p, size_t n)
 {
     uint64_t a = (uint64_t)(uintptr_t)p;
@@ -375,8 +380,10 @@ static bool scan_chunk(void *ctx, uint64_t addr)
         return true;
     }
     g_scan.chunks++;
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
     int32_t z = o2n_commit_zero_runs(&g_o2n_commit, addr, RECLAIM_MIN_PAGES, scan_all_zero,
                                      add_run, NULL);
+    o2n_reclaim_read_down(up);
     if (z > 0) {
         g_scan.zero_pages += (uint64_t)z;
     }
@@ -497,13 +504,13 @@ static bool in_spans(uint64_t addr, uint64_t size)
 /* 1 if the chunk reads all zero, 0 if not, -1 if a page could not be read. */
 static int own_chunk_zero(uint64_t addr)
 {
-    for (uint64_t off = 0; off < OWN_CHUNK; off += OWN_PAGE) {
-        int z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
-        if (z != 1) {
-            return z;
-        }
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
+    int z = 1;
+    for (uint64_t off = 0; off < OWN_CHUNK && z == 1; off += OWN_PAGE) {
+        z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
     }
-    return 1;
+    o2n_reclaim_read_down(up);
+    return z;
 }
 
 /* With own-memory reclaims: consecutive all-zero chunks become runs of at most
@@ -1455,6 +1462,26 @@ typedef struct {
    once the run watchdog gave it its own priority back (boot.c) because it
    got no CPU there: later passes keep its priority. */
 volatile uint32_t g_o2n_reclaim_low;
+
+int o2n_reclaim_read_up(void)
+{
+    s32 was;
+    if (R_FAILED(svcGetThreadPriority(&was, CUR_THREAD_HANDLE)) ||
+        was <= RECLAIM_HURRY_PRIORITY ||
+        R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_READ_PRIORITY))) {
+        return -1;
+    }
+    return was;
+}
+
+void o2n_reclaim_read_down(int was)
+{
+    /* Not lowered again once the run watchdog gave the supervisor its
+       priority back meanwhile (2 stays). */
+    if (was >= 0 && __atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) != 2) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)was);
+    }
+}
 
 static void low_enter(LowPrio *l)
 {

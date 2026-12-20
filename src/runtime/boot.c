@@ -1122,6 +1122,28 @@ static void sw_where(void)
     o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
 }
 
+/* A supervisor below the game's threads (a reclaim pass or a packing stage
+   reads there) gets its own priority back, as the run watchdog does for a
+   pass: a thread that holds what it waits for (the user exception slot, a
+   lock) inherits that priority, where a busy game thread may have left it no
+   CPU (run 233). Later passes keep it; a packing stage lowers it again only
+   for its next reads. */
+static void sw_raise(void)
+{
+    const Handle h = envGetMainThreadHandle();
+    s32 prio = -1;
+    if (R_FAILED(svcGetThreadPriority(&prio, h)) || prio <= SUPERVISOR_PRIORITY) {
+        return;
+    }
+    uint32_t low = 1;
+    __atomic_compare_exchange_n(&g_o2n_reclaim_low, &low, 2, false, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+    const Result rc = svcSetThreadPriority(h, SUPERVISOR_PRIORITY);
+    O2N_ERR("watchdog:   the supervisor was at priority %d, below the game's threads: back to "
+            "%d (0x%x)",
+            (int)prio, SUPERVISOR_PRIORITY, rc);
+}
+
 /* One small file on the runtime's sdmc session, then its outcome. */
 static void sw_probe(u64 now)
 {
@@ -1218,6 +1240,7 @@ void o2n_sup_watch_tick(void)
     if (g_sw.told == 1) {
         sw_where();
     }
+    sw_raise();
     O2nCardQ *q = &g_o2n_cardq;
     if (!__atomic_load_n(&q->writing, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&q->file_writing, __ATOMIC_ACQUIRE) && !sw_reads_still(now)) {
