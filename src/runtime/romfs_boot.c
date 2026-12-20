@@ -13,6 +13,7 @@
 #include "o2n/dlc.h"
 #include "o2n/gfx.h"
 #include "o2n/ipc.h"
+#include "o2n/loader.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
 #include "o2n/romfs_io.h"
@@ -920,8 +921,8 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide, b
         }
     }
     if (o2n_romfs_build(w.e, w.n, &g_img, err, sizeof(err)) != 0) {
-        O2N_ERR("romfs: %s (%u entries; runtime heap %lu KiB in use of 80 MiB); not served%s", err,
-                w.n, heap_kib(),
+        O2N_ERR("romfs: %s (%u entries; runtime heap %lu KiB in use of %lu MiB); not served%s",
+                err, w.n, heap_kib(), (unsigned long)(o2n_launcher_heap() >> 20),
                 packed && ix.version == 1 ? " (an index of format 2 needs no build: "
                                             "scripts/sdftp.py push-romfs sends it, the parts stay)"
                                           : "");

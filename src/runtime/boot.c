@@ -1905,6 +1905,26 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_modeprof_log_boot(base_cfg, boot_mode);
     o2n_logfile_pump();
 
+    /* The GPU driver's transfer memory (gpu_driver_mib), before anything
+       is past the launcher heap: the heap grows by what it takes beyond
+       the default, so the runtime keeps the rest it had. */
+    if (gi->gpu_driver_mib != O2N_GPU_DRIVER_MIB_DEFAULT) {
+        uint64_t more = o2n_gfx_set_driver_memory(gi->gpu_driver_mib);
+        uint32_t grc = more ? o2n_launcher_heap_grow(more) : 0;
+        if (grc) {
+            O2N_ERR("%s: gpu_driver_mib %u: the runtime heap could not grow by %lu MiB (0x%x); "
+                    "the GPU driver gets the default %u MiB",
+                    O2N_GAME_INFO_NAME, gi->gpu_driver_mib, (unsigned long)(more >> 20), grc,
+                    O2N_GPU_DRIVER_MIB_DEFAULT);
+            o2n_gfx_set_driver_memory(O2N_GPU_DRIVER_MIB_DEFAULT);
+        } else {
+            O2N_INFO("%s: gpu_driver_mib %u: the GPU driver's transfer memory; runtime heap %lu "
+                     "MiB",
+                     O2N_GAME_INFO_NAME, gi->gpu_driver_mib,
+                     (unsigned long)(o2n_launcher_heap() >> 20));
+        }
+    }
+
     /* 1. Self-test. */
     if (o2n_selftest(err, errsz) != 0) {
         o2n_summary_write("Self-test failed; see last.log.");
@@ -3491,6 +3511,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "is made, at most half the time (gpu_map_first)");
     }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
+    /* runtime_threads = lean: room for a game that needs nearly all of an
+       application's 96 threads (the fault helpers: o2n_pin_start). */
+    o2n_nvn_set_prefetch_thread(!gi->lean_threads);
+    o2n_vpx_set_threads(gi->lean_threads ? 1 : 3);
+    if (gi->lean_threads) {
+        O2N_INFO("%s: runtime_threads lean: one critical-section fault helper, libvpx on the "
+                 "decoder's worker alone, no shader prefetch thread",
+                 O2N_GAME_INFO_NAME);
+    }
     o2n_nvn_set_code_ahead(gi->shader_code_ahead, gi->shader_code_small);
     o2n_nvn_set_queue_scratch(gi->queue_scratch_kib);
     if (!gi->shader_code_ahead) {
@@ -3789,12 +3818,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     hid[1].end = hid[1].start + g_b.lay.patch_size;
     o2n_strlcpy(hid[2].name, "o2n-heap", sizeof(hid[2].name));
     hid[2].start = o2n_heap_base();
-    hid[2].end = hid[2].start + O2N_LAUNCHER_HEAP + g_b.extra;
+    hid[2].end = hid[2].start + o2n_launcher_heap() + g_b.extra;
     g_o2n_gate.hidden_count = 3;
     g_o2n_gate.cave_start = g_b.cave;
     g_o2n_gate.cave_end = g_b.cave + g_b.cave_size;
     g_o2n_gate.heap_base = o2n_heap_base();
-    g_o2n_gate.heap_reserve = O2N_LAUNCHER_HEAP + g_b.extra;
+    g_o2n_gate.heap_reserve = o2n_launcher_heap() + g_b.extra;
     g_o2n_gate.own_bytes = g_b.record ? O2N_VIDEO_CAPTURE_BYTES : 0;
     g_o2n_gate.svc_trace = cfg->svc_trace;
     g_o2n_gate.ipc_trace = cfg->ipc_trace;
@@ -3969,7 +3998,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             o2n_reclaim_own();
             /* Before the helpers start: it tests the fork's paths. */
             o2n_pack_selftest(build);
-            if (!ours_mem && o2n_pin_start()) {
+            if (!ours_mem && o2n_pin_start(gi->lean_threads)) {
                 __atomic_store_n(&g_o2n_pin_helpers, 1, __ATOMIC_RELEASE);
             }
             /* Only with the heap as aliases: its takes all go through

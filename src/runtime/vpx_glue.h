@@ -14,11 +14,10 @@
 
 #include "vpx/vpx_decoder.h"
 
-/* 1: no libvpx thread beside the decoder worker. Mario Kart World uses
-   nearly all of the 96 threads a Switch 1 application may have by its
-   first menus, and the threads libvpx starts at a movie count among them
-   (kbdfh98uv/Ounce2NX-MKW PR #1). */
-#define O2N_VPX_THREADS 1
+#define O2N_VPX_THREADS 3
+/* The threads each libvpx decoder gets: O2N_VPX_THREADS, or 1 with
+   game.ini runtime_threads = lean (o2n_vpx_set_threads, o2n/vdec.h). */
+extern int g_o2n_vpx_threads;
 #define O2N_VPX_FB_MAX 24
 
 typedef struct {

@@ -219,7 +219,7 @@ uint32_t o2n_pinned_fault(const uint8_t *frame, uint32_t esr)
 
 extern uint64_t g_o2n_zstack_top; /* zram.c: the entry's stack for C calls */
 
-bool o2n_pin_start(void)
+bool o2n_pin_start(bool one)
 {
     /* The entry calls o2n_pinned_fault on the runtime's stack, which the
        aliased heap and RAM compression set up; without either, one here. */
@@ -234,24 +234,34 @@ bool o2n_pin_start(void)
     }
     /* At the SDK's highest priority, so that a request is taken within a
        poll. The kernel runs no other thread of the process on the core of a
-       pinned thread, so the helper may run on any of the four cores
-       (ideal core 3): the scheduler moves it off a core a pinned thread
-       holds. One thread, not one per core: Mario Kart World needs nearly
-       all of the 96 threads a Switch 1 application may have, and one
-       request is served at a time anyway (g_req). */
-    for (int k = 0; k < O2N_PIN_HELPERS; k++) {
-        Result rc = threadCreate(&g_helpers[k], helper_main, NULL, NULL, 0x2000, 0x1c, 3);
-        if (R_SUCCEEDED(rc)) {
+       pinned thread, and two game threads may be pinned at once (on cores 0
+       to 2, where the gate folds game threads): one helper on core 3 too,
+       which no game thread shares. */
+    static const int k_cores[O2N_PIN_HELPERS] = {0, 1, 3};
+    static const char *const k_names[O2N_PIN_HELPERS] = {"fault helper core 0",
+                                                         "fault helper core 1",
+                                                         "fault helper core 3"};
+    /* runtime_threads = lean: one helper on any of the four cores (ideal
+       core 3), which the scheduler moves off a core a pinned thread holds.
+       One request is served at a time anyway (g_req), and Mario Kart World
+       needs nearly all of the 96 threads a Switch 1 application may have. */
+    const int helpers = one ? 1 : O2N_PIN_HELPERS;
+    for (int k = 0; k < helpers; k++) {
+        const int core = one ? 3 : k_cores[k];
+        Result rc = threadCreate(&g_helpers[k], helper_main, NULL, NULL, 0x2000, 0x1c, core);
+        if (R_SUCCEEDED(rc) && one) {
             Result mrc = svcSetThreadCoreMask(g_helpers[k].handle, 3, 0xf);
             if (R_FAILED(mrc)) {
                 O2N_INFO("lazy memory: fault helper core mask 0xf: 0x%x; it stays on core 3",
                          mrc);
             }
+        }
+        if (R_SUCCEEDED(rc)) {
             rc = threadStart(&g_helpers[k]);
         }
         if (R_SUCCEEDED(rc)) {
-            /* Its 2 ms polls show in the frame pacing CPU line. */
-            o2n_gate_note_own_thread("fault helper", g_helpers[k].handle);
+            /* Their 2 ms polls show in the frame pacing CPU line. */
+            o2n_gate_note_own_thread(one ? "fault helper" : k_names[k], g_helpers[k].handle);
         }
         if (R_FAILED(rc)) {
             O2N_ERR("lazy memory: critical-section fault helper %d: 0x%x; such faults end the "
@@ -261,8 +271,14 @@ bool o2n_pin_start(void)
         }
     }
     __atomic_store_n(&g_on, true, __ATOMIC_RELEASE);
-    O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper thread (any core, "
-             "ideal 3, polled every %llu ms)",
-             O2N_PIN_HELPERS, O2N_PIN_POLL_NS / 1000000ull);
+    if (one) {
+        O2N_INFO("lazy memory: faults inside SDK critical sections go to 1 helper thread (any "
+                 "core, ideal 3, polled every %llu ms; runtime_threads lean)",
+                 O2N_PIN_POLL_NS / 1000000ull);
+    } else {
+        O2N_INFO("lazy memory: faults inside SDK critical sections go to %d helper threads "
+                 "(cores 0, 1 and 3, polled every %llu ms)",
+                 O2N_PIN_HELPERS, O2N_PIN_POLL_NS / 1000000ull);
+    }
     return true;
 }

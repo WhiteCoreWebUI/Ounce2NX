@@ -17,25 +17,27 @@
  * called through o2n_heap_map_tramp): the pinned thread spins without SVCs
  * until a helper has mapped the chunk (or brought a compressed one back, or
  * shown one on probation again), then returns from the exception, which a
- * pinned thread may. The helper (any core) polls for work every
- * O2N_PIN_POLL_NS. The pinned thread waits up to 3 s, holding the
- * exception entry meanwhile, then takes the crash path; a fault the helpers
- * cannot handle (outside the lazy heap, or the map failed) is logged by a
- * helper first, since the crash path's own SVCs are refused to a pinned
- * thread. A map that must wait for memory usually ends there: the
- * supervisor's reclaim pass may be starved by the pinned thread or blocked
- * pausing it.
+ * pinned thread may. The helpers (cores 0, 1 and 3; with runtime_threads =
+ * lean one, on any core) poll for work every O2N_PIN_POLL_NS. The pinned
+ * thread waits up to 3 s, holding the exception entry meanwhile, then
+ * takes the crash path; a fault the helpers cannot handle (outside the lazy
+ * heap, or the map failed) is logged by a helper first, since the crash
+ * path's own SVCs are refused to a pinned thread. A map that must wait for
+ * memory usually ends there: the supervisor's reclaim pass may be starved by
+ * the pinned thread or blocked pausing it.
  */
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #define O2N_PIN_POLL_NS 2000000ull
-#define O2N_PIN_HELPERS 1
+#define O2N_PIN_HELPERS 3
 
-/* Launcher thread, after lazy memory is up: starts the helper (any core). Returns false (logged) if it cannot; such faults then end the
-   process. */
-bool o2n_pin_start(void);
+/* Launcher thread, after lazy memory is up: starts the helpers (cores 0, 1
+   and 3), or with one a single helper on any core (game.ini
+   runtime_threads = lean). Returns false (logged) if it cannot; such faults
+   then end the process. */
+bool o2n_pin_start(bool one);
 
 /* Exception entry (no SVC): the kernel's frame and esr of a data abort
    taken with the disable counter set. 0: resume (the chunk is mapped, or

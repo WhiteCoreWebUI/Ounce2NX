@@ -2048,7 +2048,7 @@ static bool pf_heap_room(uint32_t size)
         return true;
     }
     struct mallinfo mi = mallinfo();
-    return (uint64_t)mi.uordblks + size + PF_HEAP_SPARE <= O2N_LAUNCHER_HEAP;
+    return (uint64_t)mi.uordblks + size + PF_HEAP_SPARE <= o2n_launcher_heap();
 }
 #define PF_STACK 0x4000
 #define PF_PRIO 0x24
@@ -2071,6 +2071,7 @@ typedef struct {
 static struct {
     Thread t;
     bool up, failed;
+    bool off; /* runtime_threads = lean: no thread, a shader is read when first drawn */
     Mutex lock;
     CondVar work, done;
     PfEnt e[PF_ENTS_MAX];
@@ -2314,7 +2315,8 @@ static void pf_request(uint64_t key)
     PackPart *part = NULL;
     uint64_t game_key = key;
     key = swap_key(key); /* the module that is read */
-    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) || !pack_find(key, &part)) {
+    if (g_pf.failed || g_pf.off || !warm_has(game_key) || sh_kept(game_key) ||
+        !pack_find(key, &part)) {
         return;
     }
     if (!g_pf.up && !pf_start()) {
@@ -4165,6 +4167,11 @@ void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib)
    (gpu_commit). */
 #define GPU_MAP_WAIT_EARLY 20u
 #define GPU_MAP_WAIT_KEEP (4ull << 20)
+
+void o2n_nvn_set_prefetch_thread(bool on)
+{
+    g_pf.off = !on;
+}
 
 void o2n_nvn_set_shader_prefetch(uint32_t mib)
 {

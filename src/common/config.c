@@ -1481,6 +1481,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
     gi->perf_profile = o2n_perf_profiles[0].id;
     gi->game_cores = 3;
+    gi->gpu_driver_mib = O2N_GPU_DRIVER_MIB_DEFAULT;
     gi->lazy_alias = true;
     gi->zram_pools = true;
     gi->map_headroom_mib = 128;
@@ -1643,6 +1644,21 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "game_cores") == 0) {
             if (parse_u64(val, &u) && (u == 3 || u == 6)) {
                 gi->game_cores = (uint8_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "runtime_threads") == 0) {
+            static const char *const k_threads[] = {"full", "lean"};
+            int lean = lookup(val, k_threads, 2);
+            if (lean >= 0) {
+                gi->lean_threads = lean == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_driver_mib") == 0) {
+            if (parse_u64(val, &u) && u >= O2N_GPU_DRIVER_MIB_DEFAULT &&
+                u <= O2N_GPU_DRIVER_MIB_MAX) {
+                gi->gpu_driver_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

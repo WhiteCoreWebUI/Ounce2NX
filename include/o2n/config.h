@@ -358,6 +358,10 @@ int o2n_perf_profile_index(uint32_t id);
 #define O2N_LAZY_HEAP_MIB_MAX 30720u
 #define O2N_LAZY_CHUNK_KIB_DEFAULT 64u
 
+/* gpu_driver_mib: the GPU driver's transfer memory, MiB (gfx_service.c). */
+#define O2N_GPU_DRIVER_MIB_DEFAULT 24u
+#define O2N_GPU_DRIVER_MIB_MAX 128u
+
 /* A named option set from game.ini:
      option = <name> on|off <label>
    <name>: letters, digits and '_', at most O2N_OPTION_NAME_MAX - 1 bytes;
@@ -577,6 +581,18 @@ typedef struct {
        (GetInfo CoreMask). 6: the Switch 2's, folded onto the Switch 1's
        three; a game that keys its job workers by core needs all six. */
     uint8_t game_cores;
+    /* runtime_threads = full | lean (default full). lean leaves more of an
+       application's 96 threads to a game that needs nearly all of them
+       (Mario Kart World): one critical-section fault helper on any core
+       instead of three (o2n/pinfault.h), libvpx decoding on the decoder's
+       worker alone (vpx_glue.h), and no shader prefetch thread (a shader
+       is read when first drawn). A bad value sets mem_bad_line. */
+    bool lean_threads;
+    /* gpu_driver_mib = 24..128 (default 24): the GPU driver's transfer
+       memory (gfx_service.c O2N_NV_TRANSFERMEM). Above 24 the runtime heap
+       (O2N_LAUNCHER_HEAP) grows by the difference, so the runtime keeps
+       what it had. A bad value sets mem_bad_line. */
+    uint32_t gpu_driver_mib;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */
     bool lazy_alias;

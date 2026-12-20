@@ -2843,12 +2843,13 @@ void o2n_heap_text(char *buf, size_t cap, bool largest)
 {
     struct mallinfo mi = mallinfo();
     uint64_t arena = (uint64_t)mi.arena, inside = (uint64_t)mi.fordblks;
+    const uint64_t heap = o2n_launcher_heap();
     int n = snprintf(buf, cap, "%lu of %lu KiB taken, %lu in use, %lu free in it",
-                     (unsigned long)(arena >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 10),
+                     (unsigned long)(arena >> 10), (unsigned long)(heap >> 10),
                      (unsigned long)((uint64_t)mi.uordblks >> 10),
                      (unsigned long)(inside >> 10));
     if (largest && n > 0 && (size_t)n < cap) {
-        uint64_t left = arena < O2N_LAUNCHER_HEAP ? O2N_LAUNCHER_HEAP - arena : 0;
+        uint64_t left = arena < heap ? heap - arena : 0;
         snprintf(buf + n, cap - (size_t)n, ", largest block %lu KiB",
                  (unsigned long)(largest_block(left + inside + (64u << 10)) >> 10));
     }
@@ -2879,7 +2880,7 @@ void o2n_reclaim_log_status(bool final)
     if (g_heap_most > g_heap_logged || final) {
         g_heap_logged = g_heap_most;
         O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB)",
-                 (unsigned long)(g_heap_most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20));
+                 (unsigned long)(g_heap_most >> 10), (unsigned long)(o2n_launcher_heap() >> 20));
     }
     if (!g_ready || !g_stat.passes) {
         return;
