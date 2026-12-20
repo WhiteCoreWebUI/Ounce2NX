@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/boot.h"
 #include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/packcard.h"
@@ -177,6 +178,12 @@ uint64_t o2n_packcard_start(void)
              "pages are written there while the game plays and unmapped when memory is short",
              path, mib, made ? "made" : "opened", ms,
              !own ? "the runtime's" : two ? "its own, one more for reads" : "its own");
+    /* The log's writes go on the store's write session too: the supervisor
+       writes both, and neither then holds a session the shader pack's or the
+       RomFS's reads wait for. */
+    if (own) {
+        (void)o2n_logfile_move(&g_fs);
+    }
     return (uint64_t)mib << 20;
 }
 
@@ -241,9 +248,11 @@ uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size)
         __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
         rc = fsFileWrite(&g_file, (s64)(off + done), (const u8 *)from + done, n,
                          FsWriteOption_None);
+        const u64 t1 = armGetSystemTick();
+        __atomic_store_n(&q->store_end, t1, __ATOMIC_RELAXED);
         __atomic_store_n(&q->writing, 0u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&q->pieces, 1u, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&q->piece_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->piece_ticks, t1 - t0, __ATOMIC_RELAXED);
         done += n;
     }
     fsSetPriority(FsPriority_Normal);

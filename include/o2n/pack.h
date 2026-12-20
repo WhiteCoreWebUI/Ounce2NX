@@ -216,6 +216,18 @@ typedef struct {
     uint64_t packs, young_backs;
 } O2nPackFrameTotals;
 void o2n_pack_frame_totals(O2nPackFrameTotals *t);
+/* The store's file on the card so far (memory_pack_card), for the SD status
+   line: bytes written (of them ahead of need: not with memory short), writes,
+   their ticks, the longest; bytes read back,
+   reads; bytes of packed chunks freed while their page was in memory only, in
+   memory with a copy on the card (a write never needed for them), on the card
+   only; pages written that gave their copy up and took blobs again. No lock:
+   a count for the log. */
+typedef struct {
+    uint64_t wrote, wrote_ahead, writes, write_ticks, write_max, read_bytes, reads, read_ticks;
+    uint64_t freed_ram, freed_both, freed_card, reopened;
+} O2nPackCardStats;
+void o2n_pack_card_stats(O2nPackCardStats *t);
 uint64_t o2n_pack_take_card_read_max(void);
 /* The crash log: what packing did to the chunk at addr (nothing outside the
    packable spaces). Safe in the exception handler: takes no lock. */

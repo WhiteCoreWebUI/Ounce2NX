@@ -77,6 +77,7 @@ int main(int argc, char **argv)
     CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
     CHECK(gi->memory_pack_card_piece_kib == 512 && gi->shader_code_ahead == 2 &&
           gi->shader_code_small && !gi->queue_scratch_kib && !gi->mem_bad_line);
+    CHECK(gi->log_write_ms == 2000 && gi->log_sync_ms == 5000 && !gi->log_bad_line);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
     free(gi);
 
@@ -175,6 +176,16 @@ int main(int argc, char **argv)
     gi = load(dir, "shader_code_small = on\n"
                    "shader_code_small = smaller\n"); /* line 2 */
     CHECK(gi->shader_code_small && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "log_write_ms = 0\n"
+                   "log_sync_ms = 120000\n");
+    CHECK(!gi->log_write_ms && gi->log_sync_ms == 120000 && !gi->log_bad_line);
+    free(gi);
+    gi = load(dir, "log_write_ms = 30000\n"
+                   "log_sync_ms = 0\n"
+                   "log_write_ms = 30001\n" /* line 3: over the limit */
+                   "log_sync_ms = soon\n");
+    CHECK(gi->log_write_ms == 30000 && !gi->log_sync_ms && gi->log_bad_line == 3);
     free(gi);
     gi = load(dir, "memory_pack_card_piece_kib = 0\n");
     CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);

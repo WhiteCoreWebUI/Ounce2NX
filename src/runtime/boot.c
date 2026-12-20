@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "o2n/arena.h"
+#include "o2n/cardq.h"
 #include "o2n/modeplan.h"
 #include "o2n/modeprof.h"
 #include "o2n/commit.h"
@@ -36,6 +37,7 @@
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/log.h"
+#include "o2n/logflush.h"
 #include "o2n/movie.h"
 #include "o2n/vdec.h"
 #include "o2n/npdm.h"
@@ -1070,6 +1072,102 @@ static void sup_census(void)
     o2n_nvn_clocks_log();
 }
 
+/* The SD card's traffic, every status round with some (STATUS_EVERY_NS): what
+   the runtime wrote in the window (the log, the shader lists, the pack store)
+   and how long the card's reads took by what they began near (o2n/cardq.h);
+   the run's totals every 30 s and at the end. A run then shows what the card
+   was asked to write, and whether its slow reads follow the writes. */
+static void sd_status(bool final)
+{
+    static O2nLogFileStats lw;
+    static O2nPackCardStats pw;
+    static uint64_t list_bytes0, list_writes0, list_ticks0, pieces0, piece_ticks0;
+    static uint64_t reads0[O2N_CARDQ_NEARS], ticks0[O2N_CARDQ_NEARS];
+    static u64 t_last;
+    static uint32_t rounds;
+    O2nCardQ *q = &g_o2n_cardq;
+    O2nLogFileStats l;
+    O2nPackCardStats p;
+    uint64_t list_bytes, list_writes, list_ticks;
+    o2n_logfile_stats(&l);
+    o2n_pack_card_stats(&p);
+    o2n_nvn_lists_stats(&list_bytes, &list_writes, &list_ticks);
+    const uint64_t pieces = __atomic_load_n(&q->pieces, __ATOMIC_RELAXED);
+    const uint64_t piece_ticks = __atomic_load_n(&q->piece_ticks, __ATOMIC_RELAXED);
+    uint64_t reads[O2N_CARDQ_NEARS], ticks[O2N_CARDQ_NEARS], most[O2N_CARDQ_NEARS];
+    uint64_t nreads = 0, nticks = 0;
+    for (uint32_t c = 0; c < O2N_CARDQ_NEARS; c++) {
+        reads[c] = __atomic_load_n(&q->near_reads[c], __ATOMIC_RELAXED);
+        ticks[c] = __atomic_load_n(&q->near_ticks[c], __ATOMIC_RELAXED);
+        most[c] = __atomic_exchange_n(&q->near_max[c], 0, __ATOMIC_RELAXED);
+        nreads += reads[c] - reads0[c];
+        nticks += ticks[c] - ticks0[c];
+    }
+    const u64 now = armGetSystemTick();
+#define SD_MS(t) ((unsigned long)(armTicksToNs(t) / 1000000ull))
+    if (nreads || l.writes != lw.writes || l.syncs != lw.syncs || p.writes != pw.writes ||
+        list_writes != list_writes0) {
+        O2N_INFO_LONG(
+            "SD card: in %lu ms the log wrote %lu KiB in %lu writes and %lu fsyncs (%lu ms, %lu ms "
+            "of them in the fsyncs), the shader lists %lu KiB in %lu writes (%lu ms), the pack "
+            "store %lu KiB in %lu writes of %lu pieces (%lu ms); %lu reads took %lu ms; the "
+            "longest read behind a store piece %lu ms (%lu reads), behind a log or list write "
+            "%lu ms (%lu), in the second after a store piece %lu ms (%lu), in the second after a "
+            "log or list write %lu ms (%lu), with no write near %lu ms (%lu)",
+            t_last ? SD_MS(now - t_last) : 0ul, (unsigned long)((l.bytes - lw.bytes) >> 10),
+            (unsigned long)(l.writes - lw.writes), (unsigned long)(l.syncs - lw.syncs),
+            SD_MS(l.write_ticks - lw.write_ticks + l.sync_ticks - lw.sync_ticks),
+            SD_MS(l.sync_ticks - lw.sync_ticks),
+            (unsigned long)((list_bytes - list_bytes0) >> 10),
+            (unsigned long)(list_writes - list_writes0), SD_MS(list_ticks - list_ticks0),
+            (unsigned long)((p.wrote - pw.wrote) >> 10), (unsigned long)(p.writes - pw.writes),
+            (unsigned long)(pieces - pieces0), SD_MS(piece_ticks - piece_ticks0),
+            (unsigned long)nreads, SD_MS(nticks), SD_MS(most[O2N_CARDQ_NEAR_STORE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_STORE] - reads0[O2N_CARDQ_NEAR_STORE]),
+            SD_MS(most[O2N_CARDQ_NEAR_FILE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_FILE] - reads0[O2N_CARDQ_NEAR_FILE]),
+            SD_MS(most[O2N_CARDQ_NEAR_AFTER_STORE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_AFTER_STORE] -
+                            reads0[O2N_CARDQ_NEAR_AFTER_STORE]),
+            SD_MS(most[O2N_CARDQ_NEAR_AFTER_FILE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_AFTER_FILE] - reads0[O2N_CARDQ_NEAR_AFTER_FILE]),
+            SD_MS(most[O2N_CARDQ_NEAR_CLEAR]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_CLEAR] - reads0[O2N_CARDQ_NEAR_CLEAR]));
+    }
+    if (final || ++rounds % 6 == 0) {
+        O2N_INFO_LONG(
+            "SD card since the start: the log %lu KiB in %lu writes (%lu ms, the longest %lu ms) "
+            "and %lu fsyncs (%lu ms, the longest %lu ms), %lu of those rounds written at once "
+            "(a stop, a crash, HOME, a watchdog), %lu writes failed; the shader lists %lu KiB in "
+            "%lu writes (%lu ms); the pack store %lu MiB in %lu writes (%lu ms, the longest %lu "
+            "ms; %lu MiB of it ahead of need, the rest with memory short), %lu MiB read back in %lu reads (%lu ms); of the packed bytes freed since the "
+            "start %lu MiB were on the card only, %lu MiB had a copy there never read (their page "
+            "was still in memory), %lu MiB were in memory only; %lu store pages written gave "
+            "their copy up and took chunks again",
+            (unsigned long)(l.bytes >> 10), (unsigned long)l.writes, SD_MS(l.write_ticks),
+            SD_MS(l.write_max), (unsigned long)l.syncs, SD_MS(l.sync_ticks), SD_MS(l.sync_max),
+            (unsigned long)l.forced, (unsigned long)l.failed, (unsigned long)(list_bytes >> 10),
+            (unsigned long)list_writes, SD_MS(list_ticks), (unsigned long)(p.wrote >> 20),
+            (unsigned long)p.writes, SD_MS(p.write_ticks), SD_MS(p.write_max),
+            (unsigned long)(p.wrote_ahead >> 20), (unsigned long)(p.read_bytes >> 20), (unsigned long)p.reads, SD_MS(p.read_ticks),
+            (unsigned long)(p.freed_card >> 20), (unsigned long)(p.freed_both >> 20),
+            (unsigned long)(p.freed_ram >> 20), (unsigned long)p.reopened);
+    }
+#undef SD_MS
+    lw = l;
+    pw = p;
+    list_bytes0 = list_bytes;
+    list_writes0 = list_writes;
+    list_ticks0 = list_ticks;
+    pieces0 = pieces;
+    piece_ticks0 = piece_ticks;
+    for (uint32_t c = 0; c < O2N_CARDQ_NEARS; c++) {
+        reads0[c] = reads[c];
+        ticks0[c] = ticks[c];
+    }
+    t_last = now;
+}
+
 static void __attribute__((unused)) sup_wd_start(void)
 {
     /* The supervisor's priority: the game's NPDM may refuse a higher one (run
@@ -1368,11 +1466,19 @@ static bool g_no_new_threads;
 #define SUP_LOG_OOM_LINES 2048u
 static uint64_t g_sup_log_put_off;
 
-/* The log, then the shader lists the graphics service thread handed over. */
+/* The log, by its rule (o2n/logflush.h: every log_write_ms, an fsync every
+   log_sync_ms), then the shader lists the graphics service thread handed over:
+   with the log's writes, or before their rings fill. */
 static void sup_log_write(void)
 {
+    o2n_nvn_lists_write(o2n_logfile_tick());
+}
+
+/* Everything written and flushed now (the stop). */
+static void sup_log_flush(void)
+{
     o2n_logfile_pump();
-    o2n_nvn_lists_write();
+    o2n_nvn_lists_write(true);
 }
 
 static bool sup_log_due(void)
@@ -1551,6 +1657,7 @@ static void supervise(Handle game_thread)
                        o2n_nvn_pkg_status(false, o2n_commit_safe_reads() ? o2n_safe_copy : NULL));
             SUP_STATUS("stall check", o2n_stall_tick());
             SUP_STATUS("thread census", sup_census());
+            SUP_STATUS("sd status", sd_status(false));
             /* In case the game's start-up cleared module BSS after boot set
                the flag. */
             if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
@@ -1579,7 +1686,7 @@ static void supervise(Handle game_thread)
     extern void o2n_nvn_gpu_stop_report(bool last);
     for (int k = 0; k < 20; k++) {
         o2n_nvn_gpu_stop_report(k == 19);
-        sup_log_write();
+        sup_log_flush();
         svcSleepThread(100000000ULL);
     }
     o2n_diagfile_finish(3000000000ULL);
@@ -1633,6 +1740,7 @@ static void supervise(Handle game_thread)
     o2n_zram_log_status(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_pkg_status(true, o2n_commit_safe_reads() ? o2n_safe_copy : NULL);
+    sd_status(true);
     o2n_logfile_pump();
 
     char summary[300], mem[64] = "";
@@ -1745,12 +1853,18 @@ static void focus_changed(int focus)
 {
     uint32_t op;
     if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
+        if (focus == 2 || focus == 3) {
+            o2n_logfile_request_sync();
+        }
         return;
     }
     uint32_t rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
     if (rc) {
         O2N_INFO("frame pacing: no summary of the last frames (0x%x)", rc);
     }
+    /* The supervisor's next round writes and flushes the log (o2n/logflush.h):
+       a run that is closed from HOME keeps its last lines. */
+    o2n_logfile_request_sync();
 }
 
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
@@ -2181,6 +2295,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_pack_steady_bad_line) {
         FAIL("%s line %u: memory_pack_steady must be MiB, 0 to 1024", O2N_GAME_INFO_NAME,
              gi->memory_pack_steady_bad_line);
+    }
+    if (gi->log_bad_line) {
+        FAIL("%s line %u: log_write_ms must be ms, 0 to %u, log_sync_ms ms, 0 to %u",
+             O2N_GAME_INFO_NAME, gi->log_bad_line, O2N_LOG_WRITE_MAX_MS, O2N_LOG_SYNC_MAX_MS);
+    }
+    o2n_logfile_set_rule(gi->log_write_ms, gi->log_sync_ms);
+    if (gi->log_write_ms) {
+        O2N_INFO("log file: written every %u ms or with %u KiB waiting, flushed (fsync) every %u "
+                 "ms; at once at a stop, a crash or HOME (log_write_ms, log_sync_ms)",
+                 gi->log_write_ms, O2N_LOG_HIGH_BYTES >> 10, gi->log_sync_ms);
+    } else {
+        O2N_INFO("log file: written and flushed every supervisor round (log_write_ms 0)");
     }
     if (gi->memory_warp_bad_line) {
         FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "

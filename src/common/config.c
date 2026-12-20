@@ -1,6 +1,7 @@
 #include "o2n/config.h"
 #include "o2n/cardq.h"
 #include "o2n/cubefaces.h"
+#include "o2n/logflush.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/bisect.h"
@@ -1484,6 +1485,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
+    gi->log_write_ms = O2N_LOG_WRITE_MS;
+    gi->log_sync_ms = O2N_LOG_SYNC_MS;
     gi->shader_code_ahead = 2; /* O2N_CODE_AHEAD_ON (o2n/codeblk.h) */
     gi->shader_code_small = true;
     gi->reclaim_urgent_below_mib = 0;
@@ -2256,6 +2259,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->memory_pack_card_piece_kib = (uint32_t)u;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "log_write_ms") == 0 || strcmp(key, "log_sync_ms") == 0) {
+            const bool w = key[4] == 'w';
+            if (parse_u64(val, &u) && u <= (w ? O2N_LOG_WRITE_MAX_MS : O2N_LOG_SYNC_MAX_MS)) {
+                *(w ? &gi->log_write_ms : &gi->log_sync_ms) = (uint32_t)u;
+            } else if (!gi->log_bad_line) {
+                gi->log_bad_line = lineno;
             }
         } else if (strcmp(key, "memory_pack_card_below") == 0) {
             if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 96)) {

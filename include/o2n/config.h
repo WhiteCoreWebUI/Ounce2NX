@@ -1252,6 +1252,14 @@ typedef struct {
        memory. 0: one write, as before. An invalid line sets
        memory_warp_bad_line. */
     uint32_t memory_pack_card_piece_kib;
+    /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
+       (5000): the log's lines gather in memory and go to the card in one write
+       every log_write_ms (at once with 64 KiB waiting), with an fsync every
+       log_sync_ms; a stop, a crash, a watchdog and HOME write and fsync at
+       once (o2n/logflush.h). log_write_ms 0: each supervisor round, with an
+       fsync, as up to EVT218; log_sync_ms 0: an fsync after each write. An
+       invalid line sets log_bad_line; the boot refuses. */
+    uint32_t log_write_ms, log_sync_ms, log_bad_line;
     uint32_t memory_pack_burst;
     uint32_t memory_oom_wait_s;
     uint32_t memory_warp_bad_line;

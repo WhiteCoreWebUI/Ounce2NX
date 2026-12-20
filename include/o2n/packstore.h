@@ -53,6 +53,12 @@ typedef struct {
     uint64_t units; /* taken ones */
     uint32_t spare; /* mapped pages with nothing in them */
     uint32_t keep;  /* that many of them stay mapped */
+    /* Units freed (a chunk back, or discarded) from a page that was in memory
+       only (or being written), in memory with its copy on the card (that copy
+       was never needed for them), on the card only; and pages that gave their
+       copy up to take blobs again (their next write writes them again). For
+       the log: how much of what went to the card was of use. */
+    uint64_t freed_ram, freed_both, freed_card, reopened;
     /* A page of the store: 0 when done. */
     uint32_t (*map)(uint64_t page);
     uint32_t (*unmap)(uint64_t page);
@@ -156,6 +162,10 @@ static inline void o2n_pstore_mark(O2nPackStore *s, uint64_t unit, uint32_t k, b
                 s->at[p] = s->now;
             }
         } else {
+            const uint8_t st = s->mapped[p];
+            s->freed_both += st == O2N_PSTORE_BOTH ? n : 0u;
+            s->freed_card += st == O2N_PSTORE_CARD ? n : 0u;
+            s->freed_ram += st != O2N_PSTORE_BOTH && st != O2N_PSTORE_CARD ? n : 0u;
             s->bits[p][0] &= ~(uint64_t)m;
             s->bits[p][1] &= ~(uint64_t)(m >> 64);
             s->used[p] = (uint8_t)(s->used[p] - n);
@@ -166,6 +176,7 @@ static inline void o2n_pstore_mark(O2nPackStore *s, uint64_t unit, uint32_t k, b
                        s->used[p] + n >= O2N_PSTORE_HALF) {
                 s->mapped[p] = O2N_PSTORE_RAM;
                 s->both--;
+                s->reopened++;
                 if (s->at) {
                     s->at[p] = s->now; /* not written again at once */
                 }

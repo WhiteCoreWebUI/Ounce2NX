@@ -82,7 +82,8 @@ static struct {
     /* memory_pack_card. */
     uint64_t card_writes, card_wrote, card_write_ticks, card_write_max, card_write_failed,
         card_drops, card_dropped, card_drop_failed, card_reads, card_read_bytes, card_read_ticks,
-        card_read_max, card_bad, card_lost, no_room, card_fast_wrote, card_fast_ticks;
+        card_read_max, card_bad, card_lost, no_room, card_fast_wrote, card_fast_ticks,
+        card_ahead_wrote;
     uint64_t raws, raw_now, raw_later; /* chunks that do not compress, kept whole */
     uint32_t card_write_rc, card_read_rc;
 } g_st;
@@ -1045,6 +1046,7 @@ uint64_t o2n_pack_card_write(bool urgent)
     g_card_fails = 0;
     g_st.card_wrote += (uint64_t)n * CHUNK;
     g_st.card_fast_wrote += g_card_hurry ? (uint64_t)n * CHUNK : 0;
+    g_st.card_ahead_wrote += urgent ? 0 : (uint64_t)n * CHUNK;
     g_st.card_fast_ticks += g_card_hurry ? took : 0;
     return (uint64_t)n * CHUNK;
 }
@@ -1923,6 +1925,22 @@ void o2n_pack_frame_totals(O2nPackFrameTotals *t)
     t->svc_restore_ticks = __atomic_load_n(&g_svc_restore_ticks, __ATOMIC_RELAXED);
     t->packs = __atomic_load_n(&g_st.packs, __ATOMIC_RELAXED);
     t->young_backs = __atomic_load_n(&g_young_backs, __ATOMIC_RELAXED);
+}
+
+void o2n_pack_card_stats(O2nPackCardStats *t)
+{
+    t->wrote = g_st.card_wrote;
+    t->wrote_ahead = g_st.card_ahead_wrote;
+    t->writes = g_st.card_writes;
+    t->write_ticks = g_st.card_write_ticks;
+    t->write_max = g_st.card_write_max;
+    t->read_bytes = __atomic_load_n(&g_st.card_read_bytes, __ATOMIC_RELAXED);
+    t->reads = __atomic_load_n(&g_st.card_reads, __ATOMIC_RELAXED);
+    t->read_ticks = __atomic_load_n(&g_st.card_read_ticks, __ATOMIC_RELAXED);
+    t->freed_ram = __atomic_load_n(&g_room.freed_ram, __ATOMIC_RELAXED) * UNIT;
+    t->freed_both = __atomic_load_n(&g_room.freed_both, __ATOMIC_RELAXED) * UNIT;
+    t->freed_card = __atomic_load_n(&g_room.freed_card, __ATOMIC_RELAXED) * UNIT;
+    t->reopened = __atomic_load_n(&g_room.reopened, __ATOMIC_RELAXED);
 }
 
 uint64_t o2n_pack_take_card_read_max(void)

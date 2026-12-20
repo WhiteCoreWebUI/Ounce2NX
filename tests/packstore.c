@@ -185,6 +185,8 @@ static int card(void)
     const uint64_t limit = PAGES - 100; /* the file is shorter than the store */
     g_limit = limit;
     uint64_t wfirst = 0, dropped = 0, from_card = 0, written = 0, opened = 0;
+    uint64_t freed[5] = {0}; /* units freed, by their page's state */
+    uint64_t reopened = 0;   /* pages that gave their copy up, each page of a blob */
     uint32_t wn = 0, refused = 0;
     for (uint32_t n = 0; n < 200000; n++) {
         s.now = n / 100;
@@ -196,7 +198,15 @@ static int card(void)
             from_card += !o2n_pstore_in_ram(&s, g_slot[i].ref, g_slot[i].k);
             const uint64_t both = s.both, p = (g_slot[i].ref - 1) / O2N_PSTORE_UPP;
             const uint8_t m = s.mapped[p];
+            for (uint32_t u = 0; u < g_slot[i].k; u++) {
+                freed[s.mapped[(g_slot[i].ref - 1 + u) / O2N_PSTORE_UPP]]++;
+            }
+            const uint64_t p1 = (g_slot[i].ref - 1 + g_slot[i].k - 1) / O2N_PSTORE_UPP;
+            const uint8_t m1 = s.mapped[p1];
             take_out(&s, i);
+            reopened += m1 == O2N_PSTORE_BOTH && s.mapped[p1] == O2N_PSTORE_RAM && s.used[p1];
+            reopened += p1 != p && m == O2N_PSTORE_BOTH && s.mapped[p] == O2N_PSTORE_RAM &&
+                        s.used[p];
             opened += m == O2N_PSTORE_BOTH && s.mapped[p] == O2N_PSTORE_RAM && s.both < both &&
                       s.used[p];
         } else {
@@ -254,6 +264,10 @@ static int card(void)
         }
     }
     CHECK(dropped > 2000 && from_card > 500 && written > 5000 && refused > 0 && opened > 100);
+    CHECK(s.reopened == reopened && reopened >= opened);
+    CHECK(s.freed_both == freed[O2N_PSTORE_BOTH] && s.freed_card == freed[O2N_PSTORE_CARD]);
+    CHECK(s.freed_ram == freed[O2N_PSTORE_RAM] + freed[O2N_PSTORE_WRITING] && s.freed_both > 0 &&
+          s.freed_card > 0 && !freed[O2N_PSTORE_NONE]);
     if (wn) {
         o2n_pstore_write_end(&s, wfirst, wn, false);
     }

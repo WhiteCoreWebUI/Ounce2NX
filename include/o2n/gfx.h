@@ -179,8 +179,11 @@ void o2n_nvn_set_game_dir(const char *dir);
 const char *o2n_nvn_game_dir(void);
 /* The supervisor, after the log: writes the lines the graphics service thread
    listed for the shader files (shaders-loaded.txt, shaders-warm.txt and the
-   rest; o2n/linering.h). */
-void o2n_nvn_lists_write(void);
+   rest; o2n/linering.h). all: every list with lines (the log was written just
+   now, or a stop); else only those whose ring is a quarter full or more. */
+void o2n_nvn_lists_write(bool all);
+/* What the supervisor wrote of those lists so far: bytes, writes, ticks. */
+void o2n_nvn_lists_stats(uint64_t *bytes, uint64_t *writes, uint64_t *ticks);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At

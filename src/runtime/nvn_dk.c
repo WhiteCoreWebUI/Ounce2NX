@@ -1214,15 +1214,16 @@ static struct {
     FILE *f;
     O2nLineRing r;
     uint64_t written, write_ticks; /* the supervisor's writes: bytes, ticks */
+    uint64_t writes;               /* and how many */
 } g_lists[LISTS] = {
     [LIST_LOADED] = {"shaders-loaded.txt", "w", false, false, NULL,
-                     {g_list_loaded, sizeof(g_list_loaded), 0, 0, 0, 0}, 0, 0},
+                     {g_list_loaded, sizeof(g_list_loaded), 0, 0, 0, 0}, 0, 0, 0},
     [LIST_WARM] = {O2N_WARM_NAME, "a", true, false, NULL,
-                   {g_list_warm, sizeof(g_list_warm), 0, 0, 0, 0}, 0, 0},
+                   {g_list_warm, sizeof(g_list_warm), 0, 0, 0, 0}, 0, 0, 0},
     [LIST_IMAGES] = {"shader-images.txt", "w", false, false, NULL,
-                     {g_list_images, sizeof(g_list_images), 0, 0, 0, 0}, 0, 0},
+                     {g_list_images, sizeof(g_list_images), 0, 0, 0, 0}, 0, 0, 0},
     [LIST_MISSING] = {"shaders-missing.txt", "w", false, false, NULL,
-                      {g_list_missing, sizeof(g_list_missing), 0, 0, 0, 0}, 0, 0},
+                      {g_list_missing, sizeof(g_list_missing), 0, 0, 0, 0}, 0, 0, 0},
 };
 
 /* The service thread: one line for list which. */
@@ -1239,13 +1240,13 @@ static void list_put(uint32_t which, const char *fmt, ...)
     }
 }
 
-void o2n_nvn_lists_write(void)
+void o2n_nvn_lists_write(bool all)
 {
     for (uint32_t i = 0; i < LISTS; i++) {
         const char *a, *b;
         uint32_t an, bn;
         uint32_t n = o2n_linering_peek(&g_lists[i].r, &a, &an, &b, &bn);
-        if (!n) {
+        if (!n || (!all && n < g_lists[i].r.size / 4)) {
             continue;
         }
         const u64 t0 = armGetSystemTick();
@@ -1257,19 +1258,37 @@ void o2n_nvn_lists_write(void)
             g_lists[i].f = k > 0 && k < (int)sizeof(path) ? fopen(path, g_lists[i].mode) : NULL;
             g_lists[i].failed = !g_lists[i].f;
             if (g_lists[i].f) {
-                setvbuf(g_lists[i].f, NULL, _IOFBF, 8u << 10);
+                /* The ring's spans go out as they are, one write each through
+                   the descriptor (stdio would write them in pieces of its
+                   buffer's size). */
+                setvbuf(g_lists[i].f, NULL, _IONBF, 0);
             }
         }
         if (g_lists[i].f) {
-            fwrite(a, 1, an, g_lists[i].f);
+            fsSetPriority(FsPriority_Low);
+            o2n_cardq_file_begin(&g_o2n_cardq);
+            o2n_write_all(fileno(g_lists[i].f), a, an);
+            g_lists[i].writes++;
             if (bn) {
-                fwrite(b, 1, bn, g_lists[i].f);
+                o2n_write_all(fileno(g_lists[i].f), b, bn);
+                g_lists[i].writes++;
             }
-            fflush(g_lists[i].f);
+            o2n_cardq_file_end(&g_o2n_cardq, armGetSystemTick());
+            fsSetPriority(FsPriority_Normal);
             g_lists[i].written += n;
             g_lists[i].write_ticks += armGetSystemTick() - t0;
         }
         o2n_linering_take(&g_lists[i].r, n);
+    }
+}
+
+void o2n_nvn_lists_stats(uint64_t *bytes, uint64_t *writes, uint64_t *ticks)
+{
+    *bytes = *writes = *ticks = 0;
+    for (uint32_t i = 0; i < LISTS; i++) {
+        *bytes += g_lists[i].written;
+        *writes += g_lists[i].writes;
+        *ticks += g_lists[i].write_ticks;
     }
 }
 
@@ -2225,8 +2244,8 @@ static void pf_main(void *arg)
             no_room = g_pf.f[n] && !pf_heap_room(size);
             buf = g_pf.f[n] && !no_room ? malloc(size) : NULL;
             if (buf) {
-                const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq);
                 const uint64_t c0 = armGetSystemTick();
+                const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, c0);
                 const bool ok = fseek(g_pf.f[n], (long)ix->off, SEEK_SET) == 0 &&
                                 fread(buf, 1, size, g_pf.f[n]) == size;
                 o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, armGetSystemTick() - c0);
@@ -2821,8 +2840,8 @@ static NvnShader *load_shader(uint64_t key)
     g_ldp.found += read_ok;
     if (!buf) {
         buf = heap_or_arena(16, e->size);
-        const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq);
         const uint64_t r0 = armGetSystemTick();
+        const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, r0);
         read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
                   fread(buf, 1, e->size, part->f) == e->size;
         const uint64_t rt = armGetSystemTick() - r0;

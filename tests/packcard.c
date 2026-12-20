@@ -154,6 +154,16 @@ u64 armTicksToNs(u64 t)
     return t * 625 / 12;
 }
 
+/* The log moves to the store's own session (src/runtime/logfile.c). */
+static int g_moves;
+static void *g_moved_to;
+bool o2n_logfile_move(void *fs)
+{
+    g_moves++;
+    g_moved_to = fs;
+    return true;
+}
+
 static uint32_t g_want_session;
 uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
                              uint64_t *got)
@@ -179,6 +189,7 @@ static uint64_t start(int how, uint32_t mib, uint32_t session)
     g_how = how;
     g_writes = g_reads = g_deletes = g_makes = 0;
     g_said[0] = 0;
+    g_moves = 0;
     g_want_session = session;
     o2n_packcard_set(mib);
     const uint64_t n = o2n_packcard_start();
@@ -191,6 +202,7 @@ int main(void)
     g_room = 4096ll << 20;
     CHECK(start(GOOD, 0, 0) == 0 && !g_said[0] && !g_deletes); /* off: says and does nothing */
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && g_makes == 1 && g_writes == 1 && g_reads == 5);
+    CHECK(g_moves == 1 && g_moved_to && g_moved_to != &g_sdmc); /* its own session */
     CHECK(strstr(g_said, "came back right") && strstr(g_said, "made in"));
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && !g_makes && strstr(g_said, "opened in"));
     CHECK(start(GOOD, 256, 9) == 256ull << 20 && g_makes == 1 && g_deletes == 1);
@@ -204,6 +216,7 @@ int main(void)
     CHECK(start(GOOD, 512, 5) == 512ull << 20);
     g_no_session = true;
     CHECK(start(GOOD, 512, 7) == 512ull << 20 && strstr(g_said, "the runtime's"));
+    CHECK(!g_moves); /* the log stays where it is */
     g_room = 200ll << 20;
     CHECK(start(GOOD, 1024, 7) == 128ull << 20);
     g_room = 10ll << 20;
@@ -229,6 +242,7 @@ int main(void)
     }
     CHECK(!memcmp(g_data, run, sizeof(run)) && g_prio == FsPriority_Normal);
     CHECK(g_o2n_cardq.pieces == 4 && !g_o2n_cardq.pauses && !g_o2n_cardq.writing);
+    CHECK(g_o2n_cardq.store_end && g_o2n_cardq.store_end <= armGetSystemTick());
     g_o2n_cardq.readers = 1; /* a read that does not end */
     g_writes = g_sleeps = 0;
     const u64 t0 = armGetSystemTick();
