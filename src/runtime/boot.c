@@ -2313,7 +2313,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
              "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64, "
              "memory_pack_card_layout log or scatter, memory_pack_card_read page or blob, "
-             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off",
+             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off, "
+             "memory_pack_windows on or off",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -3957,6 +3958,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                fence. Never with LZ4 packing, which leaves the heap
                unaliased. */
             o2n_nvn_gpu_pools_on(gi->zram_pools && alias);
+            /* memory_pack_windows: the LZ4 packing of the lazy heap takes
+               what window blocks without textures leave (its spans and its
+               veto, o2n/winrel.h). */
+            const bool pack_windows = gi->memory_pack_windows && packer == O2N_PACKER_LZ4 &&
+                                      !gi->memory_pack_own && !(gi->zram_pools && alias);
+            if (gi->memory_pack_windows && !pack_windows) {
+                O2N_INFO("%s: memory_pack_windows off for this run: the lazy heap is not "
+                         "packed with LZ4 (%s)",
+                         O2N_GAME_INFO_NAME, packer_key);
+            }
+            o2n_nvn_set_pack_windows(pack_windows, (uint64_t)gi->lazy_heap_mib << 20);
             o2n_zram_set_hot_backoff(gi->zram_hot_backoff);
             if (packer == O2N_PACKER_ZRAM && o2n_zram_start()) {
                 if (o2n_zram_hot_backoff()) {

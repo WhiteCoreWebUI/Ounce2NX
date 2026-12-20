@@ -72,13 +72,15 @@ static O2nPackStore g_room; /* the store's pages and units (o2n/packstore.h) */
    MAX_PACKED at most) fits in 36, whatever is free. */
 #define STORE_SPARE 64u
 static uint64_t g_tmp; /* a stack-region alias for restores */
+static bool (*g_veto)(uint64_t chunk); /* o2n_pack_set_veto */
 static bool g_on;
 
 static struct {
     uint64_t packed_now, own_now, packs, faults, ranges, discards, cancels,
         rejects, changed, unmap_failed, restore_failed, alias_failed, page_failed, raw, comp,
         gave_up, unreadable, not_plain, noted, young, stages, own_packs, own_back, alias_moves,
-        held_ticks, quiet, ran_on, held_set, kept, kept_full, oseg_failed;
+        held_ticks, quiet, ran_on, held_set, kept, kept_full, oseg_failed,
+        vetoed;
     /* memory_pack_card. */
     uint64_t card_writes, card_wrote, card_write_ticks, card_write_max, card_write_failed,
         card_drops, card_dropped, card_drop_failed, card_reads, card_read_bytes, card_read_ticks,
@@ -873,6 +875,24 @@ static inline void unlock_unless(bool batch)
     }
 }
 
+void o2n_pack_set_veto(bool (*veto)(uint64_t chunk))
+{
+    __atomic_store_n(&g_veto, veto, __ATOMIC_RELEASE);
+}
+
+uint64_t o2n_pack_vetoed(void)
+{
+    return __atomic_load_n(&g_st.vetoed, __ATOMIC_RELAXED);
+}
+
+void o2n_pack_fence(void)
+{
+    if (g_on) {
+        lock();
+        unlock();
+    }
+}
+
 bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -896,6 +916,12 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
     }
     const bool batch = g_batch;
     if (!batch && !trylock()) {
+        return false;
+    }
+    bool (*veto)(uint64_t) = __atomic_load_n(&g_veto, __ATOMIC_ACQUIRE);
+    if (veto && veto(chunk)) {
+        g_st.vetoed++;
+        unlock_unless(batch);
         return false;
     }
     /* Only the game's threads are paused: the graphics service writes what

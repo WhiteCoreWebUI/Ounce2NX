@@ -2275,6 +2275,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_pack_windows") == 0) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_windows = on == 1;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
         } else if (strcmp(key, "memory_pack_card_warm") == 0) {
             const int on = lookup(val, k_onoff, 2);
             if (on >= 0) {

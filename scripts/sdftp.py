@@ -2459,6 +2459,12 @@ def ini_text(profile, exefs=None):
                 "(o2n/config.h).\n"
         info += "memory_pack_burst = %s\n" % pb
         print("game.ini: memory_pack_burst = %s" % pb)
+    pw = read_on_off(profile, "memory_pack_windows")
+    if pw:
+        info += "# Whether packing takes what GPU window blocks without textures leave " \
+                "(o2n/config.h).\n"
+        info += "memory_pack_windows = %s\n" % pw
+        print("game.ini: memory_pack_windows = %s" % pw)
     for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
                       ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
                       ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "

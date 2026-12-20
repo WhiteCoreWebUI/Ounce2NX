@@ -44,6 +44,7 @@
 #include "o2n/rpace.h"
 #include "o2n/staledesc.h"
 #include "o2n/util.h"
+#include "o2n/winrel.h"
 
 NvnState g_nvn;
 NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
@@ -727,7 +728,10 @@ static uint64_t slot_range_addr(uint32_t slot, int64_t off, uint64_t size, bool 
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
+        /* The address goes to the game: the window is pinned first, so that
+           memory_pack_windows never lets it go (o2n/winrel.h). */
+        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi &&
+            o2n_win_pin(&win[w0], e, &e->pinned)) {
             return e->gpu + ((uint64_t)off - e->lo);
         }
     }
@@ -758,7 +762,10 @@ static uint64_t slot_data_addr(uint32_t slot, int64_t off, uint64_t size, bool s
     uint64_t w0 = (uint64_t)off >> NVN_RANGE_SHIFT;
     if (win && w0 < h->nwin) {
         NvnRange *e = __atomic_load_n(&win[w0], __ATOMIC_ACQUIRE);
-        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi) {
+        /* The address goes to the game: the window is pinned first, so that
+           memory_pack_windows never lets it go (o2n/winrel.h). */
+        if (e && e->lo <= (uint64_t)off && (uint64_t)off + size <= e->hi &&
+            o2n_win_pin(&win[w0], e, &e->pinned)) {
             return e->gpu + ((uint64_t)off - e->lo);
         }
     }

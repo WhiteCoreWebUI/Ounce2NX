@@ -1266,6 +1266,14 @@ typedef struct {
        all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
     bool memory_pack_card_warm;
+    /* memory_pack_windows = on|off (off, after EVT220): a GPU window block (2
+       MiB of an NVN pool the CPU fills, shared by the textures in it) goes
+       some 300 presents after its last texture, unless a buffer or game
+       address was handed out in it, and packing may then take the memory no
+       other block maps, until a block is made there again (nvn_dk.c win_reap,
+       o2n/winrel.h). Only with the LZ4 packing of the lazy heap. An invalid
+       line sets memory_warp_bad_line. */
+    bool memory_pack_windows;
     /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
        (5000): the log's lines gather in memory and go to the card in one write
        every log_write_ms (at once with 64 KiB waiting), with an fsync every

@@ -75,6 +75,7 @@
 #include "o2n/textdraw.h"
 #include "o2n/texkeep.h"
 #include "o2n/nvroom.h"
+#include "o2n/winrel.h"
 #include "o2n/util.h"
 #include "o2n/gmem_cache.h"
 #include "o2n/flowhalf.h"
@@ -5085,8 +5086,30 @@ static uint32_t gpu_commit_room(NvnPoolHost *h, uint32_t slot, uint64_t addr, ui
     return gpu_commit_as(h, slot, addr, size, buf_room, true);
 }
 
+static uint64_t win_unrelease(NvnPoolHost *h, uint64_t addr, uint64_t size, uint64_t *packed);
+static void win_back_note(uint64_t bytes, uint64_t packed, uint64_t ticks);
+static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
+                               uint64_t buf_room, bool quick_ok);
+
+/* memory_pack_windows: chunks released from a window block that went
+   (o2n/winrel.h) are taken back before the map, which brings the packed
+   ones back; that map is timed. */
 static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
                               uint64_t buf_room, bool quick_ok)
+{
+    uint64_t packed = 0;
+    const uint64_t back = win_unrelease(h, addr, size, &packed);
+    if (!back) {
+        return gpu_commit_map(h, slot, addr, size, buf_room, quick_ok);
+    }
+    const uint64_t t0 = armGetSystemTick();
+    const uint32_t rc = gpu_commit_map(h, slot, addr, size, buf_room, quick_ok);
+    win_back_note(back, packed, armGetSystemTick() - t0);
+    return rc;
+}
+
+static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size,
+                               uint64_t buf_room, bool quick_ok)
 {
     bool lazy = o2n_commit_inside(&g_o2n_commit, addr);
     if (lazy) {
@@ -5363,7 +5386,7 @@ static uint32_t gpu_commit_as(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint
         uint32_t qrc = o2n_commit_try_range(&g_o2n_commit, addr, size, &(uint64_t){0});
         if (qrc && o2n_commit_rc_waits(qrc)) {
             __atomic_add_fetch(&g_map_quick_back, 1, __ATOMIC_RELAXED);
-            return gpu_commit_as(h, slot, addr, size, 0, false);
+            return gpu_commit_map(h, slot, addr, size, 0, false);
         }
     }
     /* Maps what is left and shows chunks on probation (zin). */
@@ -5772,7 +5795,13 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
     uint64_t w0 = off >> NVN_RANGE_SHIFT, w1 = (off + size - 1) >> NVN_RANGE_SHIFT;
     NvnRange *e = h->win[w0];
     if (e && e->lo <= off && off + size <= e->hi) {
-        e->pinned |= !tex; /* a window a buffer or game address uses (win_census) */
+        if (!tex) {
+            /* A window a buffer or game address uses (win_census); game
+               threads set it too (nvn.c, o2n/winrel.h o2n_win_pin). */
+            __atomic_store_n(&e->pinned, true, __ATOMIC_SEQ_CST);
+        } else if (e->dying) {
+            e->dying = false; /* memory_pack_windows: win_reap passes it over */
+        }
         return e;
     }
     for (e = h->ranges; e; e = e->next) {
@@ -5781,7 +5810,7 @@ static NvnRange *range_make(uint32_t slot, uint64_t off, uint64_t size, bool fin
                 /* A buffer's or a game address's: a texture block stays
                    with its pool from now on (fine_unref); a window is
                    counted as used by one (win_census). */
-                e->pinned = true;
+                __atomic_store_n(&e->pinned, true, __ATOMIC_SEQ_CST);
                 g_fine_pinned_n += e->fine;
             }
             if (e->dying) {
@@ -6637,9 +6666,12 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
    it is freed (NvnTexHost frange_gen, O2nFineItem gen). Service thread. */
 static uint32_t g_range_gen[NVN_MAX_POOLS];
 
+static void win_forget(NvnPoolHost *h);
+
 static void ranges_destroy(NvnPoolHost *h)
 {
     g_range_gen[h - g_nvn.pools]++;
+    win_forget(h); /* memory_pack_windows: its released chunks */
     NvnRange *e = h->ranges;
     while (e) {
         NvnRange *n = e->next;
@@ -6697,9 +6729,15 @@ static uint32_t g_fine_ticket;
    for such blocks again once it has room. */
 static bool g_fine_sweep;
 
+static void win_queue(uint32_t slot, NvnRange *e);
+
 /* Range e of pool slot, without textures now: queued to go if it may. */
 static void fine_queue(uint32_t slot, NvnRange *e)
 {
+    if (!e->fine) {
+        win_queue(slot, e); /* a window block (memory_pack_windows) */
+        return;
+    }
     if (e->texrefs || e->pinned || e->dying || !e->fine || e->stuck) {
         return;
     }
@@ -6828,6 +6866,8 @@ static bool fine_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)
     return true;
 }
 
+static void win_reap(void);
+
 /* At each present: the queued texture blocks old enough go. */
 static void fine_reap(void)
 {
@@ -6850,6 +6890,424 @@ static void fine_reap(void)
     if (g_fine_sweep && g_fine_q.n < O2N_FINEQ_MAX / 2) {
         fine_sweep();
     }
+    win_reap();
+}
+
+/* --- window blocks that go with their last texture (memory_pack_windows) ----
+ *
+ * A window block (2 MiB of a pool, shared by every texture whose image lies
+ * there) used to stay until its pool went. Zelda's texture heap (pool 129)
+ * lives for the whole run, and once its textures move on, windows that hold
+ * none of them stay mapped for the GPU: 100 to 140 MiB in EVT224's long run
+ * from present 3600 on (the window census), memory the kernel keeps for the
+ * device, which packing therefore passes over. With memory_pack_windows such
+ * a block goes WIN_AGE presents after its last texture (tex_free, which is
+ * O2N_TEX_KEEP finalizations after the game's finalize), as a texture's own
+ * block does (fine_reap), and the chunks no other block of the pool maps are
+ * released (o2n/winrel.h): packing may take them. When the GPU needs that
+ * memory again (a texture or buffer there gets a block), gpu_commit_as takes
+ * the chunks back first and maps them, packed ones brought back.
+ *
+ * Only window blocks that no live texture's image is in (texrefs) and that no
+ * buffer or game address was ever handed out in (pinned: the service thread
+ * sets it in range_make, game threads in nvn.c's fast paths with the pin of
+ * o2n/winrel.h), in pools of lazy memory the CPU fills: no shader code
+ * (gpu_pool_parts pools are marked so), physical, virtual, aliased,
+ * compressible or CPU-inaccessible pool, none with a whole-pool block or
+ * address, none the game gave as command memory, none it ever made a buffer
+ * in (a shader may follow a buffer's pointers into the pool's memory through
+ * raw global memory's table without the runtime seeing an address), and not
+ * with RAM compression's pool parts (zram_pools: its own rules there). A
+ * window's entry is kept unfreed for WIN_GRAVE_AGE presents after it went:
+ * game threads read the window index without a lock. Service thread. */
+#define WIN_AGE 300u        /* presents: some 10 s at 30 frames a second */
+#define WIN_PER_PRESENT 2u  /* window blocks that go at one present at most */
+#define WIN_SPAN_MAX 64u    /* windows a block may span and still go */
+#define WIN_GRAVE 1024u
+#define WIN_GRAVE_AGE 600u
+static bool g_win_reap; /* memory_pack_windows */
+static O2nWinRel g_wr;
+static O2nFineQ g_win_q;
+static bool g_win_sweep;
+static struct {
+    NvnRange *e;
+    uint32_t at;
+} g_grave[WIN_GRAVE];
+static uint32_t g_grave_head, g_grave_n;
+/* Service thread writes, the supervisor's status line reads (a torn read
+   skews one line): window blocks that went and their bytes; bytes of the
+   chunks they released, in all; GPU maps over released chunks, the bytes
+   they took back, the bytes of those packed then, their ticks and the
+   longest; blocks kept because a game thread pinned them meanwhile, that
+   could not go (stuck: too many blocks over them in a CPU-uncached pool, or
+   the attribute could not be kept), that spanned too many windows; the
+   queue's and the graveyard's refusals. */
+static struct {
+    uint64_t gone, gone_bytes, rel_bytes;
+    uint64_t back_maps, back_bytes, back_packed, back_ticks, back_max;
+    uint32_t pinned, stuck, wide, qfull, grave_full;
+} g_ws;
+
+static bool win_veto(uint64_t chunk)
+{
+    return o2n_winrel_veto(&g_wr, chunk);
+}
+
+void o2n_nvn_set_pack_windows(bool on, uint64_t heap_bytes)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    if (!on) {
+        return;
+    }
+    if (!c->base || !c->shift || !heap_bytes) {
+        O2N_INFO("memory: memory_pack_windows needs the lazy heap; off for this run");
+        return;
+    }
+    const uint64_t n = heap_bytes >> c->shift;
+    uint64_t *rel = calloc(o2n_winrel_words(n), sizeof(uint64_t));
+    uint64_t *hist = calloc(o2n_winrel_words(n), sizeof(uint64_t));
+    if (!rel || !hist) {
+        free(rel);
+        free(hist);
+        O2N_ERR("memory: memory_pack_windows: no memory for its bitmaps; off for this run");
+        return;
+    }
+    g_wr.base = c->base;
+    g_wr.shift = c->shift;
+    g_wr.nchunks = n;
+    g_wr.hist = hist;
+    __atomic_store_n(&g_wr.rel, rel, __ATOMIC_RELEASE);
+    g_win_reap = true;
+    o2n_pack_set_veto(win_veto);
+    O2N_INFO("memory: memory_pack_windows on: a GPU window block of a pool the CPU fills goes %u "
+             "presents after its last texture, unless a buffer or game address was handed out "
+             "in it, and packing may then take its memory (%lu KiB of bitmaps)",
+             WIN_AGE, (unsigned long)(2u * o2n_winrel_words(n) * sizeof(uint64_t) >> 10));
+}
+
+static uint32_t g_discard_pool; /* tentative: defined below */
+
+/* Pool h may have window blocks go (not the discard pool, whose memory
+   outside blocks is given back without its data: discard_sweep). */
+static bool win_pool_ok(const NvnPoolHost *h)
+{
+    const uint64_t a = (uint64_t)(uintptr_t)h->cpu;
+    return g_win_reap && !g_gpu_pools_on && h->used && a && h->size &&
+           (uint32_t)(h - g_nvn.pools) + 1u != g_discard_pool &&
+           !__atomic_load_n(&h->mb, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 0 &&
+           !(h->flags & (NVN_POOL_SHADER_CODE | NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL |
+                         NVN_POOL_CPU_NO_ACCESS | NVN_POOL_COMPRESSIBLE)) &&
+           !h->alias && !h->vp && !__atomic_load_n(&h->cmdmem, __ATOMIC_RELAXED) &&
+           !__atomic_load_n(&h->use_buf, __ATOMIC_ACQUIRE) &&
+           !(a & ((1ull << g_wr.shift) - 1u)) && !(h->size & 0xFFF) &&
+           o2n_commit_inside(&g_o2n_commit, a);
+}
+
+/* Window block e of pool slot, without textures now: queued to go if it
+   may (fine_queue). */
+static void win_queue(uint32_t slot, NvnRange *e)
+{
+    if (!g_win_reap || e->texrefs || __atomic_load_n(&e->pinned, __ATOMIC_RELAXED) ||
+        e->dying || e->fine || e->share || e->stuck || !win_pool_ok(&g_nvn.pools[slot - 1])) {
+        return;
+    }
+    const O2nFineItem it = {e, slot, g_range_gen[slot - 1], g_bk_presents, ++g_fine_ticket};
+    if (!o2n_fineq_push(&g_win_q, &it)) {
+        g_ws.qfull++;
+        g_win_sweep = true; /* win_reap looks for such blocks again once it has room */
+        return;
+    }
+    e->ticket = it.ticket;
+    e->dying = true;
+}
+
+/* After a full queue, with room again: window blocks left without textures. */
+static void win_sweep(void)
+{
+    g_win_sweep = false;
+    for (uint32_t s = 1, top = nvn_pools_top(); s <= top; s++) {
+        NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (!win_pool_ok(h)) {
+            continue;
+        }
+        for (NvnRange *e = h->ranges; e; e = e->next) {
+            if (!e->fine && !e->texrefs && !e->dying) {
+                win_queue(s, e);
+                if (g_win_sweep) {
+                    return; /* full again */
+                }
+            }
+        }
+    }
+}
+
+/* The largest block of pool h other than e over window w, or NULL (the
+   window index's rule, range_make). */
+static NvnRange *win_best(const NvnPoolHost *h, const NvnRange *e, uint64_t w)
+{
+    const uint64_t lo = w << NVN_RANGE_SHIFT, hi = lo + (1ull << NVN_RANGE_SHIFT);
+    NvnRange *best = NULL;
+    for (NvnRange *o = h->ranges; o; o = o->next) {
+        if (o != e && !o->fine && o->lo < hi && o->hi > lo &&
+            (!best || o->hi - o->lo > best->hi - best->lo)) {
+            best = o;
+        }
+    }
+    return best;
+}
+
+static void win_release_gap(void *ctx, uint64_t lo, uint64_t hi)
+{
+    NvnPoolHost *h = ctx;
+    const uint64_t cpu = (uint64_t)(uintptr_t)h->cpu;
+    const uint64_t n = o2n_winrel_mark(&g_wr, cpu + lo, cpu + hi);
+    if (n) {
+        h->relhist = true;
+        __atomic_add_fetch(&h->nrel, (uint32_t)n, __ATOMIC_RELEASE);
+        g_ws.rel_bytes += n << g_wr.shift;
+    }
+}
+
+/* Window block e of pool slot goes: out of the window index (unless a game
+   thread pinned it meanwhile), its GPU span, its image mappings and its
+   block, as fine_free does, then the chunks no other block maps are
+   released. False when it stays. */
+static bool win_free(uint32_t slot, NvnPoolHost *h, NvnRange *e)
+{
+    NvnRange **win = h->win;
+    const uint64_t w0 = e->lo >> NVN_RANGE_SHIFT, w1 = (e->hi - 1) >> NVN_RANGE_SHIFT;
+    if (!win || w1 - w0 + 1 > WIN_SPAN_MAX) {
+        e->stuck = true;
+        g_ws.wide++;
+        return false;
+    }
+    if (g_grave_n >= WIN_GRAVE) {
+        g_ws.grave_full++;
+        g_win_sweep = true; /* tried again once entries have gone */
+        return false;
+    }
+    uint32_t idx[WIN_SPAN_MAX], n = 0;
+    for (uint64_t w = w0; w <= w1 && w < h->nwin; w++) {
+        if (win[w] == e) {
+            __atomic_store_n(&win[w], win_best(h, e, w), __ATOMIC_SEQ_CST);
+            idx[n++] = (uint32_t)w;
+        }
+    }
+    const uint64_t size = e->hi - e->lo;
+    uint64_t cover[FINE_COVER_MAX][2];
+    uint32_t nc = 0;
+    bool many = false;
+    for (const NvnRange *o = h->ranges; o; o = o->next) {
+        if (o == e || o->hi <= e->lo || o->lo >= e->hi) {
+            continue;
+        }
+        if (nc == FINE_COVER_MAX) {
+            many = true;
+            break;
+        }
+        cover[nc][0] = o->lo;
+        cover[nc][1] = o->hi;
+        nc++;
+    }
+    const bool uc = (pool_dk_flags(h) & DkMemBlockFlags_CpuAccessMask) == DkMemBlockFlags_CpuUncached;
+    bool keep = !o2n_win_unpinned(&e->pinned);
+    if (keep) {
+        g_ws.pinned++;
+    } else if (uc && (many || !o2n_nvn_block_keep_attr(e->mb, h->cpu + e->lo, size))) {
+        keep = true;
+        e->stuck = true;
+        g_ws.stuck++;
+    }
+    if (keep) {
+        for (uint32_t i = 0; i < n; i++) {
+            __atomic_store_n(&win[idx[i]], e, __ATOMIC_SEQ_CST);
+        }
+        return false;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!win[idx[i]]) {
+            const uint64_t a = (uint64_t)idx[i] << NVN_RANGE_SHIFT, b = a + (1ull << NVN_RANGE_SHIFT);
+            h->win_bytes -= (b < h->size ? b : h->size) - a;
+        }
+    }
+    if (e->prev) {
+        e->prev->next = e->next;
+    } else {
+        h->ranges = e->next;
+    }
+    if (e->next) {
+        e->next->prev = e->prev;
+    }
+    o2n_nvn_gpu_span_remove(slot, e->gpu, size);
+    o2n_nvn_ximg_destroy(e->ximg);
+    e->ximg = NULL;
+    /* Last before the destroy: the wrap then does not note it again. */
+    o2n_nvn_gone_note(slot, e->gpu, size);
+    dkMemBlockDestroy(e->mb);
+    e->mb = NULL;
+    if (uc) {
+        g_fine_gaps += o2n_span_gaps(e->lo, e->hi, (const uint64_t(*)[2])cover, nc,
+                                     fine_uncache_gap, h);
+    }
+    h->nranges--;
+    h->range_bytes -= size;
+    g_nvn.pool_bytes -= size;
+    o2n_nvn_gmem_changed();
+    if (!many) {
+        (void)o2n_span_gaps(e->lo, e->hi, (const uint64_t(*)[2])cover, nc, win_release_gap, h);
+    }
+    g_grave[(g_grave_head + g_grave_n) % WIN_GRAVE].e = e;
+    g_grave[(g_grave_head + g_grave_n) % WIN_GRAVE].at = g_bk_presents;
+    g_grave_n++;
+    g_ws.gone++;
+    g_ws.gone_bytes += size;
+    if (g_ws.gone <= 4 || !(g_ws.gone & (g_ws.gone - 1))) {
+        O2N_INFO("NVN: memory pool %u: window block over pool offsets 0x%lx..0x%lx went with its "
+                 "last texture (memory_pack_windows): %lu window blocks gone, %lu MiB of chunks "
+                 "released in all",
+                 slot, (unsigned long)e->lo, (unsigned long)e->hi, (unsigned long)g_ws.gone,
+                 (unsigned long)(g_ws.rel_bytes >> 20));
+    }
+    return true;
+}
+
+/* At each present (fine_reap): the graveyard's old entries are freed, then
+   the queued window blocks old enough go. */
+static void win_reap(void)
+{
+    while (g_grave_n && g_bk_presents - g_grave[g_grave_head].at >= WIN_GRAVE_AGE) {
+        free(g_grave[g_grave_head].e);
+        g_grave_head = (g_grave_head + 1) % WIN_GRAVE;
+        g_grave_n--;
+    }
+    if (!g_win_reap) {
+        return;
+    }
+    O2nFineItem it;
+    for (uint32_t left = WIN_PER_PRESENT;
+         left && o2n_fineq_pop_aged(&g_win_q, g_bk_presents, WIN_AGE, &it);) {
+        if (!it.slot || it.slot > NVN_MAX_POOLS || g_range_gen[it.slot - 1] != it.gen) {
+            continue; /* its pool went, with the block */
+        }
+        NvnRange *e = it.range;
+        if (!e->dying || e->ticket != it.ticket) {
+            continue; /* a texture took it back (and it may be queued again since) */
+        }
+        e->dying = false;
+        NvnPoolHost *h = &g_nvn.pools[it.slot - 1];
+        if (e->texrefs || __atomic_load_n(&e->pinned, __ATOMIC_RELAXED) || e->stuck ||
+            !win_pool_ok(h)) {
+            continue;
+        }
+        left--;
+        (void)win_free(it.slot, h, e);
+    }
+    if (g_win_sweep && g_win_q.n < O2N_FINEQ_MAX / 2 && g_grave_n < WIN_GRAVE / 2) {
+        win_sweep();
+    }
+}
+
+/* gpu_commit_as, before it maps [addr, addr + size) for a block of pool h:
+   the released chunks there are not any more, and a pack under way is done
+   (o2n/winrel.h). Returns their bytes; *packed those of them packed now
+   (the map brings them back). */
+static uint64_t win_unrelease(NvnPoolHost *h, uint64_t addr, uint64_t size, uint64_t *packed)
+{
+    uint64_t i0, i1, p = 0;
+    *packed = 0;
+    if (!__atomic_load_n(&g_wr.rel, __ATOMIC_ACQUIRE) ||
+        !o2n_winrel_idx(&g_wr, addr, addr + size, false, &i0, &i1)) {
+        return 0;
+    }
+    const uint64_t *pb = __atomic_load_n(&g_o2n_pack_bits, __ATOMIC_ACQUIRE);
+    for (uint64_t i = i0; i < i1; i++) {
+        p += o2n_winrel_bit(g_wr.rel, i) && pb && o2n_winrel_bit(pb, i);
+    }
+    const uint64_t n = o2n_winrel_clear(&g_wr, addr, addr + size);
+    if (!n) {
+        return 0;
+    }
+    /* Chunks are released only wholly inside their pool; one over memory
+       another pool covers too (aliased pools) keeps that pool's count high,
+       which only makes its spans look at the bits. */
+    const uint32_t had = __atomic_load_n(&h->nrel, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->nrel, had > n ? had - (uint32_t)n : 0u, __ATOMIC_RELEASE);
+    o2n_pack_fence();
+    *packed = p << g_wr.shift;
+    return n << g_wr.shift;
+}
+
+/* gpu_commit_as: a map that took released chunks back. */
+static void win_back_note(uint64_t bytes, uint64_t packed, uint64_t ticks)
+{
+    g_ws.back_maps++;
+    g_ws.back_bytes += bytes;
+    g_ws.back_packed += packed;
+    g_ws.back_ticks += ticks;
+    g_ws.back_max = ticks > g_ws.back_max ? ticks : g_ws.back_max;
+    if (g_ws.back_maps <= 4 || !(g_ws.back_maps & (g_ws.back_maps - 1))) {
+        O2N_INFO("NVN: a GPU block took %lu KiB of released window memory back (%lu KiB of it "
+                 "packed) in %lu us (memory_pack_windows; %lu such maps)",
+                 (unsigned long)(bytes >> 10), (unsigned long)(packed >> 10),
+                 (unsigned long)(armTicksToNs(ticks) / 1000u), (unsigned long)g_ws.back_maps);
+    }
+}
+
+/* ranges_destroy: the pool's memory is plain lazy memory again. */
+static void win_forget(NvnPoolHost *h)
+{
+    if (h->relhist && __atomic_load_n(&g_wr.rel, __ATOMIC_ACQUIRE)) {
+        const uint64_t cpu = (uint64_t)(uintptr_t)h->cpu;
+        (void)o2n_winrel_forget(&g_wr, cpu, cpu + h->size);
+    }
+    __atomic_store_n(&h->nrel, 0u, __ATOMIC_RELEASE);
+    h->relhist = false;
+}
+
+/* The status line (o2n_nvn_mem_status), when something changed. Supervisor:
+   reads what the service thread writes. */
+static void win_reap_log(void)
+{
+    if (!g_win_reap) {
+        return;
+    }
+    const uint64_t *rel = __atomic_load_n(&g_wr.rel, __ATOMIC_ACQUIRE);
+    const uint64_t *pb = __atomic_load_n(&g_o2n_pack_bits, __ATOMIC_ACQUIRE);
+    uint64_t rel_now = 0, packed_now = 0;
+    for (uint64_t i = 0, words = o2n_winrel_words(g_wr.nchunks); rel && i < words; i++) {
+        const uint64_t r = __atomic_load_n(&rel[i], __ATOMIC_RELAXED);
+        rel_now += (uint64_t)__builtin_popcountll(r);
+        packed_now += pb ? (uint64_t)__builtin_popcountll(r & __atomic_load_n(&pb[i], __ATOMIC_RELAXED)) : 0;
+    }
+    static uint64_t peak, last_sig;
+    packed_now <<= g_wr.shift;
+    rel_now <<= g_wr.shift;
+    peak = packed_now > peak ? packed_now : peak;
+    const uint64_t sig = g_ws.gone ^ (g_ws.back_maps << 20) ^ (rel_now << 1) ^ (packed_now << 3);
+    if (sig == last_sig) {
+        return;
+    }
+    last_sig = sig;
+    const uint64_t back_us = armTicksToNs(g_ws.back_ticks) / 1000u;
+    const uint64_t max_us = armTicksToNs(g_ws.back_max) / 1000u;
+    O2N_INFO_LONG("memory: pool windows packing (memory_pack_windows): %lu window blocks went "
+                  "with their last texture (%lu MiB), %lu MiB of their chunks released in all; "
+                  "released now %lu MiB, %lu MiB of it packed now (peak %lu MiB); %lu GPU maps "
+                  "took released chunks back (%lu MiB, %lu MiB of it packed then), restoring "
+                  "and mapping them %lu.%03lu ms in all, the longest %lu.%03lu ms; kept: %u "
+                  "pinned by a game thread meanwhile, %u stuck, %u too wide; queue %u waiting, "
+                  "full %u times; graveyard %u, full %u times; %lu packs refused (released no "
+                  "more)",
+                  (unsigned long)g_ws.gone, (unsigned long)(g_ws.gone_bytes >> 20),
+                  (unsigned long)(g_ws.rel_bytes >> 20), (unsigned long)(rel_now >> 20),
+                  (unsigned long)(packed_now >> 20), (unsigned long)(peak >> 20),
+                  (unsigned long)g_ws.back_maps, (unsigned long)(g_ws.back_bytes >> 20),
+                  (unsigned long)(g_ws.back_packed >> 20), (unsigned long)(back_us / 1000u),
+                  (unsigned long)(back_us % 1000u), (unsigned long)(max_us / 1000u),
+                  (unsigned long)(max_us % 1000u), g_ws.pinned, g_ws.stuck, g_ws.wide,
+                  g_win_q.n, g_ws.qfull, g_grave_n, g_ws.grave_full,
+                  (unsigned long)o2n_pack_vetoed());
 }
 
 /* --- window blocks no live texture uses (memory census) ----------------------
@@ -39078,6 +39536,12 @@ void o2n_nvn_pool_spans_pack(void (*fn)(void *ctx, uint64_t addr, uint64_t size)
             !__atomic_load_n(&h->ranges, __ATOMIC_ACQUIRE)) {
             continue;
         }
+        if (__atomic_load_n(&h->nrel, __ATOMIC_ACQUIRE)) {
+            /* memory_pack_windows: its released chunks may be packed. */
+            (void)o2n_winrel_spans(&g_wr, (uint64_t)(uintptr_t)h->cpu,
+                                   (uint64_t)(uintptr_t)h->cpu + h->size, fn, ctx);
+            continue;
+        }
         fn(ctx, (uint64_t)(uintptr_t)h->cpu, h->size);
     }
     share_spans(fn, ctx);
@@ -40323,6 +40787,7 @@ void o2n_nvn_mem_status(bool final)
                  MIB(h->win_bytes), MIB(h->dropped));
     }
     win_census_log();
+    win_reap_log();
     arena_log();
     if (!sample) {
         O2N_INFO("memory: outside the pools %lu MiB mapped (zero pages not sampled: %s)%s",

@@ -117,6 +117,16 @@ typedef enum {
 O2nPackWhy o2n_pack_why(uint64_t chunk);
 /* Frees a prepared chunk's data that was not committed. */
 void o2n_pack_cancel(uint64_t chunk);
+/* memory_pack_windows (o2n/winrel.h): veto(chunk) is asked under the pack
+   lock right before a chunk is marked packed and unmapped; true leaves it
+   (a chunk an NVN pool's GPU block is about to map again). NULL: none.
+   o2n_pack_fence takes the pack lock and drops it: a commit under way has
+   unmapped its chunk by then, and a later one asks the veto. Boot sets the
+   veto; the graphics service calls the fence. */
+void o2n_pack_set_veto(bool (*veto)(uint64_t chunk));
+void o2n_pack_fence(void);
+/* Commits the veto refused so far (no lock: a count for the log). */
+uint64_t o2n_pack_vetoed(void);
 /* memory_pack_burst (src/runtime/reclaim.c pack_burst): while on, a chunk is cold
    after O2N_PACK_BURST_SECONDS, and one that came back may be packed again
    sooner, one given up for good too (not one that does not compress, nor

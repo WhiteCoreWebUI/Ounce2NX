@@ -467,6 +467,10 @@ void o2n_nvn_set_shader_prefetch(uint32_t mib);
 /* shader_code_ahead (o2n/config.h, o2n/codeblk.h O2N_CODE_AHEAD_*) and
    shader_code_small. Boot. */
 void o2n_nvn_set_code_ahead(uint32_t mode, bool small);
+/* memory_pack_windows (o2n/config.h, o2n/winrel.h): window blocks without
+   textures go and packing may take their memory. heap_bytes: the lazy
+   heap's size. Boot, after the lazy heap is set up (o2n_commit_start). */
+void o2n_nvn_set_pack_windows(bool on, uint64_t heap_bytes);
 /* gpu_queue_scratch_kib (o2n/config.h): 0, or the most KiB of scratch per
    warp the first queue gets. Boot, before the game makes a device. */
 void o2n_nvn_set_queue_scratch(uint32_t kib);
