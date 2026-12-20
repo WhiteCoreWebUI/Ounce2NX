@@ -157,6 +157,10 @@ static struct {
     uint64_t kept_reused_runs, kept_reused_left;
     uint64_t pack_bytes; /* packed by passes, in all */
     uint64_t sections;   /* pauses given up for a thread that stayed in a section */
+    /* Packing pauses that could not pause the game (not for a section), the
+       last such result, and threads not started yet that pauses went past. */
+    uint64_t pack_stopped, pack_unstarted;
+    uint32_t pack_stop_rc;
 } g_stat;
 
 /* memory_backoff_ms (o2n/config.h). Near the limit (EVT121, EVT124, EVT127)
@@ -1162,6 +1166,7 @@ static bool pack_batch(uint32_t n, uint64_t *got)
     uint32_t handles[O2N_GATE_MAX_THREADS];
     uint8_t at[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
+    uint32_t later[O2N_GATE_MAX_THREADS], nlater = 0;
     bool section = false;
     /* No shader code drop may unmap a chunk this pause reads (o2n/pack.h). */
     if (!o2n_pack_pause_begin()) {
@@ -1196,11 +1201,32 @@ static bool pack_batch(uint32_t n, uint64_t *got)
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue;
         }
+        /* As in a reclaim pass: a thread not started yet (InvalidState) is
+           tried again once the others are paused. MKW makes one it does not
+           start during its first loading: up to then every packing pause
+           stopped at it, and nothing was ever packed (29600 chunks read and
+           let go in one run). */
         s32 idx = -1;
         if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
+            if (rc == KERNELRESULT(InvalidState)) {
+                later[nlater++] = i;
+                continue;
+            }
+            g_stat.pack_stop_rc = rc;
             ok = false;
         }
     }
+    for (uint32_t k = 0; ok && k < nlater; k++) {
+        uint32_t i = later[k];
+        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        paused[i] = R_SUCCEEDED(rc);
+        if (!paused[i] && rc != KERNELRESULT(InvalidState) && rc != KERNELRESULT(InvalidHandle)) {
+            g_stat.pack_stop_rc = rc;
+            ok = false;
+        }
+        g_stat.pack_unstarted += !paused[i];
+    }
+    g_stat.pack_stopped += !ok && !section;
     bool done[PACK_BATCH] = {0};
     if (ok) {
         memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
@@ -2895,6 +2921,12 @@ void o2n_reclaim_log_status(bool final)
                   (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
                   (unsigned long)(free_bytes() >> 20), (unsigned long)(resource_left() >> 10),
                   final ? "; final" : "");
+    if (g_stat.pack_stopped || g_stat.pack_unstarted) {
+        O2N_INFO("memory packing: %lu pauses could not pause the game (last 0x%x); %lu times a "
+                 "thread not started yet was left as it was",
+                 (unsigned long)g_stat.pack_stopped, g_stat.pack_stop_rc,
+                 (unsigned long)g_stat.pack_unstarted);
+    }
     if (g_stat.zr_rounds) {
         O2N_INFO("memory reclaim: background RAM compression rounds %lu, %lu us of work a round "
                  "on average; urgent passes %lu (%lu for a thread waiting or a failed map)",
