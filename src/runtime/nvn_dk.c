@@ -8266,7 +8266,14 @@ static uint32_t tex_init(NvnCall *c)
     c->a[1] = 0;
     DkImageLayout l;
     if (!o2n_nvn_layout(t, &l)) {
-        if (c->a[4]) {
+        /* A sparse texture with no layout fails, as its tile layout gave the
+           game no tiles either (kbdfh98uv/Ounce2NX-MKW 21460eb). */
+        if (c->a[4] || (t->flags & NVN_TEX_SPARSE)) {
+            if (t->flags & NVN_TEX_SPARSE) {
+                ONCE("NVN: a sparse texture (format 0x%x, target %u, flags 0x%x) has no Switch 1 "
+                     "layout; its initialization fails",
+                     t->format, t->target, t->flags);
+            }
             tex_free(slot);
             return k_fail;
         }
@@ -8411,6 +8418,10 @@ static uint32_t tex_init(NvnCall *c)
             ONCE("NVN: a texture in virtual memory pool %u (offset 0x%lx) has no image; it is not "
                  "drawn",
                  h->pool, (unsigned long)t->off);
+            if (t->flags & NVN_TEX_SPARSE) {
+                tex_free(slot); /* kbdfh98uv/Ounce2NX-MKW 21460eb */
+                return k_fail;
+            }
             return 0;
         }
         h->gpu = ph->gpu + ioff;
