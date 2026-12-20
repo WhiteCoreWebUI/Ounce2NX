@@ -2861,6 +2861,33 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT223 (12-20)
+
+**Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
+row (its Smooth is part of Even): with both the profile had 50 options, and the runtime takes 48. A turf card is one
+triangle, and each of its corners carries its own normal, two ambient colours and ambient
+occlusion. The mesh shader gives the occlusion as AO x a, (0.4 + 0.6a) x AO and AO, at least
+0.4. The colour shader (1019c4564aa0d265 for turf1 and 96dbc0392691b437 for turf4, the same
+code) also darkens the texture's colour by 0.365 + 0.635 sqrt(1 - v) toward the corner at v =
+0.8. Past a few metres the mesh shaders size each card as max(distance x c[21].w x 0.5, 0.02),
+so far cards keep one size on screen. On a hill facing the camera every far card then shows
+its light top and dark corner, in the rows they are laid in.
+
+Even swaps both colour shaders for custom_shaders/0e0e0e0e0e0e0014. It takes those per-corner
+inputs, and the v term, at the card's centre: UV (0.5, 0.433), worked out from their screen
+derivatives against the card's UVs. How much grows with distance, from none at c6[60].z to
+all at c6[60].w, the range over which the game fades the grass shadow map out (10 to 30 if
+that range is empty). Near cards are the game's; far cards shade as one, so they run together.
+Positions, depth, texture and screen-space terms are unchanged. The shader has the same 112
+registers and no spill, with about 140 more instructions (18,432 bytes of code against
+17,152). The fix pack is EVT222's plus this shader.
+
+**Questions for a run.** The day2.jpg spot (Hyrule Field as adult, by day, looking up the hill
+in front): with Far grass on Even, do the far hills read as one carpet of grass? On
+Game's, are the scales back? Does the turf1 pass's time change (EVT222: 13 to 14 ms)?
+
+**Result.** Not tested yet.
+
 ### EVT222 (12-20)
 
 **Change.** The look of Hyrule Field as adult Link at sunset (EVT221's run, 12-20 14:41 to
@@ -2909,7 +2936,14 @@ blocks show.
 Smooth and on Game's, are the bands far out gone or softer? With Grass: Off and Tall grass and
 ivy: Off, do the blocks go? A draw dump where they show.
 
-**Result.** Not tested yet.
+**Result.** Console, 12-20 afternoon, 9000 presents, with Grass shadow edges on Smooth,
+Grass and Tall grass and ivy On (test), Volumetric fog Off, Fog density 25%. Hyrule Field as
+adult, by day. The screen's resolve was d9ea345e the whole run (it reads no grass map), so the
+new row did nothing here. Near grass looked right. On hillsides in the middle and far
+distance the ground was a regular grid of cards, light on top and dark at one corner, like
+fish scales or roof tiles. The turf colour passes drew 35,000 to 59,000 pixels a frame:
+turf1 13 to 14 ms, turf4 4 to 5 ms. Night after the Sun's Song looked normal. EVT223 deals
+with the scales.
 
 ### EVT221 (12-20)
 
