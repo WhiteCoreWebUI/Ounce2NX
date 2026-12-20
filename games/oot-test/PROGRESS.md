@@ -2827,6 +2827,15 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### EVT217 (12-20)
+
+**Change.** Shader lists written by the supervisor instead of the graphics service thread;
+pack-store writes in 512 KiB pieces that wait for card reads in flight
+(memory_pack_card_piece_kib); the next shader code block made ahead at a present
+(shader_code_ahead); new shader loads timed by phase, and card reads behind store writes counted.
+
+**Result.** Not tested yet.
+
 ### Fix pack 209a-hoist on EVT216 (12-20)
 
 **Change.** The card's fixpack209a with 32 mesh shaders rebuilt with `--hoist` (o2n_hoist.py):
