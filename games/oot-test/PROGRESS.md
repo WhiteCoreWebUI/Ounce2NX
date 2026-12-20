@@ -2761,6 +2761,51 @@ more of each build alone.
 
 **Result.** Not tested yet on the console.
 
+### Card reads before the runtime's writes (12-20, no run yet)
+
+**Before.** Runs 224 (handheld), 232 and 233 (docked): card reads filled 48, 48 and 11 of the
+gameplay frames of 250 ms or more (84, 79, 17 in all); in 22, 23 and 7 of those a read began
+behind a pack store piece and waited a median 350-410 ms for it (docked frame 2897: 275 ms, a
+read 203 ms behind one 512 KiB piece that took 442 ms). EVT217's pieces did not help: in play a
+run is one piece, and the first piece of a run never looked at the readers; the wait between
+pieces ended at the first instant with no read in flight, mid-burst.
+
+**Change.** Runtime-wide (o2n/cardq.h). Every store piece, the first too, waits while a read is
+in flight (up to 100 ms; 20 ms when a thread waits for memory) and then, unless a thread waits
+for memory, until no read began or ended for 2 ms (up to 25 ms a piece, 150 ms a run). Pieces
+are 128 KiB (`memory_pack_card_piece_kib`, was 512). The log's writes (in 64 KiB pieces), its
+fsyncs and the shader lists' writes wait the same way, except at a stop. The store still gives
+pages up only after the whole write ended well.
+
+**Expected.** If no read starts behind a write, those frames lose the wait: about 21, 22 and 6
+fewer frames of 250 ms or more (-26 to -35%), and about 10% fewer of 100 ms or more.
+
+**Questions for a run.** Do the frame pacing `SD card reads:` lines still show reads that began
+behind a pack store write, and how long? The pauses for reads in flight (and those cut at a
+limit), the store's MiB a second and the free memory against run 232; any wait for memory
+longer than before?
+
+**Result.** Not tested yet.
+
+### Thread census every 30 s, between frames (12-20, no run yet)
+
+**Before.** The supervisor's thread census (boot.c sup_census) ran every 10 s; its comment and
+the watchdog's line said 30 s, and the 10 s was there from the first version (1280da9), so 30 s
+was the intent. It paused each game thread while it wrote that thread's lines: about 600 lines
+a census with 83 threads, 16% of the log's bytes in runs 224 and 232. 15-24% of the censuses
+had a frame of 100 ms or more within 3 frames, against 11-13% for any 5 frames.
+
+**Change.** Every 30 s. Each thread is paused only while its registers, SVC arguments and frame
+chain are read; the lines are written after all threads run again, with one more line for the
+time the reads took. The census starts right after a present reaches the graphics service (it
+waits at most 100 ms for one, else tries at the next status line), never while a thread waits
+for memory; one more than 60 s late runs anyway (a hang).
+
+**Expected.** A third of the censuses and of their log bytes; the 17-19 frames of 250 ms or more
+next to a census in runs 224 and 232 should mostly go, if the census was their cause.
+
+**Result.** Not tested yet.
+
 ### EVT210's long frames (12-19, no run yet)
 
 **Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the

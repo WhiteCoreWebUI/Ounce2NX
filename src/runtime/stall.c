@@ -65,6 +65,10 @@ typedef struct {
        is a thread kept off its core. */
     uint64_t cpu;
     uint64_t pc, lr, sp, fp, x[4], x19;
+    /* The low words of v0..v15 (s0..s15), logged for a thread found in the
+       game's code: run 233's thread 1315 spun for good in a loop whose step
+       is a float distance's square root, which a NaN keeps at 0. */
+    uint32_t fs[16];
     uint32_t word;     /* the instruction at pc: an svc if the thread is in one */
     bool gate_args;    /* in o2n_svc_invoke: args holds the game's SVC arguments */
     uint64_t args[4];
@@ -373,6 +377,9 @@ static void snap_thread(Snap *s)
             s->x[i] = ctx.cpu_gprs[i].x;
         }
         s->x19 = ctx.cpu_gprs[19].x;
+        for (int i = 0; i < 16; i++) {
+            s->fs[i] = (uint32_t)ctx.fpu_gprs[i].v;
+        }
         /* A thread inside an SVC: the kernel reports pc at the svc
            instruction and x0..x18 as zero. */
         s->word = 0;
@@ -488,6 +495,12 @@ static void log_snap(const Snap *s, const char *who)
     if (len) {
         line[len] = 0;
         O2N_INFO("stall:   %s", line);
+    }
+    if (!in_svc && s->pc >= g_o2n_gate.modules_start && s->pc < g_o2n_gate.modules_end) {
+        const uint32_t *f = s->fs;
+        O2N_INFO("stall:   s0..s15: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x", f[0], f[1],
+                 f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14],
+                 f[15]);
     }
     if (s->game_cs) {
         O2N_INFO("stall:   game x19..x28: %lx %lx %lx %lx %lx %lx %lx %lx %lx %lx",

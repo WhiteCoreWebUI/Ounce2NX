@@ -1083,6 +1083,13 @@ static void svc_get_info(uint64_t *r, const char **note)
             o2n_svc_invoke(r, 0x29);
             if ((uint32_t)r[0] == 0) {
                 r[1] &= APP_CORES;
+                if (g_o2n_gate.core_mask) {
+                    /* game_cores = 6: its cores 3-5 fold onto 0-2 (gate.c
+                       fold_core), and a thread pinned to one is told its
+                       Switch 2 core (vcore). */
+                    r[1] = g_o2n_gate.core_mask;
+                    *note = "(the game's cores: game_cores)";
+                }
             }
             return;
         }

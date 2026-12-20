@@ -718,6 +718,9 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    /* Storage of its own (a native camera image, nvn_dk.c
+       blank_native_image), given back when the slot is freed. */
+    DkMemBlock owned_image;
 } NvnTexHost;
 
 typedef struct {

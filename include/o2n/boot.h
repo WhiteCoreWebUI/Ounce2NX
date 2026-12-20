@@ -62,6 +62,10 @@ void o2n_logfile_request_sync(void);
    session of the runtime's own (the pack store's). False if it stays where it
    was. */
 bool o2n_logfile_move(void *fs);
+/* From here on each write of the log (in pieces of 64 KiB) and each fsync
+   first calls fn (o2n_packcard_room: the card's reads go first), unless it
+   must reach the card now (a stop, a crash, a sync asked for). Supervisor. */
+void o2n_logfile_set_room(uint64_t (*fn)(uint64_t run_ns));
 typedef struct {
     uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds that wrote at once */
     uint64_t write_ticks, write_max, sync_ticks, sync_max;
@@ -85,6 +89,15 @@ extern const char *volatile g_o2n_step;
    it is in now with the tick that step began at (boot.c). */
 extern uint64_t g_o2n_sup_log_ticks, g_o2n_sup_reclaim_ticks;
 const char *o2n_sup_step_now(uint64_t *since);
+/* The supervisor watched from the graphics service thread (boot.c; MKW runs
+   neither the run watchdog nor the supervisor's, and run 231's log file
+   stopped some 60 s before the console did while the overlay went on): the
+   tick (each round of that thread; it acts at most once a second), and the
+   overlay's text for it, part 0 the supervisor, part 1 the runtime's I/O on
+   the SD card (0: nothing to show; force: show it with the supervisor coming
+   round too). */
+void o2n_sup_watch_tick(void);
+size_t o2n_sup_watch_text(char *out, size_t outsz, bool force, uint32_t part);
 extern const char *volatile g_o2n_reclaim_step;
 /* 1 while a background reclaim pass has the supervisor below the game's
    threads, 2 once the run watchdog gave it its priority back (reclaim.c). */

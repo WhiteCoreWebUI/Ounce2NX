@@ -32,6 +32,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         public ResourceManager ResourceManager { get; }
         public bool DebugMode { get; }
 
+        // Ounce2NX: IGpuAccessor.QueryHostExpressionDepthLimit (0: none)
+        public int ExpressionDepthLimit { get; init; }
+
         public StructuredProgramContext(
             AttributeUsage attributeUsage,
             ShaderDefinitions definitions,

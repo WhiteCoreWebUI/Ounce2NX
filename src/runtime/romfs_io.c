@@ -666,7 +666,7 @@ uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size
     const uint64_t t0 = armGetSystemTick();
     const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, t0);
     const uint32_t rc = serve_read(ctx, off, addr, size);
-    o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_ROMFS, behind, armGetSystemTick() - t0);
+    o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_ROMFS, behind, t0, armGetSystemTick());
     return rc;
 }
 

@@ -757,8 +757,15 @@ int o2n_pack_prepare(uint64_t chunk, uint64_t *hash)
     Slot *s = w.s;
     /* Plain read-write memory only, checked first: a fault in the safe
        reader would wait for the user exception slot, which a game thread
-       waiting there for memory holds (the exception entry). */
+       waiting there for memory holds (the exception entry). The check and
+       the copy at the supervisor's own priority: from a packing stage below
+       the game's threads the query's answer could stay unused for a long
+       time, and a game thread can lock the chunk for an IPC request after it
+       all the same; the copy's fault then waits for a holder of the slot
+       that runs at this thread's priority (run 233, o2n_reclaim_read_up). */
+    const int up = o2n_reclaim_read_up();
     if (!plain_chunk(chunk)) {
+        o2n_reclaim_read_down(up);
         s->until = now_s() + 30u;
         g_st.unreadable++;
         return 0;
@@ -766,7 +773,9 @@ int o2n_pack_prepare(uint64_t chunk, uint64_t *hash)
     /* The bytes may change while they are copied: the commit hashes the
        chunk again with the game paused, and packs it only if it matches
        the copy. */
-    if (o2n_safe_copy(g_copy, (const void *)(uintptr_t)chunk, CHUNK)) {
+    const int cr = o2n_safe_copy(g_copy, (const void *)(uintptr_t)chunk, CHUNK);
+    o2n_reclaim_read_down(up);
+    if (cr) {
         s->until = now_s() + REJECT_SECONDS;
         s->len = REJECTED;
         g_st.unreadable++;

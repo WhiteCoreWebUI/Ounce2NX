@@ -1266,11 +1266,20 @@ void o2n_nvn_lists_write(bool all)
             }
         }
         if (g_lists[i].f) {
+            /* The card's reads first (o2n/cardq.h), but at a stop. */
+            const bool wait = __atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) ==
+                              O2N_STOP_NONE;
+            uint64_t waited = wait ? o2n_packcard_room(0) : 0;
             fsSetPriority(FsPriority_Low);
-            o2n_cardq_file_begin(&g_o2n_cardq);
+            o2n_cardq_file_begin(&g_o2n_cardq, armGetSystemTick());
             o2n_write_all(fileno(g_lists[i].f), a, an);
             g_lists[i].writes++;
             if (bn) {
+                o2n_cardq_file_end(&g_o2n_cardq, armGetSystemTick());
+                fsSetPriority(FsPriority_Normal);
+                waited += wait ? o2n_packcard_room(waited) : 0;
+                fsSetPriority(FsPriority_Low);
+                o2n_cardq_file_begin(&g_o2n_cardq, armGetSystemTick());
                 o2n_write_all(fileno(g_lists[i].f), b, bn);
                 g_lists[i].writes++;
             }
@@ -2049,7 +2058,7 @@ static bool pf_heap_room(uint32_t size)
         return true;
     }
     struct mallinfo mi = mallinfo();
-    return (uint64_t)mi.uordblks + size + PF_HEAP_SPARE <= O2N_LAUNCHER_HEAP;
+    return (uint64_t)mi.uordblks + size + PF_HEAP_SPARE <= o2n_launcher_heap();
 }
 #define PF_STACK 0x4000
 #define PF_PRIO 0x24
@@ -2072,6 +2081,7 @@ typedef struct {
 static struct {
     Thread t;
     bool up, failed;
+    bool off; /* runtime_threads = lean: no thread, a shader is read when first drawn */
     Mutex lock;
     CondVar work, done;
     PfEnt e[PF_ENTS_MAX];
@@ -2249,7 +2259,7 @@ static void pf_main(void *arg)
                 const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, c0);
                 const bool ok = fseek(g_pf.f[n], (long)ix->off, SEEK_SET) == 0 &&
                                 fread(buf, 1, size, g_pf.f[n]) == size;
-                o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, armGetSystemTick() - c0);
+                o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, c0, armGetSystemTick());
                 if (!ok) {
                     free(buf);
                     buf = NULL;
@@ -2315,7 +2325,8 @@ static void pf_request(uint64_t key)
     PackPart *part = NULL;
     uint64_t game_key = key;
     key = swap_key(key); /* the module that is read */
-    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) || !pack_find(key, &part)) {
+    if (g_pf.failed || g_pf.off || !warm_has(game_key) || sh_kept(game_key) ||
+        !pack_find(key, &part)) {
         return;
     }
     if (!g_pf.up && !pf_start()) {
@@ -2845,8 +2856,8 @@ static NvnShader *load_shader(uint64_t key)
         const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, r0);
         read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
                   fread(buf, 1, e->size, part->f) == e->size;
-        const uint64_t rt = armGetSystemTick() - r0;
-        o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, rt);
+        const uint64_t r1 = armGetSystemTick(), rt = r1 - r0;
+        o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, r0, r1);
         g_ldp.own++;
         g_ldp.own_ticks += rt;
     }
@@ -4166,6 +4177,11 @@ void o2n_nvn_set_map_headroom(uint32_t mib, uint32_t small_mib)
    (gpu_commit). */
 #define GPU_MAP_WAIT_EARLY 20u
 #define GPU_MAP_WAIT_KEEP (4ull << 20)
+
+void o2n_nvn_set_prefetch_thread(bool on)
+{
+    g_pf.off = !on;
+}
 
 void o2n_nvn_set_shader_prefetch(uint32_t mib)
 {
@@ -7499,6 +7515,17 @@ static void tex_free(uint32_t slot)
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
         fine_unref(h);
+        if (h->owned_image) {
+            /* Unlike images in game pools, this one has its own storage:
+               queued users finish before it goes back. */
+            for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+                if (g_nvn.queues[i].q) {
+                    dkQueueWaitIdle(g_nvn.queues[i].q);
+                }
+            }
+            dkMemBlockDestroy(h->owned_image);
+            h->owned_image = NULL;
+        }
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -8612,6 +8639,35 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     cut_drop(h->pool, ph, off, lead);
 }
 
+/* A native camera image (nvn.c o2n_nvn_native_texture): no camera feeds it
+   on a Switch 1, so it is zeroed storage of its own, never written again.
+   Ported from kbdfh98uv/Ounce2NX-MKW (MIT). */
+static bool blank_native_image(NvnTexHost *h, const DkImageLayout *layout, uint64_t bytes)
+{
+    uint32_t storage = (uint32_t)((bytes + DK_MEMBLOCK_ALIGNMENT - 1) &
+                                  ~(uint64_t)(DK_MEMBLOCK_ALIGNMENT - 1));
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, storage);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mb = memblock_create(&mm);
+    if (!mb) {
+        O2N_ERR("NVN: could not allocate a blank camera image (%ux%u)", h->width, h->height);
+        return false;
+    }
+    memset(dkMemBlockGetCpuAddr(mb), 0, storage);
+    dkImageInitialize(&h->img, layout, mb, 0);
+    h->owned_image = mb;
+    h->gpu = dkImageGetGpuAddr(&h->img);
+    h->bytes = h->ibytes = bytes;
+    h->ok = 1;
+    static bool noted;
+    if (!noted) {
+        noted = true;
+        O2N_INFO("NVN: native camera image: zeroed storage, no camera on a Switch 1");
+    }
+    return true;
+}
+
 static uint32_t tex_init(NvnCall *c)
 {
     const NvnTex *t = c->p[0];
@@ -8684,6 +8740,17 @@ static uint32_t tex_init(NvnCall *c)
     c->a[1] = 0;
     DkImageLayout l;
     if (!o2n_nvn_layout(t, &l)) {
+        /* A sparse texture with no layout fails, as its tile layout gave the
+           game no tiles either (kbdfh98uv/Ounce2NX-MKW 21460eb). */
+        if (c->a[4] || (t->flags & NVN_TEX_SPARSE)) {
+            if (t->flags & NVN_TEX_SPARSE) {
+                ONCE("NVN: a sparse texture (format 0x%x, target %u, flags 0x%x) has no Switch 1 "
+                     "layout; its initialization fails",
+                     t->format, t->target, t->flags);
+            }
+            tex_free(slot);
+            return k_fail;
+        }
         ONCE("NVN: texture format 0x%x (target %u) has no deko3d image; such textures are not "
              "drawn",
              t->format, t->target);
@@ -8691,6 +8758,17 @@ static uint32_t tex_init(NvnCall *c)
     }
     c->a[1] = dkImageLayoutGetSize(&l);
     c->a[2] = 0;
+    if (c->a[4]) { /* a native camera image */
+        if (!blank_native_image(h, &l, c->a[1])) {
+            tex_free(slot);
+            return k_fail;
+        }
+        c->a[2] = h->gpu;
+        NvnCensus *census = nvn_census(NULL);
+        census->tex++;
+        census->tex_bytes += h->bytes;
+        return 0;
+    }
     /* Levels left out (texture_size): the image is the chain from the cut
        on, lead bytes into the storage; the game keeps the whole chain's
        size (c->a[1]). */
@@ -8814,6 +8892,10 @@ static uint32_t tex_init(NvnCall *c)
             ONCE("NVN: a texture in virtual memory pool %u (offset 0x%lx) has no image; it is not "
                  "drawn",
                  h->pool, (unsigned long)t->off);
+            if (t->flags & NVN_TEX_SPARSE) {
+                tex_free(slot); /* kbdfh98uv/Ounce2NX-MKW 21460eb */
+                return k_fail;
+            }
             return 0;
         }
         h->gpu = ph->gpu + ioff;
@@ -24720,16 +24802,21 @@ static uint32_t multi_draw_args(uint64_t *base, uint32_t n, uint32_t stride, uin
 
 /* nvnCommandBufferMultiDraw*IndirectCount: deko3d draws a known number of
    indirect draws only, so the count is read on the CPU: the commands so far
-   are submitted and waited for. A stall; logged once. */
+   are submitted and waited for (at most MDC_WAIT_MS: mdc_wait). A stall;
+   logged once. */
 static void list_split(NvnQueueHost *q);
+static bool mdc_wait(NvnQueueHost *q);
 
 static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
 {
     ONCE("NVN: MultiDraw*IndirectCount: the draw count is read on the CPU (the queue waits for "
-         "the GPU each time)");
+         "the GPU each time, at most 250 ms)");
     ring_submit(q);
-    dkQueueWaitIdle(q->q);
+    const bool idle = mdc_wait(q);
     ring_begin(q);
+    if (!idle) {
+        return; /* the GPU has not written the count: no draws (mdc_wait) */
+    }
     DkCmdBuf cb = q->cb;
     const uint8_t *p = cap_cpu(r->count, 4); /* a whole block or a partial one */
     if (!p) {
@@ -24746,6 +24833,18 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
     uint32_t stride = r->stride ? r->stride : (idx ? 20u : 16u);
     uint64_t base = r->indirect;
     n = n ? multi_draw_args(&base, n, stride, idx ? 20u : 16u) : 0;
+    /* The GPU is idle here, so each draw's numbers are read too, and a draw
+       far out of range is left out. The work that writes them can be lost
+       to a failed GPU channel, and what the memory held before then reads
+       as a draw: in RalphElMurr's MKW 1.0.0 runs 114 and 115 a count of
+       1.0f and a read far past every pool faulted the GPU, and a new
+       channel failed at each restart (kbdfh98uv/Ounce2NX-MKW PR #1, MIT). */
+    uint64_t span = n ? (uint64_t)(n - 1) * stride + (idx ? 20u : 16u) : 0;
+    const uint8_t *args = n ? cap_cpu(r->indirect, span) : NULL;
+    if (args) {
+        armDCacheFlush((void *)(uintptr_t)args, span);
+    }
+    static uint32_t bad_told;
     for (uint32_t i = 0; i < n; i++) {
         /* Up to r->max draws in one record: the list ends here too once it
            has taken LIST_ENTS_MAX entries (cb stays the queue's buffer). */
@@ -24754,6 +24853,23 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         }
         if (!draw_ready(q, r->prim)) {
             break;
+        }
+        if (args) {
+            uint32_t w[5];
+            memcpy(w, args + (uint64_t)i * stride, idx ? 20 : 16);
+            /* count, instances, first index or vertex, base vertex
+               (indexed), base instance */
+            bool bad = w[0] > (1u << 24) || w[1] > (1u << 16) || w[2] > (1u << 27) ||
+                       (idx && ((int32_t)w[3] > (1 << 26) || (int32_t)w[3] < -(1 << 26))) ||
+                       w[idx ? 4 : 3] > (1u << 20);
+            if (bad) {
+                if (bad_told++ < 8) {
+                    O2N_ERR("NVN: MultiDraw*IndirectCount: draw %u of %u reads %08x %08x %08x "
+                            "%08x: out of range (left over in memory?); left out",
+                            i, n, w[0], w[1], w[2], w[3]);
+                }
+                continue;
+            }
         }
         uint64_t a = base + (uint64_t)i * stride;
         mk_indirect(q, a);
@@ -24782,6 +24898,117 @@ typedef struct {
     uint32_t value, mode;
 } EvSeen;
 static EvSeen g_ev_seen[NVN_MAX_QUEUES][2];
+
+/* multi_draw_count's wait for the GPU: at most MDC_WAIT_MS, as the ring's
+   wait for a slice (RING_SPILL_AFTER_MS, EVT149). The queue's GPU may wait
+   for an event a game thread sets, or a list of another queue not sent yet,
+   while that thread waits for this service's mailbox: a wait for good
+   stops the game (the EVT148 deadlock's kind). MKW 1.0.0 run 227 stopped so
+   at present 669: the service waited in dkQueueWaitIdle here for good
+   while five game threads waited for the mailbox (nvnTextureInitialize).
+   Past the bound the draws are left out and the service goes on; later
+   counts on that queue leave theirs out too until the GPU passes the fence
+   that ran late (no second wait on a queue known to be blocked). */
+#define MDC_WAIT_MS 250u
+static DkFence g_mdc_fence[NVN_MAX_QUEUES];
+static bool g_mdc_blocked[NVN_MAX_QUEUES];
+/* In the frame pacing window: waits, ticks in them, the longest; waits
+   past the bound; counts left out at once on a queue still blocked. */
+static uint64_t g_mdc_n, g_mdc_ticks, g_mdc_max, g_mdc_late, g_mdc_still;
+static uint64_t g_mdc_late_all;
+static uint32_t g_mdc_lines;
+static uint8_t wt_event_src(uint64_t gpu);
+static const char *wt_who(uint8_t src, char *buf, size_t size);
+
+/* The queue's GPU has passed the commands sent so far; false (draws left
+   out) past MDC_WAIT_MS or while an earlier wait's fence is still ahead. */
+static bool mdc_wait(NvnQueueHost *q)
+{
+    const uint32_t qi = (uint32_t)(q - g_nvn.queues);
+    if (qi >= NVN_MAX_QUEUES) {
+        dkQueueWaitIdle(q->q);
+        return true;
+    }
+    if (g_mdc_blocked[qi]) {
+        if (dkFenceWait(&g_mdc_fence[qi], 0) != DkResult_Success) {
+            g_mdc_still++;
+            return false;
+        }
+        g_mdc_blocked[qi] = false;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    /* dkQueueSignalFence's flush flag flushes the GPU's caches only: the
+       fence goes to the GPU with the queue's next flush (as in
+       dkQueueWaitIdle). Without it every wait ran its full 250 ms (MKW
+       run 228). */
+    dkQueueSignalFence(q->q, &g_mdc_fence[qi], true);
+    dkQueueFlush(q->q);
+    const bool ok =
+        dkFenceWait(&g_mdc_fence[qi], (int64_t)MDC_WAIT_MS * 1000000) == DkResult_Success;
+    const uint64_t d = armGetSystemTick() - t0;
+    g_mdc_n++;
+    g_mdc_ticks += d;
+    if (d > g_mdc_max) {
+        g_mdc_max = d;
+    }
+    if (ok) {
+        return true;
+    }
+    g_mdc_late++;
+    g_mdc_late_all++;
+    g_mdc_blocked[qi] = true;
+    if (g_mdc_lines < 16 || (g_mdc_late_all & 63) == 0) {
+        g_mdc_lines++;
+        /* Why: a failed channel, or the queue's last event wait not reached
+           by its word (who sets it: the queue that last signalled it, or a
+           game thread). */
+        const EvSeen *v = &g_ev_seen[qi][0];
+        const uint8_t *p = v->gpu ? gpu_cpu_any(v->gpu, 4) : NULL;
+        uint32_t now = 0;
+        if (p) {
+            armDCacheFlush((void *)(uintptr_t)p, 4);
+            memcpy(&now, p, 4);
+        }
+        char who[24], ev[192];
+        if (v->gpu) {
+            snprintf(ev, sizeof(ev),
+                     "its last event wait (record %lu of %lu) is for %u at GPU 0x%lx, last "
+                     "signalled by %s; the word reads %u%s",
+                     (unsigned long)v->rec, (unsigned long)q->records, v->value,
+                     (unsigned long)v->gpu, wt_who(wt_event_src(v->gpu), who, sizeof(who)), now,
+                     !p                                  ? " (no CPU address)"
+                     : (int32_t)(now - v->value) >= 0 ? " (reached)"
+                                                      : " (NOT reached: the GPU waits there)");
+        } else {
+            snprintf(ev, sizeof(ev), "it has made no event wait");
+        }
+        /* Longer than a log line: in pieces (o2n_log_long). */
+        o2n_log_long(O2N_LOG_ERROR,
+                     "NVN: MultiDraw*IndirectCount: queue %u's GPU did not pass the commands "
+                     "before it in %u ms (present %lu, %lu such in all; channel %s, an event "
+                     "wait %s); its draws are left out and the service goes on; %s",
+                     qi + 1, MDC_WAIT_MS, (unsigned long)g_presents_seen,
+                     (unsigned long)g_mdc_late_all,
+                     dkQueueIsInErrorState(q->q) ? "FAILED" : "not in error",
+                     ev_wait_ahead(&g_rings[qi]) ? "may be ahead" : "not ahead", ev);
+    }
+    return false;
+}
+
+/* With each frame pacing summary (frames: the window's). */
+static void mdc_window_log(uint64_t frames)
+{
+    if (!frames || (!g_mdc_n && !g_mdc_still)) {
+        return;
+    }
+    O2N_INFO("NVN: MultiDraw*IndirectCount: %lu waits for the GPU to read a count in these "
+             "frames, %lu ms in all, the longest %lu ms; %lu ran past %u ms and %lu more found "
+             "the queue still blocked (their draws left out)",
+             (unsigned long)g_mdc_n, (unsigned long)(armTicksToNs(g_mdc_ticks) / 1000000ull),
+             (unsigned long)(armTicksToNs(g_mdc_max) / 1000000ull), (unsigned long)g_mdc_late,
+             MDC_WAIT_MS, (unsigned long)g_mdc_still);
+    g_mdc_n = g_mdc_ticks = g_mdc_max = g_mdc_late = g_mdc_still = 0;
+}
 
 /* NVN event signals and waits: GPU semaphores on the event's word. */
 /* Diagnostics: O2N_SD_ROOT "/drawfix.txt" holds a mask (read once, at the
@@ -31715,11 +31942,19 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
                      g_ovl.draws10 / 10, g_ovl.draws10 % 10, g_dk_errors);
         ovl_line(px, 0, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x1D3557));
     }
-    o2n_snprintf(t, sizeof(t), " game %u svc/s  %u IPC/s  RomFS %u reads/s %u.%u MB/s  "
-                               "shaders %u",
-                 g_ovl.svc_s, g_ovl.ipc_s, g_ovl.rreads_s, g_ovl.rmb10_s / 10,
-                 g_ovl.rmb10_s % 10, g_shaders_loaded);
-    ovl_line(px, 1, t, OVL_RGB(0xD8DEE8), bg);
+    /* With a stall or a supervisor that stopped coming round: where it is and
+       what the runtime has in flight on the SD card (boot.c
+       o2n_sup_watch_text; run 231's log file kept nothing of its last 60 s). */
+    const bool watch = o2n_sup_watch_text(t, sizeof(t), stall_ms != 0, 0) != 0;
+    if (watch) {
+        ovl_line(px, 1, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x8A3A00));
+    } else {
+        o2n_snprintf(t, sizeof(t), " game %u svc/s  %u IPC/s  RomFS %u reads/s %u.%u MB/s  "
+                                   "shaders %u",
+                     g_ovl.svc_s, g_ovl.ipc_s, g_ovl.rreads_s, g_ovl.rmb10_s / 10,
+                     g_ovl.rmb10_s % 10, g_shaders_loaded);
+        ovl_line(px, 1, t, OVL_RGB(0xD8DEE8), bg);
+    }
     /* Red once less is free than the GPU maps keep for the game. */
     uint64_t avail = g_ovl.mem_total > g_ovl.mem_used ? g_ovl.mem_total - g_ovl.mem_used : 0;
     o2n_snprintf(t, sizeof(t), " memory %lu/%lu MiB used  free %lu (lowest %lu)  runtime heap "
@@ -31728,6 +31963,9 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
                  (unsigned long)(avail >> 20), (unsigned long)(g_ovl.mem_low_free >> 20),
                  (unsigned long)(g_ovl.rt_heap >> 20), (unsigned long)(g_ovl.rt_arena >> 20));
     ovl_line(px, 2, t, avail < g_map_headroom ? OVL_RGB(0xFF8A80) : OVL_RGB(0xD8DEE8), bg);
+    if (watch && o2n_sup_watch_text(t, sizeof(t), true, 1)) {
+        ovl_line(px, 2, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x8A3A00)); /* the card, over memory */
+    }
     char recent[OVL_LOG_LINES][OVL_COLS + 1];
     size_t n = o2n_log_recent(&recent[0][0], sizeof(recent[0]), OVL_LOG_LINES);
     for (size_t i = 0; i < OVL_LOG_LINES; i++) {
@@ -35726,6 +35964,7 @@ static void fp_window_log(void)
     }
     wt_window_log(n);
     dkq_window_log(n);
+    mdc_window_log(n);
     uint64_t ld = armTicksToNs(g_fp.w.ld) / n / 100000ull;
     uint64_t ldr = armTicksToNs(g_fp.w.ld_read) / n / 100000ull;
     uint64_t bk = armTicksToNs(g_fp.w.blk) / n / 100000ull;

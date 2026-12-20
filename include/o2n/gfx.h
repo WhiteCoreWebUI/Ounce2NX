@@ -91,6 +91,14 @@ extern O2nGfxRuntime g_o2n_gfx;
 extern const O2nHookDef g_o2n_gfx_hooks[];
 extern const uint32_t g_o2n_gfx_hook_count;
 
+/* The SDK's own nn::os::CreateSystemEvent, which the offline GameChat room
+   event is made with; boot finds it by name (0 when the SDK lacks it). */
+#define O2N_GFX_CREATE_SYSTEM_EVENT                                                               \
+    "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
+void o2n_gfx_set_create_system_event(uint64_t address);
+void o2n_gfx_set_chat_room_bytes(uint32_t bytes);
+bool o2n_gfx_hook_enabled(uint32_t index);
+
 /* Runs op on the service thread and returns its result. Safe on game threads.
    Fails without the service thread. If op has not finished after timeout_ms
    (libnx waits for display buffers without a timeout), presenting is marked
@@ -158,6 +166,11 @@ bool o2n_gfx_service_start(void);
    driver's transfer memory (*tmem), then the boot framebuffers in one
    block (*fb, as libnx's framebufferCreate sizes them). Returns both. */
 uint64_t o2n_gfx_start_heap(uint64_t *tmem, uint64_t *fb);
+/* Boot, before the graphics start's heap is taken: the GPU driver's
+   transfer memory, mib MiB (game.ini gpu_driver_mib). Returns the bytes
+   above the default, by which the runtime heap has to grow
+   (o2n_launcher_heap_grow). */
+uint64_t o2n_gfx_set_driver_memory(uint32_t mib);
 /* Takes both blocks of o2n_gfx_start_heap from the runtime heap now, while
    one free block holds them, and keeps them for the graphics start: libnx
    asks for each in one allocation, and later boot steps (a DLC's tables)
@@ -464,6 +477,9 @@ uint32_t o2n_nvn_map_first_forced(void);
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
+/* false (game.ini runtime_threads = lean): no shader prefetch thread; a
+   shader is read from the pack when first drawn. Boot. */
+void o2n_nvn_set_prefetch_thread(bool on);
 /* shader_code_ahead (o2n/config.h, o2n/codeblk.h O2N_CODE_AHEAD_*) and
    shader_code_small. Boot. */
 void o2n_nvn_set_code_ahead(uint32_t mode, bool small);

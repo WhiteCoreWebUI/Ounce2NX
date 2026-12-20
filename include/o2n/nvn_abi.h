@@ -271,6 +271,27 @@ typedef struct {
 } NvnTexBuilder;
 _Static_assert(sizeof(NvnTexBuilder) <= 96, "NVNtextureBuilder");
 
+/* NVN2 native images: Mario Kart World's offline GameChat makes its local
+   camera textures from them. Ported from kbdfh98uv/Ounce2NX-MKW (MIT). */
+typedef struct {
+    void *dev;
+    uint32_t handle, permission, format;
+} NvnNativeImageBuilder;
+_Static_assert(offsetof(NvnNativeImageBuilder, dev) == 0x00, "NVNnativeImageBuilder device");
+_Static_assert(offsetof(NvnNativeImageBuilder, handle) == 0x08, "NVNnativeImageBuilder handle");
+_Static_assert(offsetof(NvnNativeImageBuilder, permission) == 0x0c,
+               "NVNnativeImageBuilder permission");
+_Static_assert(offsetof(NvnNativeImageBuilder, format) == 0x10, "NVNnativeImageBuilder format");
+
+/* What the runtime keeps in an opaque native image after Initialize. */
+typedef struct {
+    void *dev;
+    uint32_t format;
+    int32_t width, height;
+    uint32_t magic;
+} NvnNativeImage;
+_Static_assert(sizeof(NvnNativeImage) == 24, "native image ABI size");
+
 /* NVNtexture: 0x80 bytes in newer SDKs. The DkImage (also 0x80) is in the
    texture table. */
 #define NVN_TEX_MAGIC NVN_MAGIC('O', 'T', 'E', 'X')
@@ -299,6 +320,9 @@ typedef struct {
     uint8_t reserved2[2];
 } NvnTex;
 _Static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
+bool o2n_nvn_native_initialize(NvnNativeImage *image, const NvnNativeImageBuilder *b);
+void o2n_nvn_native_finalize(NvnNativeImage *image);
+bool o2n_nvn_native_texture(NvnTex *tex, const NvnNativeImage *image);
 
 /* NVNtextureView: 16 bytes in newer SDKs (a game keeps one in a 16-byte
    stack slot). */

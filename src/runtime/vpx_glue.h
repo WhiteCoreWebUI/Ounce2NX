@@ -15,6 +15,9 @@
 #include "vpx/vpx_decoder.h"
 
 #define O2N_VPX_THREADS 3
+/* The threads each libvpx decoder gets: O2N_VPX_THREADS, or 1 with
+   game.ini runtime_threads = lean (o2n_vpx_set_threads, o2n/vdec.h). */
+extern int g_o2n_vpx_threads;
 #define O2N_VPX_FB_MAX 24
 
 typedef struct {

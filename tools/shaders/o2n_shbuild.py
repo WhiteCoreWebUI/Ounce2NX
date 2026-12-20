@@ -112,6 +112,9 @@ Retries, each reported in results.tsv:
   - a compute shader with more than 16 storage buffers (Switch 2 compute
     shaders read their uniform buffers through global memory too):
     translated again reading those as uniform buffers;
+  - uam's register allocation gave up (error -4): translated again with
+    expressions at most 8 operations deep (a chain of partial sums is no
+    longer one tree at its last use that keeps every value it reads live);
   - a uam crash or timeout: compiled again without 'precise' (which only
     forbids fusing and reordering float operations). Such modules are
     marked in results.tsv and summary.txt. A crashing uam writes no core
@@ -1766,6 +1769,35 @@ def sbuf_retry(opts, jobs, comp, fails):
     return {j["key"] for j in todo}
 
 
+
+# uam's error when its register allocation gives up (nv50_ir_generate_code: -4)
+RA_FAILED = "Error compiling program: -4"
+# The depth ra_retry asks for: chains of partial sums end every few operations
+RA_EXPR_DEPTH = 8
+
+
+def ra_retry(opts, jobs, comp, fails):
+    """uam's register allocation gives up (error -4) on a shader that keeps
+    too many values live at once to spill: the translator moves each
+    single-use temporary into its use, so a chain of partial sums becomes
+    one tree at its last use, and every value the chain reads (texture
+    results, say) stays live up to there. Translated again with
+    expressions RA_EXPR_DEPTH operations deep kept as assignments where they
+    are computed ("expr_depth"; the same operations, in the same order)."""
+    todo = [j for j in jobs if not j.get("expr_depth") and j["key"] in comp and
+            comp[j["key"]][0] != 0 and RA_FAILED in comp[j["key"]][1]]
+    if not todo:
+        return set()
+    for j in todo:
+        j["expr_depth"] = RA_EXPR_DEPTH
+    translate(opts, todo, fails)
+    save_jobs(opts, jobs)
+    ok = [j for j in todo if j["key"] not in fails]
+    compile_all(opts, comp, ok)
+    print("o2n_shbuild: register allocation retry: %d translated again, %d compile now" % (
+        len(todo), sum(comp[j["key"]][0] == 0 for j in ok)), flush=True)
+    return {j["key"] for j in todo}
+
 # --- second version (without the predicated block step) --------------------------
 
 def warps(gprs):
@@ -2098,6 +2130,7 @@ def main():
     comp = {}
     compile_all(opts, comp, [j for j in jobs if j["key"] not in fails])
     retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)
+    retried |= ra_retry(opts, jobs, comp, fails)
     picked = second_version(opts, jobs, comp, fails, redo | retried) if opts.second else {}
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
 
@@ -2118,8 +2151,11 @@ def main():
                     extra = [note] if note else []
                     if j.get("swap_of"):
                         extra.append("replaces %s (shader_swap)" % j["swap_of"])
-                    if k in retried:
+                    if k in retried and j.get("sampler_types"):
                         extra.append("textureSize types %s" % json.dumps(j.get("sampler_types")))
+                    if j.get("expr_depth"):
+                        extra.append("expressions at most %d deep (register allocation retry)" %
+                                     j["expr_depth"])
                     if j.get("image_formats"):
                         extra.append("image formats %s" % json.dumps(j["image_formats"]))
                     if j.get("layer_clamp"):

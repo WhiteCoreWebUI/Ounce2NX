@@ -154,7 +154,7 @@ static bool codec_open(VdDec *d, uint32_t k)
     /* libvpx's threads count against the application's 96, which a Switch 2
        game may nearly fill: only what is free beyond a margin of 2 for the
        game. 1 decodes on the worker alone. */
-    int threads = O2N_VPX_THREADS;
+    int threads = g_o2n_vpx_threads;
     {
         u64 lim = 0;
         s64 cur = 0, max = 0;
@@ -166,7 +166,7 @@ static bool codec_open(VdDec *d, uint32_t k)
             if (spare < threads - 1) {
                 threads = spare > 0 ? (int)spare + 1 : 1;
                 O2N_INFO("vdec: %ld of %ld threads in use: libvpx gets %d thread(s), not %d",
-                         (long)cur, (long)max, threads, O2N_VPX_THREADS);
+                         (long)cur, (long)max, threads, g_o2n_vpx_threads);
             }
         }
     }
@@ -483,7 +483,7 @@ bool o2n_vdec_start(void)
     if (ok) {
         O2N_INFO("vdec: nn::codec decoder worker up (priority 0x%x, cores 0x%x, %d libvpx "
                  "threads); picture conversion self-test %s",
-                 WORKER_PRIO, WORKER_CORES, O2N_VPX_THREADS, bad ? "FAILED" : "ok");
+                 WORKER_PRIO, WORKER_CORES, g_o2n_vpx_threads, bad ? "FAILED" : "ok");
     }
     return ok;
 }

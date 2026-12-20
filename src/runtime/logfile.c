@@ -62,6 +62,23 @@ static uint64_t g_unsynced;
 static uint32_t g_force_req; /* o2n_logfile_request_sync */
 static O2nLogFileStats g_st;
 
+/* The card's reads first (o2n/cardq.h): with a room function
+   (o2n_logfile_set_room), a write goes in pieces of ROOM_PIECE and each
+   piece, and each fsync, first waits for the reads, unless the pump must
+   reach the card now (g_now: a stop, a crash, a sync asked for). g_room_ns:
+   what the pump under way waited so far. */
+#define ROOM_PIECE (64u << 10)
+static uint64_t (*g_room)(uint64_t run_ns);
+static bool g_now;
+static uint64_t g_room_ns;
+
+static void room(void)
+{
+    if (g_room && !g_now) {
+        g_room_ns += g_room(g_room_ns);
+    }
+}
+
 static uint64_t g_pump_bytes; /* bytes the pump under way handed to the file */
 static u64 g_pump_write_ticks, g_pump_sync_ticks; /* its writes and fsync */
 
@@ -86,14 +103,12 @@ static bool file_open(void)
 
 /* One write of n bytes at the file's end, at the card's low priority (the
    game's reads first). The card queue's counters see it (o2n/cardq.h). */
-static void file_put(const char *p, uint32_t n)
+static void file_put_one(const char *p, uint32_t n)
 {
-    if (!n || !file_open()) {
-        return;
-    }
+    room();
     fsSetPriority(FsPriority_Low);
-    o2n_cardq_file_begin(&g_o2n_cardq);
     const u64 t0 = armGetSystemTick();
+    o2n_cardq_file_begin(&g_o2n_cardq, t0);
     bool ok;
     if (g_own) {
         ok = R_SUCCEEDED(fsFileWrite(&g_ff, g_off, p, n, FsWriteOption_None));
@@ -114,14 +129,26 @@ static void file_put(const char *p, uint32_t n)
     g_last_write = t1;
 }
 
+static void file_put(const char *p, uint32_t n)
+{
+    if (!n || !file_open()) {
+        return;
+    }
+    const uint32_t piece = g_room && !g_now ? ROOM_PIECE : n;
+    for (uint32_t at = 0; at < n; at += piece) {
+        file_put_one(p + at, n - at < piece ? n - at : piece);
+    }
+}
+
 static void file_sync(void)
 {
     if (!file_open()) {
         return;
     }
+    room();
     fsSetPriority(FsPriority_Low);
-    o2n_cardq_file_begin(&g_o2n_cardq);
     const u64 t0 = armGetSystemTick();
+    o2n_cardq_file_begin(&g_o2n_cardq, t0);
     if (g_own) {
         fsFileFlush(&g_ff);
     } else {
@@ -249,6 +276,11 @@ bool o2n_logfile_move(void *fs)
     return true;
 }
 
+void o2n_logfile_set_room(uint64_t (*fn)(uint64_t run_ns))
+{
+    g_room = fn;
+}
+
 void o2n_logfile_request_sync(void)
 {
     __atomic_store_n(&g_force_req, 1u, __ATOMIC_RELEASE);
@@ -285,12 +317,15 @@ static bool pump(bool force)
     }
     g_pump_bytes = 0;
     g_pump_write_ticks = g_pump_sync_ticks = 0;
+    g_now = force;
+    g_room_ns = 0;
     const uint64_t writes0 = g_st.writes;
     const u64 t0 = armGetSystemTick();
     size_t lines = o2n_log_drain(sink, NULL);
     bool wrote = false;
     if (file_open()) {
         const bool req = __atomic_exchange_n(&g_force_req, 0u, __ATOMIC_ACQ_REL) != 0;
+        g_now = force || req;
         const u64 now = armGetSystemTick();
         const uint32_t d = o2n_logflush_due(&g_rule, g_have, armTicksToNs(now - g_last_write),
                                             g_unsynced, armTicksToNs(now - g_last_sync),
@@ -312,12 +347,14 @@ static bool pump(bool force)
     if (armTicksToNs(t3 - t0) >= LOG_PUMP_SLOW_NS && slow_told < 64) {
         slow_told++;
         O2N_INFO("log file: %lu lines (%lu KiB) in %lu ms: %lu ms in %lu writes to the card (%lu "
-                 "KiB written in all), %lu ms in the flush (fsync)",
+                 "KiB written in all), %lu ms in the flush (fsync), %lu ms waiting for the "
+                 "card's reads",
                  (unsigned long)lines, (unsigned long)(g_pump_bytes >> 10),
                  (unsigned long)(armTicksToNs(t3 - t0) / 1000000ull),
                  (unsigned long)(armTicksToNs(g_pump_write_ticks) / 1000000ull),
                  (unsigned long)(g_st.writes - writes0), (unsigned long)(g_st.bytes >> 10),
-                 (unsigned long)(armTicksToNs(g_pump_sync_ticks) / 1000000ull));
+                 (unsigned long)(armTicksToNs(g_pump_sync_ticks) / 1000000ull),
+                 (unsigned long)(g_room_ns / 1000000ull));
     }
     __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
     return wrote;

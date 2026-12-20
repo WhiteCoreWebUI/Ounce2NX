@@ -71,6 +71,7 @@ typedef struct {
     bool scale_ticks;
     int main_core; /* the core its main thread starts on (0..2) */
     int main_prio; /* its main thread's priority (NPDM) */
+    uint64_t core_mask; /* game_cores = 6: the CoreMask the game is told (0: the real one) */
     bool core3;    /* fourth_core on: the game's core 3 is the console's core 3 */
     bool service3; /* fourth_core on or service: the graphics service thread
                       prefers the console's core 3 (gfx_service.c) */

@@ -94,6 +94,10 @@ extern uint64_t g_o2n_unpin_count; /* commit_asm.s: pinned threads let go at the
 #define RECLAIM_HURRY_PRIORITY 27
 #define RECLAIM_HURRY_CORE 1
 #define RECLAIM_HURRY_CORES 0x6
+/* A read of the game's memory that may fault, from a thread lowered for one
+   of those (o2n_reclaim_read_up): the supervisor's own priority (boot.c
+   SUPERVISOR_PRIORITY), above every game thread. */
+#define RECLAIM_READ_PRIORITY 24
 #define RECLAIM_MAX_RUNS 16384
 /* A prescan reads at most this many chunks (1 GiB at 64 KiB); the next one
    goes on from there. */
@@ -157,6 +161,10 @@ static struct {
     uint64_t kept_reused_runs, kept_reused_left;
     uint64_t pack_bytes; /* packed by passes, in all */
     uint64_t sections;   /* pauses given up for a thread that stayed in a section */
+    /* Packing pauses that could not pause the game (not for a section), the
+       last such result, and threads not started yet that pauses went past. */
+    uint64_t pack_stopped, pack_unstarted;
+    uint32_t pack_stop_rc;
 } g_stat;
 
 /* memory_backoff_ms (o2n/config.h). Near the limit (EVT121, EVT124, EVT127)
@@ -332,7 +340,8 @@ static bool g_block_readable;
    user exception slot, which a game thread waiting for memory after a
    failed map holds for up to 2 s (commit_asm.s) while it waits for this
    very pass. The reads still go through o2n_safe_all_zero for a page locked
-   after the query. */
+   after the query (an IPC request's buffer), at the supervisor's own priority
+   (scan_chunk, o2n_reclaim_read_up). */
 static int scan_all_zero(const void *p, size_t n)
 {
     uint64_t a = (uint64_t)(uintptr_t)p;
@@ -371,8 +380,10 @@ static bool scan_chunk(void *ctx, uint64_t addr)
         return true;
     }
     g_scan.chunks++;
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
     int32_t z = o2n_commit_zero_runs(&g_o2n_commit, addr, RECLAIM_MIN_PAGES, scan_all_zero,
                                      add_run, NULL);
+    o2n_reclaim_read_down(up);
     if (z > 0) {
         g_scan.zero_pages += (uint64_t)z;
     }
@@ -493,13 +504,13 @@ static bool in_spans(uint64_t addr, uint64_t size)
 /* 1 if the chunk reads all zero, 0 if not, -1 if a page could not be read. */
 static int own_chunk_zero(uint64_t addr)
 {
-    for (uint64_t off = 0; off < OWN_CHUNK; off += OWN_PAGE) {
-        int z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
-        if (z != 1) {
-            return z;
-        }
+    const int up = o2n_reclaim_read_up(); /* the reads may fault */
+    int z = 1;
+    for (uint64_t off = 0; off < OWN_CHUNK && z == 1; off += OWN_PAGE) {
+        z = o2n_safe_all_zero((const void *)(uintptr_t)(addr + off), OWN_PAGE);
     }
-    return 1;
+    o2n_reclaim_read_down(up);
+    return z;
 }
 
 /* With own-memory reclaims: consecutive all-zero chunks become runs of at most
@@ -1162,6 +1173,7 @@ static bool pack_batch(uint32_t n, uint64_t *got)
     uint32_t handles[O2N_GATE_MAX_THREADS];
     uint8_t at[O2N_GATE_MAX_THREADS];
     bool paused[O2N_GATE_MAX_THREADS];
+    uint32_t later[O2N_GATE_MAX_THREADS], nlater = 0;
     bool section = false;
     /* No shader code drop may unmap a chunk this pause reads (o2n/pack.h). */
     if (!o2n_pack_pause_begin()) {
@@ -1196,11 +1208,32 @@ static bool pack_batch(uint32_t n, uint64_t *got)
         if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
             continue;
         }
+        /* As in a reclaim pass: a thread not started yet (InvalidState) is
+           tried again once the others are paused. MKW makes one it does not
+           start during its first loading: up to then every packing pause
+           stopped at it, and nothing was ever packed (29600 chunks read and
+           let go in one run). */
         s32 idx = -1;
         if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
+            if (rc == KERNELRESULT(InvalidState)) {
+                later[nlater++] = i;
+                continue;
+            }
+            g_stat.pack_stop_rc = rc;
             ok = false;
         }
     }
+    for (uint32_t k = 0; ok && k < nlater; k++) {
+        uint32_t i = later[k];
+        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
+        paused[i] = R_SUCCEEDED(rc);
+        if (!paused[i] && rc != KERNELRESULT(InvalidState) && rc != KERNELRESULT(InvalidHandle)) {
+            g_stat.pack_stop_rc = rc;
+            ok = false;
+        }
+        g_stat.pack_unstarted += !paused[i];
+    }
+    g_stat.pack_stopped += !ok && !section;
     bool done[PACK_BATCH] = {0};
     if (ok) {
         memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
@@ -1429,6 +1462,26 @@ typedef struct {
    once the run watchdog gave it its own priority back (boot.c) because it
    got no CPU there: later passes keep its priority. */
 volatile uint32_t g_o2n_reclaim_low;
+
+int o2n_reclaim_read_up(void)
+{
+    s32 was;
+    if (R_FAILED(svcGetThreadPriority(&was, CUR_THREAD_HANDLE)) ||
+        was <= RECLAIM_HURRY_PRIORITY ||
+        R_FAILED(svcSetThreadPriority(CUR_THREAD_HANDLE, RECLAIM_READ_PRIORITY))) {
+        return -1;
+    }
+    return was;
+}
+
+void o2n_reclaim_read_down(int was)
+{
+    /* Not lowered again once the run watchdog gave the supervisor its
+       priority back meanwhile (2 stays). */
+    if (was >= 0 && __atomic_load_n(&g_o2n_reclaim_low, __ATOMIC_ACQUIRE) != 2) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)was);
+    }
+}
 
 static void low_enter(LowPrio *l)
 {
@@ -2843,12 +2896,13 @@ void o2n_heap_text(char *buf, size_t cap, bool largest)
 {
     struct mallinfo mi = mallinfo();
     uint64_t arena = (uint64_t)mi.arena, inside = (uint64_t)mi.fordblks;
+    const uint64_t heap = o2n_launcher_heap();
     int n = snprintf(buf, cap, "%lu of %lu KiB taken, %lu in use, %lu free in it",
-                     (unsigned long)(arena >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 10),
+                     (unsigned long)(arena >> 10), (unsigned long)(heap >> 10),
                      (unsigned long)((uint64_t)mi.uordblks >> 10),
                      (unsigned long)(inside >> 10));
     if (largest && n > 0 && (size_t)n < cap) {
-        uint64_t left = arena < O2N_LAUNCHER_HEAP ? O2N_LAUNCHER_HEAP - arena : 0;
+        uint64_t left = arena < heap ? heap - arena : 0;
         snprintf(buf + n, cap - (size_t)n, ", largest block %lu KiB",
                  (unsigned long)(largest_block(left + inside + (64u << 10)) >> 10));
     }
@@ -2879,7 +2933,7 @@ void o2n_reclaim_log_status(bool final)
     if (g_heap_most > g_heap_logged || final) {
         g_heap_logged = g_heap_most;
         O2N_INFO("memory: the runtime heap had at most %lu KiB taken (of %lu MiB)",
-                 (unsigned long)(g_heap_most >> 10), (unsigned long)(O2N_LAUNCHER_HEAP >> 20));
+                 (unsigned long)(g_heap_most >> 10), (unsigned long)(o2n_launcher_heap() >> 20));
     }
     if (!g_ready || !g_stat.passes) {
         return;
@@ -2894,6 +2948,12 @@ void o2n_reclaim_log_status(bool final)
                   (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
                   (unsigned long)(free_bytes() >> 20), (unsigned long)(resource_left() >> 10),
                   final ? "; final" : "");
+    if (g_stat.pack_stopped || g_stat.pack_unstarted) {
+        O2N_INFO("memory packing: %lu pauses could not pause the game (last 0x%x); %lu times a "
+                 "thread not started yet was left as it was",
+                 (unsigned long)g_stat.pack_stopped, g_stat.pack_stop_rc,
+                 (unsigned long)g_stat.pack_unstarted);
+    }
     if (g_stat.zr_rounds) {
         O2N_INFO("memory reclaim: background RAM compression rounds %lu, %lu us of work a round "
                  "on average; urgent passes %lu (%lu for a thread waiting or a failed map)",

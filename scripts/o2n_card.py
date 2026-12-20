@@ -45,6 +45,16 @@ def owned(path):
     return path
 
 
+def open_local(local):
+    """A local file to read: a path, or an object with open() and size (a
+    packed RomFS part read from its folder, tools/host/o2n_romfs_pack.py)."""
+    return local.open() if hasattr(local, "open") else open(local, "rb")
+
+
+def local_size(local):
+    return local.size if hasattr(local, "open") else os.path.getsize(local)
+
+
 def file_sha256(f, offset, length):
     h = hashlib.sha256()
     f.seek(offset)
@@ -67,7 +77,7 @@ def sample_offsets(size):
 
 def copy_range(src, base, size, dst, progress=None):
     """size bytes of the file src from base into a new file dst."""
-    with open(src, "rb") as f, open(dst, "wb") as o:
+    with open_local(src) as f, open(dst, "wb") as o:
         f.seek(base)
         left = size
         while left > 0:
@@ -190,7 +200,7 @@ class Card:
         path.part, checked; nothing when path holds them already. Returns the
         size."""
         path = owned(path)
-        size = os.path.getsize(local) - base if size is None else size
+        size = local_size(local) - base if size is None else size
         check = self.checks[1 if full else 0]
         if self.same(local, base, size, path, full):
             # Counted as done, so a progress (the app's bar) moves while
@@ -349,7 +359,13 @@ class FtpCard(Card):
         for p in owned(path).strip("/").split("/"):
             cur += "/" + p
             if cur not in self.made and not self.exists(cur):
-                self.ftp.mkd(cur)
+                try:
+                    self.ftp.mkd(cur)
+                except error_perm as e:
+                    # DBI's FTP lists /switch but refuses CWD into some
+                    # folders; its MKD then says the folder exists.
+                    if "exist" not in str(e).lower():
+                        raise
             self.made.add(cur)
 
     def rename(self, src, dst):
@@ -382,7 +398,7 @@ class FtpCard(Card):
         return h.hexdigest()
 
     def holds(self, local, base, size, path, full):
-        with open(local, "rb") as f:
+        with open_local(local) as f:
             if full:
                 return self.sha256(path) == file_sha256(f, base, size)
             return all(self.range_sha256(path, off, n) == file_sha256(f, base + off, n)
@@ -397,7 +413,7 @@ class FtpCard(Card):
         # A STOR with no bytes makes an empty file: game data has some.
         if have < size or on_card is None:
             progress.skip = have
-            with open(local, "rb") as f:
+            with open_local(local) as f:
                 f.seek(base + have)
                 self.ftp.storbinary(("APPE " if have else "STOR ") + owned(part),
                                     Slice(f, size - have), blocksize=1 << 16,
@@ -473,7 +489,7 @@ class LocalCard(Card):
 
     def holds(self, local, base, size, path, full):
         ranges = [(0, size)] if full else sample_offsets(size)
-        with open(local, "rb") as a, open(self.at(path), "rb") as b:
+        with open_local(local) as a, open(self.at(path), "rb") as b:
             return all(file_sha256(a, base + off, n) == file_sha256(b, off, n)
                        for off, n in ranges)
 
@@ -658,7 +674,7 @@ def ftp_connect():
     port = int(os.environ.get("O2N_FTP_PORT", "5000"))
     ftp = FTP()
     try:
-        ftp.connect(host, port, timeout=20)
+        ftp.connect(host, port, timeout=int(os.environ.get("O2N_FTP_TIMEOUT", "20")))
     except OSError as e:
         raise CardError("cannot reach %s:%d (%s). Is the FTP app running on the console?" %
                         (host, port, e))
