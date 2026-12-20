@@ -2861,6 +2861,31 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### The Sacred Forest Meadow's white shapes (fork issue #11, 12-20)
+
+BakedMountain92's EVT220 run (Grass, Tall grass and ivy, Plants: On (test)): the Meadow's ground and
+walls covered with white leaf-shaped flecks that the bloom made glow like snow, black ones at night; the
+same in Kokiri Forest. The grass shaders are not the cause, and neither is the grass shadow map
+(EVT221 blamed its ambient term; Grass shadows were Off in this run):
+- Both of the tester's logs say `shader eb021183bf9b0092 is not in the shader pack`, and the same of
+  `bc9d26e29a45e6b6` and `4c7d6be5a7717c8d` in the Meadow (the earlier Kokiri log: the first and last).
+  By the Foliage pack's shading models these are the colour passes of moss, stone and flower. Their
+  pack has 43,811 shaders and no fix pack; ours has all three, and our logs have 0 missing.
+- Their depth pre-passes (65a079a285d693a0, e6df2f14035e7be7, 839241636fce850a) drew in every frame
+  (depth #3 in the pass lines) and write depth and a colour of 1.0. With no colour pass over that depth,
+  each pebble, tuft of moss and flower stays an open white surface, as the plants did in EVT184.
+- The turf cards are not holes: turf4's colour and pre-pass shaders store the same positions op for op
+  too (bit casts aside), as turf1's do (EVT222), so the equal depth test holds.
+- Why their build left the three out cannot be seen from here; with today's tools the three build. A
+  mesh shader that a list (one probe, hidden vertices, register caps) or `--hoist` could not build was
+  dropped from the pack whole, and the mesh build's stamp then kept that result for every later build.
+
+So o2n_meshbuild.py builds such a shader again without its extras (then without `--fast`), with a
+FALLBACK line and `mesh/out/fallback.txt`; only what no form builds stays out, and o2n_shbuild.py keeps
+the mesh build for the next one only when nothing failed. A tester whose log names a shader as
+missing rebuilds with `o2n_shbuild.py --keys logs/shaders-missing.txt` (its usage). Nothing changes on
+our card.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges

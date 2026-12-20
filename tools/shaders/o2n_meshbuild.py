@@ -49,6 +49,13 @@ with; 128 and 112 bytes instead of 752 under its --maxregs of 128.
 --maxregs=<list>: the compute shaders of the list ("<key> <n>" a line) get at most n registers; what does
 not fit goes to the GPU's local memory. A partition of the Maxwell GPU holds 512 registers a thread's lane: a
 shader of 255 has two warps there, one of 64 eight, and while one waits for memory another can run.
+
+A shader the lists or --hoist cannot build (a refusal of o2n_probe.py or o2n_hidden.py, a failed compile) is
+built again without them, as the game wrote it, and then also without --fast; each such shader gets a
+FALLBACK line and a line in fallback.txt. Only what no form builds goes to failed.txt and stays out of the
+pack. A missing colour shader is worse than a slower one: its draws are left out, and where its depth
+pre-pass still draws (the plants' twins write depth and a white colour) the scene shows white shapes that
+the bloom makes glow (Ocarina of Time's moss, stones and flowers in a tester's pack, fork issue #11).
 """
 import concurrent.futures as cf
 import json
@@ -214,20 +221,39 @@ def main():
     for d in ("dksh", "meta", "glsl"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
     jobs = json.load(open(jobs_path))
-    ok, failed = 0, []
+
+    def one(j):
+        """None when the whole recipe built j, else why it did not (j then built in a plainer form)."""
+        tries = [(fast, hidden, light, probe, regs, hoist), (fast, None, False, None, None, False)]
+        if fast:
+            tries.append((False, None, False, None, None, False))
+        why = None
+        for f, hd, lt, pb, rg, ho in tries:
+            try:
+                build(uam, gdir, out, j, indexed, direct, direct_task, f, flat, hd, lt, pb, rg, ho)
+                return why
+            except (OSError, ValueError) as e:
+                why = why or str(e)
+        raise ValueError(why)
+
+    ok, failed, plain = 0, [], []
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat,
-                                     hidden, light, probe, regs, hoist)) for j in jobs]
+        futs = [(j["key"], ex.submit(one, j)) for j in jobs]
         for k, f in futs:
             try:
-                f.result()
+                why = f.result()
                 ok += 1
+                if why:
+                    plain.append("%s\t%s" % (k, why))
             except (OSError, ValueError) as e:
                 failed.append("%s\t%s" % (k, e))
     open(os.path.join(out, "failed.txt"), "w").write("".join(f + "\n" for f in failed))
-    print("mesh and task shaders built: %d ok, %d failed%s" % (ok, len(failed),
-                                                                 " (with indexed vertex shaders)" if indexed else ""))
+    open(os.path.join(out, "fallback.txt"), "w").write("".join(f + "\n" for f in plain))
+    print("mesh and task shaders built: %d ok (%d without the lists, --hoist or --fast), %d failed%s" % (
+        ok, len(plain), len(failed), " (with indexed vertex shaders)" if indexed else ""))
+    for f in plain[:20]:
+        print("FALLBACK", f)
     for f in failed[:20]:
         print("FAIL", f)
     return 0 if not failed else 1
