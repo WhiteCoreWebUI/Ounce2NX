@@ -2861,6 +2861,20 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT218 (12-20)
+
+**Change.** Shader code blocks without the wait (one block always made ahead; a load with none
+ready takes a smaller one from the GPU arena's room); window, arena and left-out-level census
+lines; gpu_queue_scratch_kib (off by default); grass shadows default to Off.
+
+EVT217 on the console (Temple of Time, Hyrule Field, Lon Lon Ranch, battery): free memory at 0-4
+MiB from the field on; shader code blocks 8 and 9 were made in loads in 2004 and 2969 ms; frames
+of 1 s or more: 21 in 8005 frames. Pool 129 (Texture memory 1024: 1056 MiB) was filled to the top
+and 1054 MiB of it lay under 2 MiB window blocks (EVT215), so none of it could be packed or given
+back (EVT210c, one block per texture: 73 MiB given back).
+
+**Result.** Not tested yet.
+
 ### EVT217 (12-20)
 
 **Change.** Shader lists written by the supervisor instead of the graphics service thread;
