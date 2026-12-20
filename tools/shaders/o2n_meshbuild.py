@@ -2,7 +2,7 @@
 
 usage: o2n_meshbuild.py <uam> <jobs.json> <glsl dir> <out dir> [--indexed-vs] [--direct-out]
                         [--direct-task] [--fast] [--flat-raw] [--skip-hidden=<list>]
-                        [--light-step] [--one-probe=<list>] [--maxregs=<list>]
+                        [--light-step] [--one-probe=<list>] [--maxregs=<list>] [--hoist]
 
 jobs.json: the translator jobs of the mesh and task shaders (o2n_mesh.job and task_job, with
 "ctl" and "area": the control section and code area files). <glsl dir>: the translator's
@@ -39,6 +39,13 @@ the vertices that are seen in it (o2n_hidden.py light_step), where the runtime's
 --one-probe=<list>: the mesh shaders of the list ("<key> <seed>; <seed>..." a line, # comments) take their
 light from one probe of the eight around a leaf (o2n_probe.py); the seeds are expressions of the shader's.
 
+--hoist: the task and mesh shaders whose code, as the translator orders it, keeps more than 96 values
+alive at once are compiled a second time with values worked out as soon as their operands are known
+(o2n_hoist.py: the same results bit for bit), and that module is kept when it spills fewer bytes a
+thread, or as many with fewer registers. Ocarina of Time's ground grass (3fa631a86435d3e8) loads eight
+light probes before it sums them: 255 registers and 176 bytes of spills a thread without, 152 and none
+with; 128 and 112 bytes instead of 752 under its --maxregs of 128.
+
 --maxregs=<list>: the compute shaders of the list ("<key> <n>" a line) get at most n registers; what does
 not fit goes to the GPU's local memory. A partition of the Maxwell GPU holds 512 registers a thread's lane: a
 shader of 255 has two warps there, one of 64 eight, and while one waits for memory another can run.
@@ -46,11 +53,15 @@ shader of 255 has two warps there, one of 64 eight, and while one waits for memo
 import concurrent.futures as cf
 import json
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_hidden as oh  # noqa: E402
+import o2n_hoist as ohs  # noqa: E402
 import o2n_mesh as om  # noqa: E402
 import o2n_probe as op  # noqa: E402
 
@@ -72,7 +83,7 @@ def vs_meta(key):
 
 
 def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fast=False, flat=False, hidden=None,
-          light=False, probe=None, regs=None):
+          light=False, probe=None, regs=None, hoist=False):
     """One job's shaders, written and compiled; a ValueError or OSError says why not."""
     k = j["key"]
     ctl = open(j["ctl"], "rb").read()
@@ -87,7 +98,8 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
     if any(b.get("binding", 0) >= own for b in meta.get("sbufs", [])):
         raise ValueError("a storage buffer of the game's at binding %d or above" % own)
     if task:
-        compile_one(uam, out, k, om.wrap_task(src, i, direct_task, fast, flat), "comp", fast, (regs or {}).get(k, 0))
+        text = om.wrap_task(src, i, direct_task, fast, flat)
+        compile_mesh(uam, out, k, text, fast, (regs or {}).get(k, 0), hoist)
         meta["stage"] = "cs"
         meta["task"] = True
         json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
@@ -107,7 +119,7 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
         text, facts = oh.skip_hidden(text, hidden[k] == "own", tuple(pos), light)
         print("%s: %d of %d loads only for vertices that may be seen" % (
             k, facts["loads skipped"], facts["loads skipped"] + facts["loads before"]))
-    compile_one(uam, out, k, text, "comp", fast, (regs or {}).get(k, 0))
+    compile_mesh(uam, out, k, text, fast, (regs or {}).get(k, 0), hoist)
     compile_one(uam, out, vk, om.vertex_shader(i), "vert")
     if indexed and i["verts"] == 3 and not i["primitive"]:
         ik = om.vsi_key(k)
@@ -118,6 +130,41 @@ def build(uam, gdir, out, j, indexed=False, direct=False, direct_task=False, fas
     meta["mesh_words"] = om.words_of(i)
     json.dump(meta, open(os.path.join(out, "meta", k + ".json"), "w"))
     json.dump(vs_meta(vk), open(os.path.join(out, "meta", vk + ".json"), "w"))
+
+
+def module_regs(path):
+    """(local memory bytes a thread, registers) of a compiled module (its first program's header)."""
+    d = open(path, "rb").read()
+    po = struct.unpack_from("<I", d, 16)[0]
+    w = struct.unpack_from("<12I", d, po)
+    return w[10] + w[11], w[2]
+
+
+def compile_mesh(uam, out, k, text, fast, regs, hoist):
+    """A task or mesh shader's compute module; with hoist (--hoist, o2n_hoist.py) also with values worked
+    out early, kept when it spills less, or as much with fewer registers."""
+    compile_one(uam, out, k, text, "comp", fast, regs)
+    if not hoist:
+        return
+    h, facts = ohs.hoist(text)
+    if facts["refused"]:
+        print("%s: --hoist: %d functions left as they were (o2n_hoist.verify)" % (k, facts["refused"]))
+    if h == text:
+        return
+    with tempfile.TemporaryDirectory() as d:
+        for s in ("dksh", "glsl"):
+            os.makedirs(os.path.join(d, s))
+        compile_one(uam, d, k, h, "comp", fast, regs)
+        old = module_regs(os.path.join(out, "dksh", k + ".dksh"))
+        new = module_regs(os.path.join(d, "dksh", k + ".dksh"))
+        kept = new < old
+        print("%s: --hoist: %d values alive at once at most where there were %d: %d registers and %d bytes of "
+              "spills a thread where there were %d and %d, %s" % (
+                  k, facts["alive"][1], facts["alive"][0], new[1], new[0], old[1], old[0],
+                  "kept" if kept else "left out"))
+        if kept:
+            for s, ext in (("dksh", ".dksh"), ("glsl", ".glsl")):
+                shutil.copyfile(os.path.join(d, s, k + ext), os.path.join(out, s, k + ext))
 
 
 def hidden_list(path):
@@ -151,7 +198,7 @@ def key_list(path, value):
 
 
 def main():
-    names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw", "--light-step")
+    names = ("--indexed-vs", "--direct-out", "--direct-task", "--fast", "--flat-raw", "--light-step", "--hoist")
     args = [a for a in sys.argv[1:] if a not in names and
             not a.startswith(("--skip-hidden=", "--one-probe=", "--maxregs="))]
     hidden, probe, regs = {}, {}, {}
@@ -162,7 +209,7 @@ def main():
             probe.update(key_list(a.split("=", 1)[1], lambda v: [x.strip() for x in v.split(";")]))
         elif a.startswith("--maxregs="):
             regs.update(key_list(a.split("=", 1)[1], int))
-    indexed, direct, direct_task, fast, flat, light = (a in sys.argv[1:] for a in names)
+    indexed, direct, direct_task, fast, flat, light, hoist = (a in sys.argv[1:] for a in names)
     uam, jobs_path, gdir, out = args[:4]
     for d in ("dksh", "meta", "glsl"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
@@ -171,7 +218,7 @@ def main():
     # uam runs as its own process: one a CPU at a time.
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         futs = [(j["key"], ex.submit(build, uam, gdir, out, j, indexed, direct, direct_task, fast, flat,
-                                     hidden, light, probe, regs)) for j in jobs]
+                                     hidden, light, probe, regs, hoist)) for j in jobs]
         for k, f in futs:
             try:
                 f.result()
