@@ -1484,7 +1484,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
-    gi->shader_code_ahead = true;
+    gi->shader_code_ahead = 2; /* O2N_CODE_AHEAD_ON (o2n/codeblk.h) */
+    gi->shader_code_small = true;
     gi->reclaim_urgent_below_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
@@ -1671,10 +1672,23 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mem_bad_line = lineno;
             }
         } else if (strcmp(key, "shader_code_ahead") == 0) {
-            static const char *const k_ca[] = {"off", "on"};
-            int i2 = lookup(val, k_ca, 2);
+            static const char *const k_ca[] = {"off", "half", "on"};
+            int i2 = lookup(val, k_ca, 3);
             if (i2 >= 0) {
-                gi->shader_code_ahead = i2 == 1;
+                gi->shader_code_ahead = (uint8_t)i2; /* O2N_CODE_AHEAD_* */
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_queue_scratch_kib") == 0) {
+            if (parse_u64(val, &u) && (u == 0 || (u >= 8 && u <= 128))) {
+                gi->queue_scratch_kib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_code_small") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->shader_code_small = on == 1;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

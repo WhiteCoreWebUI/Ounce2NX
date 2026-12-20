@@ -3351,9 +3351,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "is made, at most half the time (gpu_map_first)");
     }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
-    o2n_nvn_set_code_ahead(gi->shader_code_ahead);
+    o2n_nvn_set_code_ahead(gi->shader_code_ahead, gi->shader_code_small);
+    o2n_nvn_set_queue_scratch(gi->queue_scratch_kib);
     if (!gi->shader_code_ahead) {
         O2N_INFO("NVN: shader_code_ahead off: a shader load makes the next code block itself");
+    } else if (gi->shader_code_ahead == 1) {
+        O2N_INFO("NVN: shader_code_ahead half: the next code block is made at a present once half "
+                 "of the one in use is full (EVT217)");
+    }
+    if (!gi->shader_code_small) {
+        O2N_INFO("NVN: shader_code_small off: a load with no code block made ahead makes a whole "
+                 "block, waiting for memory if none is free");
     }
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",

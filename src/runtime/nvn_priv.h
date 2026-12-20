@@ -460,6 +460,10 @@ typedef struct NvnRange {
        stuck: it could not go (nvn_dk.c fine_free) and stays with its pool. */
     uint32_t texrefs, ticket;
     bool pinned, dying, stuck;
+    /* A window block's (not fine): texrefs counts the live textures whose
+       image is in it too, and pinned is set once a buffer or game address
+       was given in it; only the memory census reads them (nvn_dk.c
+       win_census). */
     struct NvnRange *next, *prev;
 } NvnRange;
 
@@ -685,11 +689,15 @@ typedef struct {
     /* Finalized by the game; img stays for commands it recorded before
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
-    /* The texture's own block its image is in (NvnRange texrefs), and its
-       pool's range generation then (nvn_dk.c g_range_gen): a pool that
-       went since has freed it. NULL: none. */
+    /* The block its image is in (NvnRange texrefs: its own, or a window
+       block shared with the textures around it), and its pool's range
+       generation then (nvn_dk.c g_range_gen): a pool that went since has
+       freed it. NULL: none. wlead: the bytes of its levels left out
+       (texture_size) that a window block keeps mapped (nvn_dk.c
+       g_cut_held). */
     struct NvnRange *frange;
     uint32_t frange_gen;
+    uint32_t wlead;
     DkImage img;
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */

@@ -461,8 +461,12 @@ uint32_t o2n_nvn_map_first_forced(void);
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
-/* shader_code_ahead (o2n/config.h). Boot. */
-void o2n_nvn_set_code_ahead(bool on);
+/* shader_code_ahead (o2n/config.h, o2n/codeblk.h O2N_CODE_AHEAD_*) and
+   shader_code_small. Boot. */
+void o2n_nvn_set_code_ahead(uint32_t mode, bool small);
+/* gpu_queue_scratch_kib (o2n/config.h): 0, or the most KiB of scratch per
+   warp the first queue gets. Boot, before the game makes a device. */
+void o2n_nvn_set_queue_scratch(uint32_t kib);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);

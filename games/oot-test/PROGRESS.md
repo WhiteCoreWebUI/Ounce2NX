@@ -2827,6 +2827,40 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### Memory census and shader code blocks at 0 MiB free (12-20, no run yet)
+
+**Before.** EVT218 (battery, Temple of Time, Hyrule Field, Lon Lon Ranch, Texture memory 1024,
+texture_size 512) sat at 0-4 MiB free from frame ~6680 on and ended in a failed
+MapPhysicalMemory. At frame ~6984: process 3284 of 3285 MiB; lazy heap 2112 MiB mapped (1861 in
+pools: 129 858, 2012 213, 2066 78, 13 77; 256 outside pools), 365 MiB of it packed; the game's
+own memory 579 MiB in memory (252 in pools), 524 MiB packed; GPU arena 192 MiB (184 in use);
+runtime heap 78 of 80 MiB; pack store 57 MiB. Pool 129 ended at 1056 MiB mapped, 1054 MiB of it
+under GPU window blocks, which neither packing nor give-backs can take. texture_size had left
+out 329 MiB of larger levels in all and given back 15. Shader code blocks 8 and 9 were made in
+loads in 2004 and 2969 ms: a burst of 196 loads in one frame filled block 7 before a present saw
+it half full, and the load's own block waited for reclaim passes.
+
+**Change.**
+
+- `shader_code_ahead = on` (new default) keeps one code block made ahead at all times; `half` is
+  EVT217's rule. `shader_code_small = on` (new): a load with none made ahead takes a block from
+  the GPU arena's room without waiting, a whole one or a smaller one down to 256 KiB, before the
+  way that waits (o2n/codeblk.h, tested on the host).
+- Census lines (counts only): `memory: GPU window blocks at present N` (window MiB that no live
+  texture and no buffer uses, and how much of it is mapped), the `texture_size` line's MiB of live
+  textures' left-out levels kept mapped under windows, and `memory: GPU arena` (code blocks,
+  mesh and command rings, how code blocks were made).
+- `gpu_queue_scratch_kib` (default 0, unchanged): caps the first queue's 16 MiB of scratch; the
+  shader lines now give the most scratch any loaded graphics and compute shader needed.
+
+**Questions for a run.** Any `shader code block ... made in a load in` over a few ms? Does
+`memory: GPU window blocks` show tens of MiB without a live texture in pool 129 (then reaping
+windows is worth building)? How many MiB of left-out levels stay under windows? What do
+`graphics scratch at most` and `compute` reach after a long run (below 0x2000 both:
+`gpu_queue_scratch_kib = 8` saves 14 MiB)?
+
+**Result.** Not tested yet.
+
 ### EVT217 (12-20)
 
 **Change.** Shader lists written by the supervisor instead of the graphics service thread;

@@ -607,11 +607,27 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
-    /* shader_code_ahead = on | off (default on): once half of the shader code
-       block in use is full, the next one is made at a present, from the GPU
-       arena's room, so that a scene's burst of shader loads finds it made
-       (nvn_dk.c code_ahead). A bad value sets mem_bad_line. */
-    bool shader_code_ahead;
+    /* shader_code_ahead = off | half | on (default on): the next shader code
+       block is made at a present, from the GPU arena's room, so that a
+       scene's burst of shader loads finds it made (nvn_dk.c code_ahead,
+       o2n/codeblk.h O2N_CODE_AHEAD_*): half (EVT217) once half of the block
+       in use is full, on as soon as a load took the one made before. A bad
+       value sets mem_bad_line. */
+    uint8_t shader_code_ahead;
+    /* shader_code_small = on | off (default on): a shader load that finds no
+       code block made ahead tries the GPU arena's room without waiting for
+       memory, a whole block, then smaller ones down to what the shader needs,
+       before the block made the way that waits for memory (EVT218: 2 and 3 s).
+       A bad value sets mem_bad_line. */
+    bool shader_code_small;
+    /* gpu_queue_scratch_kib = 0 | 8..128 (default 0): the first queue's GPU
+       scratch per warp, at most this many KiB (x 256 warps: 2 to 32 MiB of
+       the GPU arena); 0 gives it what the pack's largest graphics module
+       needs (Zelda's shaders.pack: 64 KiB, 16 MiB, while EVT218's loaded
+       graphics shaders needed at most 3 KiB). A graphics shader that needs
+       more is not loaded, a compute one runs on the big-scratch queue
+       (nvn_dk.c pack_open). A bad value sets mem_bad_line. */
+    uint32_t queue_scratch_kib;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
        pass for a thread waiting for memory or a failed map does
