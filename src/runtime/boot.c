@@ -4210,6 +4210,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
         o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
+        /* The log's writes and fsyncs let the card's reads go first, as the
+           store's pieces do (o2n/cardq.h). */
+        o2n_logfile_set_room(o2n_packcard_room);
         o2n_pack_card_layout(gi->memory_pack_card_layout, gi->memory_pack_card_read,
                              gi->memory_pack_card_readahead, gi->memory_pack_card_warm);
         o2n_reclaim_set_burst(gi->memory_pack_burst);

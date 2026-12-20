@@ -1265,11 +1265,20 @@ void o2n_nvn_lists_write(bool all)
             }
         }
         if (g_lists[i].f) {
+            /* The card's reads first (o2n/cardq.h), but at a stop. */
+            const bool wait = __atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) ==
+                              O2N_STOP_NONE;
+            uint64_t waited = wait ? o2n_packcard_room(0) : 0;
             fsSetPriority(FsPriority_Low);
             o2n_cardq_file_begin(&g_o2n_cardq, armGetSystemTick());
             o2n_write_all(fileno(g_lists[i].f), a, an);
             g_lists[i].writes++;
             if (bn) {
+                o2n_cardq_file_end(&g_o2n_cardq, armGetSystemTick());
+                fsSetPriority(FsPriority_Normal);
+                waited += wait ? o2n_packcard_room(waited) : 0;
+                fsSetPriority(FsPriority_Low);
+                o2n_cardq_file_begin(&g_o2n_cardq, armGetSystemTick());
                 o2n_write_all(fileno(g_lists[i].f), b, bn);
                 g_lists[i].writes++;
             }
@@ -2249,7 +2258,7 @@ static void pf_main(void *arg)
                 const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, c0);
                 const bool ok = fseek(g_pf.f[n], (long)ix->off, SEEK_SET) == 0 &&
                                 fread(buf, 1, size, g_pf.f[n]) == size;
-                o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, armGetSystemTick() - c0);
+                o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, c0, armGetSystemTick());
                 if (!ok) {
                     free(buf);
                     buf = NULL;
@@ -2846,8 +2855,8 @@ static NvnShader *load_shader(uint64_t key)
         const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, r0);
         read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
                   fread(buf, 1, e->size, part->f) == e->size;
-        const uint64_t rt = armGetSystemTick() - r0;
-        o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, rt);
+        const uint64_t r1 = armGetSystemTick(), rt = r1 - r0;
+        o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, r0, r1);
         g_ldp.own++;
         g_ldp.own_ticks += rt;
     }

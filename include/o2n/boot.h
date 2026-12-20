@@ -62,6 +62,10 @@ void o2n_logfile_request_sync(void);
    session of the runtime's own (the pack store's). False if it stays where it
    was. */
 bool o2n_logfile_move(void *fs);
+/* From here on each write of the log (in pieces of 64 KiB) and each fsync
+   first calls fn (o2n_packcard_room: the card's reads go first), unless it
+   must reach the card now (a stop, a crash, a sync asked for). Supervisor. */
+void o2n_logfile_set_room(uint64_t (*fn)(uint64_t run_ns));
 typedef struct {
     uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds that wrote at once */
     uint64_t write_ticks, write_max, sync_ticks, sync_max;

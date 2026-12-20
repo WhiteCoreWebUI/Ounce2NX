@@ -75,7 +75,7 @@ int main(int argc, char **argv)
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
     CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
-    CHECK(gi->memory_pack_card_piece_kib == 512 && gi->shader_code_ahead == 2 &&
+    CHECK(gi->memory_pack_card_piece_kib == 128 && gi->shader_code_ahead == 2 &&
           gi->shader_code_small && !gi->queue_scratch_kib && !gi->mem_bad_line);
     CHECK(gi->log_write_ms == 2000 && gi->log_sync_ms == 5000 && !gi->log_bad_line);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);

@@ -17,6 +17,6 @@ uint32_t o2n_packcard_read(uint64_t off, void *to, uint32_t size, uint64_t *got)
     const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, t0);
     const uint32_t rc =
         o2n_romfs_file_read(&g_o2n_packcard, off, (uint64_t)(uintptr_t)to, size, got);
-    o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_PACK, behind, armGetSystemTick() - t0);
+    o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_PACK, behind, t0, armGetSystemTick());
     return rc;
 }

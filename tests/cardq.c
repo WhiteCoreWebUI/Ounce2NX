@@ -1,6 +1,6 @@
 /* The SD card's reads against the pack store's writes (o2n/cardq.h): a writer
- * that waits only for reads in flight and within its limits, and reads that tell
- * whether a write was in flight. Built by tests/test_cardq.py. */
+ * that waits for reads in flight and for a quiet gap after them, within its
+ * limits, and reads that tell whether a write was in flight. Built by tests/test_cardq.py. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -24,26 +24,57 @@ static void pieces(void)
     CHECK(o2n_cardq_piece(0x200000, 0) == 0x200000); /* off: the whole run */
 }
 
+static uint64_t ns_of(uint64_t ticks)
+{
+    return ticks * 10u; /* the test's ticks are 10 ns */
+}
+
 static void pauses(void)
 {
-    /* No reader, or urgent: write now. */
-    CHECK(o2n_cardq_pause(0, false, 0, 0) == 0);
-    CHECK(o2n_cardq_pause(3, true, 0, 0) == 0);
-    /* Readers: look again a step later, up to the pause's and the run's limits. */
-    CHECK(o2n_cardq_pause(1, false, 0, 0) == O2N_CARDQ_STEP_NS);
-    CHECK(o2n_cardq_pause(1, false, O2N_CARDQ_PAUSE_NS - 1, 0) == O2N_CARDQ_STEP_NS);
-    CHECK(o2n_cardq_pause(1, false, O2N_CARDQ_PAUSE_NS, 0) == 0);
-    CHECK(o2n_cardq_pause(1, false, 0, O2N_CARDQ_RUN_PAUSE_NS) == 0);
-    /* A run of 2 MiB in pieces of 512 KiB pauses three times: at most the run's limit. */
+    const uint64_t Q = O2N_CARDQ_QUIET_NS, NEVER = ~0ull;
+    /* No reader and quiet (or no read yet): write now. */
+    CHECK(o2n_cardq_pause(0, NEVER, false, 0, 0) == 0);
+    CHECK(o2n_cardq_pause(0, Q, false, 0, 0) == 0);
+    /* A read in flight: wait, urgent too, until the hold's limit (urgent: a
+       shorter one); the run's limit does not end that wait. */
+    CHECK(o2n_cardq_pause(1, NEVER, false, 0, 0) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(3, NEVER, true, 0, 0) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(1, 0, false, 0, O2N_CARDQ_RUN_PAUSE_NS) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(1, 0, false, O2N_CARDQ_HOLD_NS - 1, 0) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(1, 0, false, O2N_CARDQ_HOLD_NS, 0) == 0);
+    CHECK(o2n_cardq_pause(1, 0, true, O2N_CARDQ_URGENT_HOLD_NS - 1, 0) == O2N_CARDQ_STEP_NS);
+    CHECK(o2n_cardq_pause(1, 0, true, O2N_CARDQ_URGENT_HOLD_NS, 0) == 0);
+    CHECK(O2N_CARDQ_URGENT_HOLD_NS < O2N_CARDQ_HOLD_NS);
+    /* No read in flight but one ended lately: the rest of the quiet gap, a
+       step at most, within the pause's and the run's limits; not urgent. */
+    CHECK(o2n_cardq_pause(0, 0, false, 0, 0) == (Q < O2N_CARDQ_STEP_NS ? Q : O2N_CARDQ_STEP_NS));
+    CHECK(o2n_cardq_pause(0, Q - 1000, false, 0, 0) == 1000);
+    CHECK(o2n_cardq_pause(0, 0, true, 0, 0) == 0);
+    CHECK(o2n_cardq_pause(0, 0, false, O2N_CARDQ_PAUSE_NS, 0) == 0);
+    CHECK(o2n_cardq_pause(0, 0, false, 0, O2N_CARDQ_RUN_PAUSE_NS) == 0);
+    /* A burst of reads that never leaves the gap: each piece waits the pause's
+       limit, the run at most its limit in all. */
     uint64_t run = 0;
-    for (int p = 0; p < 3; p++) {
-        uint64_t waited = 0;
-        while (o2n_cardq_pause(1, false, waited, run + waited)) {
-            waited += O2N_CARDQ_STEP_NS;
+    for (int p = 0; p < 16; p++) {
+        uint64_t waited = 0, step;
+        while ((step = o2n_cardq_pause(0, 0, false, waited, run + waited))) {
+            waited += step;
         }
+        CHECK(waited <= O2N_CARDQ_PAUSE_NS);
         run += waited;
     }
     CHECK(run == O2N_CARDQ_RUN_PAUSE_NS);
+    /* read_last: begins and ends move it forward only; idle from it. */
+    O2nCardQ q = {0};
+    CHECK(o2n_cardq_idle_ns(&q, 500, ns_of) == NEVER);
+    uint32_t b = o2n_cardq_begin(&q, 100);
+    CHECK(q.read_last == 100 && q.readers == 1);
+    uint32_t b2 = o2n_cardq_begin(&q, 300);
+    o2n_cardq_end_at(&q, O2N_CARDQ_PACK, b2, 300, 400);
+    o2n_cardq_end_at(&q, O2N_CARDQ_PACK, b, 100, 350); /* ended before the other: no step back */
+    CHECK(q.read_last == 400 && !q.readers && q.reads[O2N_CARDQ_PACK] == 2);
+    CHECK(q.read_ticks[O2N_CARDQ_PACK] == 100 + 250 && q.reads_ended == 2);
+    CHECK(o2n_cardq_idle_ns(&q, 600, ns_of) == 2000 && o2n_cardq_idle_ns(&q, 399, ns_of) == 0);
 }
 
 static void reads(void)

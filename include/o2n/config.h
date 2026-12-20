@@ -1265,12 +1265,10 @@ typedef struct {
        the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
        invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_below_mib;
-    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (512):
+    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (128):
        a write of that file goes in pieces of this size, and before each piece
-       after the first it waits while the SD card's reads are in flight, 25 ms
-       at most, 75 ms a write (o2n/cardq.h); not while a thread waits for
-       memory. 0: one write, as before. An invalid line sets
-       memory_warp_bad_line. */
+       it waits for the SD card's reads (o2n/cardq.h o2n_cardq_pause). 0: one
+       write, as before. An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_piece_kib;
     /* memory_pack_card_layout = log|scatter (log, EVT220): where the store's
        pages go in that file: one after the other at a write head, the writes

@@ -220,27 +220,46 @@ uint32_t o2n_packcard_piece(void)
     return g_piece;
 }
 
-/* Before a piece after the first: waits while reads of the card are in flight,
-   within o2n/cardq.h's limits. The ns it waited. */
-static uint64_t make_room(uint64_t run_ns)
+static uint64_t ticks_ns(uint64_t ticks)
+{
+    return armTicksToNs(ticks);
+}
+
+/* Before a write of the card (a store piece, a log write or fsync, a list
+   write): waits while reads of the card are in flight and, unless urgent,
+   until they leave a quiet gap, within o2n/cardq.h's limits. run_ns: this
+   run's waits before it; store: counted as the store's pauses (the frame
+   pacing and SD status lines). The ns it waited. */
+static uint64_t make_room(bool urgent, uint64_t run_ns, bool store)
 {
     O2nCardQ *q = &g_o2n_cardq;
     const u64 t0 = armGetSystemTick();
     uint64_t waited = 0, step;
     uint32_t readers;
     bool paused = false;
-    while ((step = o2n_cardq_pause(readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE),
-                                   g_urgent, waited, run_ns + waited))) {
+    for (;;) {
+        readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE);
+        const u64 now = armGetSystemTick();
+        waited = armTicksToNs(now - t0);
+        step = o2n_cardq_pause(readers, o2n_cardq_idle_ns(q, now, ticks_ns), urgent, waited,
+                               run_ns + waited);
+        if (!step) {
+            break;
+        }
         svcSleepThread((s64)step);
         paused = true;
-        waited = armTicksToNs(armGetSystemTick() - t0);
     }
-    if (paused) {
+    if (paused && store) {
         __atomic_add_fetch(&q->pauses, 1u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&q->pause_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
         __atomic_add_fetch(&q->pause_cut, readers != 0, __ATOMIC_RELAXED);
     }
-    return waited;
+    return paused ? waited : 0;
+}
+
+uint64_t o2n_packcard_room(uint64_t run_ns)
+{
+    return make_room(g_urgent, run_ns, false);
 }
 
 /* The store's writes so far, by fsFileWrite (supervisor only). */
@@ -274,13 +293,10 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
     fsSetPriority(g_hurry ? FsPriority_Normal : FsPriority_Low);
     Result rc = 0;
     uint64_t run_ns = 0;
-    bool first = true;
     uint32_t k = 0, done = 0; /* the next byte: entry k, done bytes in */
     while (k < nv && R_SUCCEEDED(rc)) {
-        if (!first) {
-            run_ns += make_room(run_ns);
-        }
-        first = false;
+        /* Every piece, the first too: in play a run is often one piece. */
+        run_ns += make_room(g_urgent, run_ns, true);
         const uint64_t at = v[k].off + done;
         uint32_t n = o2n_cardq_piece(v[k].size - done, g_piece);
         const u8 *from = (const u8 *)v[k].from + done;

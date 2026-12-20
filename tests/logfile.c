@@ -140,6 +140,18 @@ static long file_size(void)
     return stat("sdmc:/last.log", &st) ? -1 : (long)st.st_size;
 }
 
+/* The room function: counts its calls and what the pump waited before each;
+   each wait "takes" 1000 ns. */
+static int g_rooms;
+static uint64_t g_room_run;
+static uint64_t room_fn(uint64_t run_ns)
+{
+    CHECK(!g_o2n_cardq.file_writing);
+    g_rooms++;
+    g_room_run += run_ns;
+    return 1000;
+}
+
 static int g_mirrored;
 static void mirror(const char *line, size_t len)
 {
@@ -255,6 +267,24 @@ int main(int argc, char **argv)
     o2n_logfile_pump();
     CHECK(g_own_flushes >= 1);
     lines_in(g_own, (size_t)g_own_size, 0, 4100);
+
+    /* The card's reads first (o2n_logfile_set_room): a write goes in pieces of
+       64 KiB and each piece and each fsync waits first, outside any write; a
+       forced pump does not wait. */
+    o2n_logfile_set_room(room_fn);
+    const int w0 = g_own_writes, f0 = g_own_flushes;
+    put(4100, 5100); /* about 80 KiB */
+    wait_ms(5000);
+    CHECK(o2n_logfile_tick());
+    CHECK(g_own_writes - w0 == 2 && g_own_flushes - f0 == 1);
+    CHECK(g_rooms == (g_own_writes - w0) + (g_own_flushes - f0));
+    CHECK(g_room_run == 3 * 1000); /* each wait saw what the pump waited before */
+    put(5100, 5110);
+    g_rooms = 0;
+    o2n_logfile_pump();
+    CHECK(!g_rooms);
+    lines_in(g_own, (size_t)g_own_size, 0, 5110);
+    o2n_logfile_set_room(NULL);
     o2n_logfile_close();
 
     /* A session that refuses: the log stays on fsdev, appended. */
