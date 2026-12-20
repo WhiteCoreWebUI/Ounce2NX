@@ -24470,7 +24470,12 @@ static bool mdc_wait(NvnQueueHost *q)
         g_mdc_blocked[qi] = false;
     }
     const uint64_t t0 = armGetSystemTick();
+    /* dkQueueSignalFence's flush flag flushes the GPU's caches only: the
+       fence goes to the GPU with the queue's next flush (as in
+       dkQueueWaitIdle). Without it every wait ran its full 250 ms (MKW
+       run 228). */
     dkQueueSignalFence(q->q, &g_mdc_fence[qi], true);
+    dkQueueFlush(q->q);
     const bool ok =
         dkFenceWait(&g_mdc_fence[qi], (int64_t)MDC_WAIT_MS * 1000000) == DkResult_Success;
     const uint64_t d = armGetSystemTick() - t0;
@@ -24510,13 +24515,15 @@ static bool mdc_wait(NvnQueueHost *q)
         } else {
             snprintf(ev, sizeof(ev), "it has made no event wait");
         }
-        O2N_ERR("NVN: MultiDraw*IndirectCount: queue %u's GPU did not pass the commands before "
-                "it in %u ms (present %lu, %lu such in all; channel %s, an event wait %s); its "
-                "draws are left out and the service goes on; %s",
-                qi + 1, MDC_WAIT_MS, (unsigned long)g_presents_seen,
-                (unsigned long)g_mdc_late_all,
-                dkQueueIsInErrorState(q->q) ? "FAILED" : "not in error",
-                ev_wait_ahead(&g_rings[qi]) ? "may be ahead" : "not ahead", ev);
+        /* Longer than a log line: in pieces (o2n_log_long). */
+        o2n_log_long(O2N_LOG_ERROR,
+                     "NVN: MultiDraw*IndirectCount: queue %u's GPU did not pass the commands "
+                     "before it in %u ms (present %lu, %lu such in all; channel %s, an event "
+                     "wait %s); its draws are left out and the service goes on; %s",
+                     qi + 1, MDC_WAIT_MS, (unsigned long)g_presents_seen,
+                     (unsigned long)g_mdc_late_all,
+                     dkQueueIsInErrorState(q->q) ? "FAILED" : "not in error",
+                     ev_wait_ahead(&g_rings[qi]) ? "may be ahead" : "not ahead", ev);
     }
     return false;
 }
