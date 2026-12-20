@@ -210,15 +210,22 @@ static inline uint32_t o2n_winrel_spans(const O2nWinRel *w, uint64_t lo, uint64_
 /* The window index's pin (see above). slotp: the index entry e was read
    from; pinnedp: e's pinned flag. Game thread: true if e may be used (it is
    pinned now and was still in the index after that), false to take the slow
-   way. */
+   way.
+
+   The index is read again even when e is pinned already: a reader whose pin
+   failed (the reaper had taken e out and read pinned before the store) leaves
+   pinned true on a window that goes, and a second reader that loaded e from
+   the index before it went would otherwise trust that flag and hand out a
+   freed window's address (tests/winrel.c caught it about 1 run in 5). The
+   flag is read sequentially consistent too: a pinned flag seen, then e still
+   in the index, means the reaper's read of pinned comes after the pin's
+   store, so it keeps e. */
 #define o2n_win_pin(slotp, e, pinnedp)                                                             \
     __extension__({                                                                                \
-        bool ok_ = true;                                                                           \
-        if (!__atomic_load_n((pinnedp), __ATOMIC_RELAXED)) {                                       \
+        if (!__atomic_load_n((pinnedp), __ATOMIC_SEQ_CST)) {                                       \
             __atomic_store_n((pinnedp), true, __ATOMIC_SEQ_CST);                                   \
-            ok_ = __atomic_load_n((slotp), __ATOMIC_SEQ_CST) == (e);                               \
         }                                                                                          \
-        ok_;                                                                                       \
+        __atomic_load_n((slotp), __ATOMIC_SEQ_CST) == (e);                                         \
     })
 
 /* The reaper, after it took e out of every index entry (sequentially
