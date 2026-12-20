@@ -847,6 +847,7 @@ static int pack_direct(const char *pack, const char *index, bool need_paths, u64
     o2n_romfs_io_set(&g_img, g_direct_handles, g_direct_names, g_direct_fstat);
     g_storage.size = g_img.size;
     g_storage.read = o2n_romfs_io_read;
+    g_storage.ctx = o2n_romfs_io_base();
     o2n_ipc_set_rom_storage(&g_storage);
     O2N_INFO("romfs: packed RomFS served as it is: %u files, %u directories, image 0x%lx bytes "
              "(metadata 0x%x at 0x%lx, read from %s%s/%s), data in %u parts, %lu ms, runtime "
