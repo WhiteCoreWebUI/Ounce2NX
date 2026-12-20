@@ -111,7 +111,8 @@ const char *o2n_commit_check_fault(uint64_t addr, bool section, bool *pinned, ch
    memory, once in the exception and twice outside it. */
 #define CHUNK 0x10000u
 #define CHUNKS 6u /* of some 29 KiB each when packed */
-#define PLAIN 2u  /* these two lie over the end of a page of the store: two reads */
+#define PLAIN 2u  /* these two lie over the end of a page of the store: one read each, its two
+                     pages' copies one after the other in the file */
 #define SECTION 4u
 #define WHOLE 5u /* this one does not compress: kept as it is */
 #define SHORT 2u /* maps outside the exception that find no memory either */

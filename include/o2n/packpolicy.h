@@ -148,6 +148,25 @@ static inline bool o2n_pack_card_fast(uint32_t mode, bool fall, bool low, bool o
     return mode != O2N_PACK_BURST_AUTO || oom_recent;
 }
 
+/* The working set that is out of memory at any time, by Little's law: in a
+   window of window_ns, young chunks came back within O2N_PACK_YOUNG_S of
+   their packing, after packed_s whole seconds packed in all (each counted as
+   half a second more: the seconds are whole). That many chunks were packed on
+   average, and wanted back soon: bytes of 64 KiB chunks. During EVT219's
+   fights the store's memory held almost none of them (4 to 70 MiB of store,
+   500 MiB of it on the card only), so this is about how much more memory the
+   game would have needed not to wait for them. */
+static inline uint64_t o2n_pack_cycling_bytes(uint64_t young, uint64_t packed_s,
+                                              uint64_t window_ns)
+{
+    if (!window_ns) {
+        return 0;
+    }
+    const uint64_t half_s = 2 * packed_s + young; /* in half seconds */
+    const uint64_t window_us = window_ns / 1000ull ? window_ns / 1000ull : 1;
+    return half_s * 500000ull * 0x10000ull / window_us;
+}
+
 /* The steady packing's cold age (seconds). */
 static inline uint32_t o2n_pack_calm_cold(uint32_t mode, const O2nPackPolicy *p, uint32_t usual)
 {

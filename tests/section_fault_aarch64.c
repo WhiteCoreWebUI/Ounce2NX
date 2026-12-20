@@ -997,6 +997,7 @@ void o2n_log_long(int level, const char *fmt, ...)
    reads and writes that take a while and go wrong at the rates set. */
 static uint64_t g_card_size;
 #ifndef O2N_TEST_NO_CARD
+static bool g_page_mode; /* memory_pack_card_read = page, readahead 3 */
 static uint8_t *g_card;
 static _Atomic uint32_t g_bad_reads, g_wrong_reads, g_short_reads, g_bad_writes; /* one in n */
 static _Atomic uint64_t g_creads, g_cwrites, g_cfails;
@@ -1051,6 +1052,27 @@ uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size)
     memcpy(g_card + off, was, size);
     return 0;
 }
+#ifndef O2N_TEST_NO_WRITEV
+/* memory_pack_card_layout = log: entries one after the other in the file, each
+   written as above (the real one gathers them). */
+static uint64_t g_cwritev, g_cwritev_entries;
+uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t n)
+{
+    g_cwritev++;
+    g_cwritev_entries += n;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t rc = o2n_packcard_write(v[k].off, v[k].from, v[k].size);
+        if (rc) {
+            return rc;
+        }
+    }
+    return 0;
+}
+void o2n_packcard_io_stats(O2nPackcardIoStats *t)
+{
+    *t = (O2nPackcardIoStats){.ios = g_cwritev_entries};
+}
+#endif
 uint32_t o2n_packcard_read(uint64_t off, void *to, uint32_t size, uint64_t *got)
 {
     may_call(0x21);
@@ -1690,7 +1712,9 @@ static void raw_unit(void)
         CHECK(good_raw(a + i * CH) && good_raw(b + i * CH));
         msg_check("a chunk that does not compress");
     }
-    CHECK(atomic_load(&g_creads) == r0 + 8);
+    /* (Whole pages with three more: neighbours come in the same read.) */
+    CHECK(g_page_mode ? atomic_load(&g_creads) <= r0 + 8 && atomic_load(&g_creads) > r0
+                      : atomic_load(&g_creads) == r0 + 8);
     o2n_pack_discard(a + 5 * CH);
     CHECK(*(volatile uint64_t *)(a + 5 * CH + 8) == 0);
     in_section_regs(b + 5 * CH, "a chunk that does not compress, on the card");
@@ -1739,7 +1763,13 @@ static void card_unit(void)
         CHECK(good_pat(LAZY + (60 + i) * CH));
         msg_check("card");
     }
-    CHECK(atomic_load(&g_creads) >= r0 + many);
+    if (g_page_mode) { /* pages come back whole, a run at a time: fewer reads than chunks */
+        CHECK(atomic_load(&g_creads) > r0 && atomic_load(&g_creads) < r0 + many);
+        printf("card: %lu chunks back in %lu reads (whole pages)\n", (unsigned long)many,
+               (unsigned long)(atomic_load(&g_creads) - r0));
+    } else {
+        CHECK(atomic_load(&g_creads) >= r0 + many);
+    }
 #ifndef O2N_TEST_NO_RAW
     raw_unit();
 #endif
@@ -2969,7 +2999,13 @@ static void self(const char *how, bool died)
     o2n_pack_bytes(&lz, &ow, &st);
     CHECK(!lz && !ow && !st && !g_o2n_aside_count && !g_o2n_unpin_count);
     CHECK(o2n_pack_card_on() == (good && card));
+#ifndef O2N_TEST_NO_WRITEV
+    /* A chunk over a page's end is one read: its pages went to the card in one
+       write, one slot after the other (memory_pack_card_layout = log). */
+    CHECK(!good || atomic_load(&g_creads) == (card ? 6 : 0));
+#else
     CHECK(!good || atomic_load(&g_creads) == (card ? 8 : 0));
+#endif
     CHECK(!off || !atomic_load(&g_cwrites));
 
     /* And the game: one of the same chunks, with the card only if all was well. */
@@ -3006,6 +3042,16 @@ int main(int argc, char **argv)
                               !strcmp(argv[i], "cores")
                           ? (NCH - 40) * CH
                           : g_card_size;
+#ifndef O2N_TEST_NO_WRITEV
+        /* The card's other layout, and chunks back with their whole pages and
+           three more (memory_pack_card_layout, _read, _readahead). */
+        if (!strcmp(argv[i], "scatter")) {
+            o2n_pack_card_layout(O2N_PACK_LAYOUT_SCATTER, O2N_PACK_READ_BLOB, 0, true);
+        } else if (!strcmp(argv[i], "page")) {
+            o2n_pack_card_layout(O2N_PACK_LAYOUT_LOG, O2N_PACK_READ_PAGE, 3, true);
+            g_page_mode = true;
+        }
+#endif
     }
 #if !defined(O2N_TEST_NO_CARD) && !defined(O2N_TEST_NO_SELF)
     if (argc > 3 && !strcmp(argv[1], "self")) {

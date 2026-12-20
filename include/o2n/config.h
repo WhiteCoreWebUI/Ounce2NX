@@ -1252,6 +1252,20 @@ typedef struct {
        memory. 0: one write, as before. An invalid line sets
        memory_warp_bad_line. */
     uint32_t memory_pack_card_piece_kib;
+    /* memory_pack_card_layout = log|scatter (log, EVT220): where the store's
+       pages go in that file: one after the other at a write head, the writes
+       of pages from all over the store in one run (o2n/cardlog.h), or each at
+       its own offset, as up to EVT219. memory_pack_card_read = page|blob
+       (blob): page: a chunk on the card comes back with its whole pages, which stay
+       in memory (copies on the card too) for the chunks next to it while 16
+       MiB are free besides, or alone. memory_pack_card_readahead = <pages>,
+       0..15 (0): with page, that many more pages next to those in the store
+       and in the file come in the same read. memory_pack_card_warm = on|off
+       (on): chunks that came back within 30 s of their last packing go to
+       store pages of their own, which go to the card, and out of memory, after
+       all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
+    bool memory_pack_card_warm;
     /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
        (5000): the log's lines gather in memory and go to the card in one write
        every log_write_ms (at once with 64 KiB waiting), with an fsync every

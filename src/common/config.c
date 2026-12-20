@@ -1485,6 +1485,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
+    gi->memory_pack_card_layout = 1; /* O2N_PACK_LAYOUT_LOG (o2n/pack.h) */
+    gi->memory_pack_card_read = 0;   /* O2N_PACK_READ_BLOB */
+    gi->memory_pack_card_warm = true;
     gi->log_write_ms = O2N_LOG_WRITE_MS;
     gi->log_sync_ms = O2N_LOG_SYNC_MS;
     gi->shader_code_ahead = 2; /* O2N_CODE_AHEAD_ON (o2n/codeblk.h) */
@@ -2257,6 +2260,31 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             if (parse_u64(val, &u) && u <= O2N_CARDQ_PIECE_MAX_KIB &&
                 (!u || (u >= O2N_CARDQ_PIECE_MIN_KIB && u % 64 == 0))) {
                 gi->memory_pack_card_piece_kib = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_layout") == 0 ||
+                   strcmp(key, "memory_pack_card_read") == 0) {
+            static const char *const k_layout[] = {"scatter", "log"};
+            static const char *const k_read[] = {"blob", "page"};
+            const bool layout = key[17] == 'l';
+            const int i2 = lookup(val, layout ? k_layout : k_read, 2);
+            if (i2 >= 0) {
+                *(layout ? &gi->memory_pack_card_layout : &gi->memory_pack_card_read) =
+                    (uint32_t)i2;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_warm") == 0) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->memory_pack_card_warm = on == 1;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_readahead") == 0) {
+            if (parse_u64(val, &u) && u <= 15) {
+                gi->memory_pack_card_readahead = (uint32_t)u;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }

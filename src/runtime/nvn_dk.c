@@ -35877,13 +35877,17 @@ static void fp_read(uint64_t r)
         O2N_INFO_LONG("frame pacing: frame %lu: waits no service call shows: %lu packed chunks "
                       "restored (the game paused %lu ms for them; %lu of them on the graphics "
                       "service thread, %lu ms), %lu card reads took %lu ms "
-                      "(the longest %lu ms), card writes %lu ms; %lu GPU maps waited %lu ms for "
+                      "(the longest %lu ms; %lu runs of pages read whole, %lu chunks from those "
+                      "with no read), card writes %lu ms; %lu GPU maps waited %lu ms for "
                       "the memory headroom; the supervisor wrote the log %lu ms and ran memory "
                       "reclaim %lu ms, and at the present had been in \"%s\" for %lu ms",
                       (unsigned long)r, (unsigned long)d_pk_rest, (unsigned long)fp_ms(d_pk_held),
                       (unsigned long)d_pk_svc_n, (unsigned long)fp_ms(d_pk_svc),
                       (unsigned long)d_pk_reads, (unsigned long)fp_ms(d_pk_read),
-                      (unsigned long)fp_ms(b->pk_read_max), (unsigned long)fp_ms(d_pk_write),
+                      (unsigned long)fp_ms(b->pk_read_max),
+                      (unsigned long)(b->pk.card_runs - a->pk.card_runs),
+                      (unsigned long)(b->pk.card_hits - a->pk.card_hits),
+                      (unsigned long)fp_ms(d_pk_write),
                       (unsigned long)d_gmw_n, (unsigned long)fp_ms(d_gmw),
                       (unsigned long)fp_ms(d_sup_log), (unsigned long)fp_ms(d_sup_rec),
                       b->sup_step ? b->sup_step : "?",

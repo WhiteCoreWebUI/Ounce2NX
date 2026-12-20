@@ -187,6 +187,30 @@ int main(int argc, char **argv)
                    "log_sync_ms = soon\n");
     CHECK(gi->log_write_ms == 30000 && !gi->log_sync_ms && gi->log_bad_line == 3);
     free(gi);
+    gi = load(dir, "memory_pack_card = 512\n");
+    CHECK(gi->memory_pack_card_layout == 1 && !gi->memory_pack_card_read &&
+          !gi->memory_pack_card_readahead && gi->memory_pack_card_warm);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = scatter\n"
+                   "memory_pack_card_read = page\n"
+                   "memory_pack_card_warm = off\n"
+                   "memory_pack_card_readahead = 15\n");
+    CHECK(!gi->memory_pack_card_layout && gi->memory_pack_card_read == 1 &&
+          gi->memory_pack_card_readahead == 15 && !gi->memory_pack_card_warm &&
+          !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = log\n"
+                   "memory_pack_card_readahead = 16\n" /* line 2: too many */
+                   "memory_pack_card_read = all\n");
+    CHECK(gi->memory_pack_card_layout == 1 && !gi->memory_pack_card_readahead &&
+          !gi->memory_pack_card_read && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = sequential\n");
+    CHECK(gi->memory_pack_card_layout == 1 && gi->memory_warp_bad_line == 1);
+    free(gi);
+    gi = load(dir, "memory_pack_card_warm = maybe\n");
+    CHECK(gi->memory_pack_card_warm && gi->memory_warp_bad_line == 1);
+    free(gi);
     gi = load(dir, "memory_pack_card_piece_kib = 0\n");
     CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);
     free(gi);

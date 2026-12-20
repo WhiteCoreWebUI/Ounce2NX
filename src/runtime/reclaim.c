@@ -2091,6 +2091,7 @@ static uint32_t g_steady_cold = O2N_PACK_COLD_SECONDS;
 static struct {
     u64 at;
     uint64_t packs, young, card_reads, card_ticks; /* totals at the window's start */
+    uint64_t restores, card_backs, card_young, young_s, runs, hits, warm;
 } g_pol_from;
 /* This window's burst ticks: for a failed map, a fast fall, low free memory
    alone (all of on), gentle ones, those held back for a thrash, and those
@@ -2120,6 +2121,49 @@ static uint64_t since(uint64_t now, uint64_t from)
     return now >= from ? now - from : 0;
 }
 
+static void churn_from(const O2nPackFrameTotals *t)
+{
+    g_pol_from.restores = t->restores;
+    g_pol_from.card_backs = t->card_backs;
+    g_pol_from.card_young = t->card_young_backs;
+    g_pol_from.young_s = t->young_packed_s;
+    g_pol_from.runs = t->card_runs;
+    g_pol_from.hits = t->card_hits;
+    g_pol_from.warm = t->warm_packs;
+}
+
+/* The re-pack and restore churn of one policy window (EVT219's fights in
+   Hyrule Field: 60 to 95% of what was packed came back within 30 s, from the
+   card), and the working set out of memory it says (o2n_pack_cycling_bytes):
+   about how much more memory would have kept it. */
+static void churn_log(const O2nPackFrameTotals *t, uint64_t packs, uint64_t young,
+                      uint64_t window_ns)
+{
+    const uint64_t back = since(t->restores, g_pol_from.restores);
+    if (!packs && !back) {
+        return;
+    }
+    const uint64_t ms = window_ns / 1000000ull ? window_ns / 1000000ull : 1;
+    const uint64_t young_s = since(t->young_packed_s, g_pol_from.young_s);
+    const uint64_t cycling = o2n_pack_cycling_bytes(young, young_s, window_ns);
+    O2N_INFO("memory pack churn: %lu chunks packed (%lu KiB/s) and %lu back (%lu KiB/s) in "
+             "%lu ms; %lu back within %u s of their packing, packed %lu.%lu s on average: some "
+             "%lu MiB of the working set out of memory at any time; %lu back from the card "
+             "(%lu of them young), %lu runs of pages read whole, %lu chunks from those with no "
+             "read; %lu packed warm; %lu MiB free",
+             (unsigned long)packs, (unsigned long)(packs * 64000ull / ms), (unsigned long)back,
+             (unsigned long)(back * 64000ull / ms), (unsigned long)ms, (unsigned long)young,
+             O2N_PACK_YOUNG_S, (unsigned long)(young ? (2 * young_s + young) / (2 * young) : 0),
+             (unsigned long)(young ? (2 * young_s + young) * 5 / young % 10 : 0),
+             (unsigned long)(cycling >> 20),
+             (unsigned long)since(t->card_backs, g_pol_from.card_backs),
+             (unsigned long)since(t->card_young_backs, g_pol_from.card_young),
+             (unsigned long)since(t->card_runs, g_pol_from.runs),
+             (unsigned long)since(t->card_hits, g_pol_from.hits),
+             (unsigned long)since(t->warm_packs, g_pol_from.warm),
+             (unsigned long)(free_bytes() >> 20));
+}
+
 static void policy_tick(u64 now, bool oom)
 {
     if (oom) {
@@ -2133,6 +2177,7 @@ static void policy_tick(u64 now, bool oom)
         g_pol_from.young = t.young_backs;
         g_pol_from.card_reads = t.card_reads;
         g_pol_from.card_ticks = t.card_read_ticks;
+        churn_from(&t);
         return;
     }
     const uint64_t window_ns = armTicksToNs(now - g_pol_from.at);
@@ -2148,6 +2193,8 @@ static void policy_tick(u64 now, bool oom)
         .window_ns = window_ns,
     };
     const uint64_t reads = since(t.card_reads, g_pol_from.card_reads);
+    churn_log(&t, smp.packs, smp.young, window_ns);
+    churn_from(&t);
     g_pol_from.at = now;
     g_pol_from.packs = t.packs;
     g_pol_from.young = t.young_backs;

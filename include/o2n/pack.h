@@ -143,6 +143,20 @@ bool o2n_pack_seen(uint64_t chunk);
    a packed chunk may wait behind one, so not while the game plays. */
 #define O2N_PACK_CARD_RUN_HURRY (2048u << 10)
 void o2n_pack_card_hurry(bool on);
+/* memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead
+   (boot, before o2n_pack_init; o2n/packstore.h, o2n/cardlog.h): where pages go
+   in the file (log: one after the other at a write head; scatter: each at its
+   own offset, as up to EVT219); whether a chunk on the card comes back with
+   its whole pages, which stay in memory (with a copy on the card) for the
+   chunks next to it, while memory allows (page), or alone (blob); and how many
+   pages next to those, in the store and in the file, come with them; and
+   whether warm chunks get pages of their own that go to the card last. */
+#define O2N_PACK_LAYOUT_SCATTER 0u
+#define O2N_PACK_LAYOUT_LOG 1u
+#define O2N_PACK_READ_BLOB 0u
+#define O2N_PACK_READ_PAGE 1u
+#define O2N_PACK_READAHEAD_MAX 15u
+void o2n_pack_card_layout(uint32_t layout, uint32_t read, uint32_t ahead, bool warm);
 /* While it is on nothing is written ahead of need (memory_pack_card_below): a
    chunk that does not compress stays where it is, as it wins nothing in memory. */
 void o2n_pack_card_rest(bool on);
@@ -214,6 +228,11 @@ typedef struct {
     /* Chunks packed, and those that came back within O2N_PACK_YOUNG_S of
        their packing (memory_pack_burst = auto, o2n/packpolicy.h). */
     uint64_t packs, young_backs;
+    /* memory_pack_card_read = page: runs of pages read back whole, chunks
+       that came from them with no read of their own; chunks back from the
+       card, of them within O2N_PACK_YOUNG_S of their packing, and the seconds
+       all chunks back within that time had been packed; chunks packed warm. */
+    uint64_t card_runs, card_hits, card_backs, card_young_backs, young_packed_s, warm_packs;
 } O2nPackFrameTotals;
 void o2n_pack_frame_totals(O2nPackFrameTotals *t);
 /* The store's file on the card so far (memory_pack_card), for the SD status

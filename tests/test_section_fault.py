@@ -34,6 +34,7 @@ def build(root, directory, change=None):
     no_over = 'o2n_pack_section_over' not in (root / 'include/o2n/pack.h').read_text()
     no_raw = 'o2n_pack_is_raw' not in (root / 'include/o2n/pack.h').read_text()
     no_upstream = 'g_o2n_pin_helpers' not in asm
+    no_writev = no_card or 'o2n_packcard_writev' not in (root / 'include/o2n/packcard.h').read_text()
     selftest = root / 'src/runtime/packtest.c'
     subprocess.run([CC, *(['-DO2N_TEST_OLD'] if old else []),
                     *(['-DO2N_TEST_NO_CARD'] if no_card else []),
@@ -41,6 +42,7 @@ def build(root, directory, change=None):
                     *(['-DO2N_TEST_NO_OVER'] if no_over else []),
                     *(['-DO2N_TEST_NO_RAW'] if no_raw else []),
                     *(['-DO2N_TEST_NO_UPSTREAM'] if no_upstream else []),
+                    *(['-DO2N_TEST_NO_WRITEV'] if no_writev else []),
                     *([str(selftest)] if selftest.exists() else ['-DO2N_TEST_NO_SELF']),
                     '-O2', '-g', '-Wall', '-static', '-pthread', '-fno-builtin-printf',
                     '-I', str(ROOT / 'tests/section_fault'), '-I', str(root / 'include'),
@@ -109,6 +111,13 @@ class SectionFault(unittest.TestCase):
 
     def test_chunks_come_back_whole_from_the_card(self):
         self.assertIn('card passed', self.run_mode('card'))
+
+    def test_the_card_layouts_and_whole_pages_keep_every_write(self):
+        self.assertIn('card passed', self.run_mode('card', 'scatter'))
+        self.assertIn('card passed', self.run_mode('card', 'page'))
+        self.assertIn('stress passed', self.run_mode('stress', '5', 'card', 'page'))
+        self.assertIn('stress passed', self.run_mode('stress', '5', 'card', 'scatter'))
+        self.assertIn('reader passed', self.run_mode('reader', 'page'))
 
     def test_a_card_read_keeps_no_fault_out(self):
         self.assertIn('reader passed', self.run_mode('reader'))

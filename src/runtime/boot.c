@@ -2311,7 +2311,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_warp_bad_line) {
         FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "
              "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
-             "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64",
+             "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64, "
+             "memory_pack_card_layout log or scatter, memory_pack_card_read page or blob, "
+             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -3880,6 +3882,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
         o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
+        o2n_pack_card_layout(gi->memory_pack_card_layout, gi->memory_pack_card_read,
+                             gi->memory_pack_card_readahead, gi->memory_pack_card_warm);
         o2n_reclaim_set_burst(gi->memory_pack_burst);
         o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
         /* The fork's memory paths (LZ4 packing, memory_pack_card,

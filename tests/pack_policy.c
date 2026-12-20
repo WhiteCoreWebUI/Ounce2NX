@@ -41,6 +41,11 @@ int main(void)
     CHECK(o2n_pack_burst_plan(URGENT, &p, true, false, true, false) == O2N_BURST_FULL);
     CHECK(o2n_pack_burst_plan(OFF, &p, true, true, true, true) == O2N_BURST_NO);
     CHECK(o2n_pack_calm_cold(AUTO, &p, 5) == 5);
+    /* 150 chunks back young a second, 9.5 s packed each (whole seconds 9):
+       about 1425 chunks out at any time, 89 MiB. */
+    CHECK(o2n_pack_cycling_bytes(1500, 13500, 10000000000ull) == 1425ull * 0x10000ull);
+    CHECK(o2n_pack_cycling_bytes(0, 0, 10000000000ull) == 0);
+    CHECK(o2n_pack_cycling_bytes(5, 5, 0) == 0);
 
     /* Few chunks packed: their churn says nothing. */
     window(&p, 20, 20, 0);

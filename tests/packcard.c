@@ -262,6 +262,39 @@ int main(void)
     o2n_packcard_set_piece(0); /* off: one write */
     g_writes = 0;
     CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 1);
+    /* Several writes as one (memory_pack_card_layout = log): entries that go on
+       in the file go in one piece of the gather buffer, whatever memory they
+       come from; a jump starts a new piece. */
+    static uint8_t page[4][0x8000];
+    for (uint32_t k = 0; k < 4; k++) {
+        memset(page[k], 0x40 + (int)k, sizeof(page[k]));
+    }
+    const O2nPackcardIo v[4] = {{0x0, page[2], 0x8000},
+                                {0x8000, page[0], 0x8000},
+                                {0x10000, page[3], 0x4000},
+                                {0x18000, page[1], 0x4000}};
+    O2nPackcardIoStats io0, io1;
+    o2n_packcard_io_stats(&io0);
+    o2n_packcard_set_piece(128);
+    g_writes = 0;
+    memset(g_data, 0, sizeof(g_data));
+    CHECK(o2n_packcard_writev(v, 4) == 0 && g_writes == 2);
+    CHECK(g_write_off[0] == 0 && g_write_size[0] == 0x14000 && g_write_off[1] == 0x18000 &&
+          g_write_size[1] == 0x4000);
+    for (uint32_t k = 0; k < 4; k++) {
+        CHECK(!memcmp(g_data + v[k].off, v[k].from, v[k].size));
+    }
+    CHECK(g_data[0x14000] == 0); /* nothing between */
+    o2n_packcard_io_stats(&io1);
+    CHECK(io1.ios == io0.ios + 2 && io1.bytes == io0.bytes + 0x18000 && io1.small == io0.small + 2);
+    /* With pieces off too; then a write where the one before ended counts so. */
+    o2n_packcard_set_piece(0);
+    g_writes = 0;
+    CHECK(o2n_packcard_writev(v, 4) == 0 && g_writes == 2 && g_write_size[0] == 0x14000);
+    const O2nPackcardIo next = {0x1c000, page[0], 0x4000};
+    CHECK(o2n_packcard_writev(&next, 1) == 0 && g_writes == 3);
+    o2n_packcard_io_stats(&io0);
+    CHECK(io0.seq_ios == io1.seq_ios + 1 && io0.seq_bytes == io1.seq_bytes + 0x4000);
     printf("packcard: ok\n");
     return 0;
 }
