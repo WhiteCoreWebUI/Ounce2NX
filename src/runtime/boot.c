@@ -3849,13 +3849,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     for (uint32_t i = 0; i < gi->romfs_hide_count; i++) {
         hide[i] = gi->romfs_hide[i];
     }
-    if (o2n_romfs_start(g_b.dump.romfs, hide, gi->romfs_hide_count)) {
-        /* Ranges of RomFS files served from movies.pack (o2n/romfs.h). */
-        char ovl[O2N_PATH_MAX];
-        if (snprintf(ovl, sizeof(ovl), "%s/%s/%s", O2N_GAMES_DIR, game, O2N_ROVL_NAME) <
-            (int)sizeof(ovl)) {
-            o2n_romfs_overlay_start(ovl);
-        }
+    /* Ranges of RomFS files served from movies.pack (o2n/romfs.h): with
+       one, the RomFS needs each file's path. */
+    char ovl[O2N_PATH_MAX];
+    struct stat ovl_st;
+    bool have_ovl = snprintf(ovl, sizeof(ovl), "%s/%s/%s", O2N_GAMES_DIR, game, O2N_ROVL_NAME) <
+                        (int)sizeof(ovl) &&
+                    stat(ovl, &ovl_st) == 0;
+    if (o2n_romfs_start(g_b.dump.romfs, hide, gi->romfs_hide_count, have_ovl) && have_ovl) {
+        o2n_romfs_overlay_start(ovl);
     }
     o2n_dlc_start(g_b.dump.dir);
     o2n_logfile_pump();

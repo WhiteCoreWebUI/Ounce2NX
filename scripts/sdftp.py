@@ -114,7 +114,10 @@ Commands:
                                     romfs folder, tools/host/o2n_romfs_pack.py)
                                     and copy the pack, a few big files, to
                                     romfs.o2n-pack beside the card's romfs
-                                    folder, which it replaces. A file of 4 GiB or more (FAT32
+                                    folder, which it replaces (parts already
+                                    there are kept: a pack of an older index
+                                    format gets only its new index). A file
+                                    of 4 GiB or more (FAT32
                                     cannot store it) goes as
                                     <name>.o2n-parts/0, 1, ..., which the
                                     runtime reads as one file; over USB each

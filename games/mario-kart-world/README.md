@@ -31,7 +31,7 @@ online service for this game, and the profile has no switch to turn one on.
 | NVN2 API 231.39, SDK 21 pointer setup | ported to v0.1.5 |
 | Offline GameChat, blank camera images | ported to v0.1.5 |
 | Worker budget (96-thread limit) | ported as is; kbdfh98uv had not run this revision on a console |
-| First boot on a Switch 1 | not yet |
+| First boot on a Switch 1 (1.0.0) | stopped at the RomFS: 205,781 files did not fit in the runtime heap when built on the console; a pack index of format 2 needs no build (not yet tried on a console) |
 
 ## Use
 
@@ -43,6 +43,10 @@ python3 -I scripts/sdftp.py push-game games/mario-kart-world
 ```
 
 The RomFS has about 206,000 files: `push-romfs` sends it packed, in parts
-below 4 GiB. See [docs/usage.md](../../docs/usage.md) for the shader pack and the
+below 4 GiB, with an index (format 2) that holds the RomFS metadata, so the
+console reads it as it is instead of building it, which does not fit in the
+runtime's memory for this game. A pack sent before with an index of format 1
+gets only its new index (about 30 MB): run `push-romfs` again, the parts on
+the card are checked and kept. See [docs/usage.md](../../docs/usage.md) for the shader pack and the
 transfer. `local.ini`, the dump and anything made from it stay out of the
 repository.

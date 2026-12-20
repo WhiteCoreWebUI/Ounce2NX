@@ -15,6 +15,10 @@
  * opened that way, from the same O2N_ROMFS_LAZY_OPEN slots, so the base
  * game's budget stays as it is.
  *
+ * A packed RomFS of index format 2 (o2n/romfs.h) is served as it is: no
+ * walk and no build; the image has two "files", the pack's data parts (its
+ * file partition) and the metadata at the end of the index file.
+ *
  * romfs_io.c (game threads, GAME_THREAD_OBJS): a Read of the game's IStorage
  * copies metadata and padding from memory and reads file data with raw
  * IFile::Read requests on those file objects, straight into the game's
@@ -154,9 +158,11 @@ void o2n_romfs_io_log_recent(uint64_t lo, uint64_t hi, uint32_t max, uint32_t la
 
 /* romfs_boot.c. dir is the dump's romfs folder ("sdmc:/..."), or empty.
    hide: nhide paths relative to it (files or directories) left out of the
-   image, each logged (game.ini romfs_hide). Returns whether the RomFS is
-   served; logs why not. */
-bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide);
+   image, each logged (game.ini romfs_hide). need_paths: each file's path is
+   needed (an overlay pack is there), so a packed RomFS's own metadata is not
+   used (nor with hide paths): the image is built from its entries. Returns
+   whether the RomFS is served; logs why not. */
+bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide, bool need_paths);
 /* After o2n_romfs_start: serves the overlay pack at path (o2n/romfs.h) if
    it is there; each range is checked against the file's size and original
    bytes and left out with a log line when they differ. */
