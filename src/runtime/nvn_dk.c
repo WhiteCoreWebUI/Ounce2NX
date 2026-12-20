@@ -45,7 +45,10 @@
 #include "o2n/gpumap.h"
 #include "o2n/giveback.h"
 #include "o2n/pack.h"
+#include "o2n/packcard.h"
 #include "o2n/blockkeep.h"
+#include "o2n/cardq.h"
+#include "o2n/linering.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
 #include "o2n/gfx.h"
@@ -1179,6 +1182,98 @@ static FILE *log_fopen(const char *name, const char *mode)
     return fopen(path, mode);
 }
 
+/* --- the shader lists ------------------------------------------------------------
+   The graphics service thread notes the shaders it loads in files: the run's
+   loads (shaders-loaded.txt), the next runs' prefetch list (shaders-warm.txt,
+   in the game's folder), image formats (shader-images.txt) and shaders the pack
+   lacks (shaders-missing.txt). It puts the lines in a ring per file
+   (o2n/linering.h, where the reason is) and the supervisor writes them, after
+   the log (o2n_nvn_lists_write). Files open at their first line; with
+   log_level off only the prefetch list is written. */
+enum { LIST_LOADED, LIST_WARM, LIST_IMAGES, LIST_MISSING, LISTS };
+#define LIST_LINE 96u
+static char g_list_loaded[32u << 10], g_list_warm[16u << 10], g_list_images[8u << 10],
+    g_list_missing[4u << 10];
+static struct {
+    const char *name, *mode;
+    bool game_dir; /* in the game's folder, else the log's */
+    bool failed;   /* it could not be opened: its lines are dropped */
+    FILE *f;
+    O2nLineRing r;
+    uint64_t written, write_ticks; /* the supervisor's writes: bytes, ticks */
+} g_lists[LISTS] = {
+    [LIST_LOADED] = {"shaders-loaded.txt", "w", false, false, NULL,
+                     {g_list_loaded, sizeof(g_list_loaded), 0, 0, 0, 0}, 0, 0},
+    [LIST_WARM] = {O2N_WARM_NAME, "a", true, false, NULL,
+                   {g_list_warm, sizeof(g_list_warm), 0, 0, 0, 0}, 0, 0},
+    [LIST_IMAGES] = {"shader-images.txt", "w", false, false, NULL,
+                     {g_list_images, sizeof(g_list_images), 0, 0, 0, 0}, 0, 0},
+    [LIST_MISSING] = {"shaders-missing.txt", "w", false, false, NULL,
+                      {g_list_missing, sizeof(g_list_missing), 0, 0, 0, 0}, 0, 0},
+};
+
+/* The service thread: one line for list which. */
+static void list_put(uint32_t which, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void list_put(uint32_t which, const char *fmt, ...)
+{
+    char line[LIST_LINE];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n > 0 && (uint32_t)n < sizeof(line)) {
+        (void)o2n_linering_put(&g_lists[which].r, line, (uint32_t)n);
+    }
+}
+
+void o2n_nvn_lists_write(void)
+{
+    for (uint32_t i = 0; i < LISTS; i++) {
+        const char *a, *b;
+        uint32_t an, bn;
+        uint32_t n = o2n_linering_peek(&g_lists[i].r, &a, &an, &b, &bn);
+        if (!n) {
+            continue;
+        }
+        const u64 t0 = armGetSystemTick();
+        if (!g_lists[i].f && !g_lists[i].failed) {
+            char path[O2N_PATH_MAX];
+            int k = g_lists[i].game_dir
+                        ? snprintf(path, sizeof(path), "%s/%s", g_game_dir, g_lists[i].name)
+                        : snprintf(path, sizeof(path), "%s/%s", o2n_log_dir(), g_lists[i].name);
+            g_lists[i].f = k > 0 && k < (int)sizeof(path) ? fopen(path, g_lists[i].mode) : NULL;
+            g_lists[i].failed = !g_lists[i].f;
+            if (g_lists[i].f) {
+                setvbuf(g_lists[i].f, NULL, _IOFBF, 8u << 10);
+            }
+        }
+        if (g_lists[i].f) {
+            fwrite(a, 1, an, g_lists[i].f);
+            if (bn) {
+                fwrite(b, 1, bn, g_lists[i].f);
+            }
+            fflush(g_lists[i].f);
+            g_lists[i].written += n;
+            g_lists[i].write_ticks += armGetSystemTick() - t0;
+        }
+        o2n_linering_take(&g_lists[i].r, n);
+    }
+}
+
+/* For the frame pacing summary: lines listed, dropped for want of room, the
+   supervisor's write time (ms). */
+static void lists_totals(uint64_t *lines, uint64_t *dropped, uint64_t *ms)
+{
+    *lines = *dropped = 0;
+    uint64_t t = 0;
+    for (uint32_t i = 0; i < LISTS; i++) {
+        *lines += __atomic_load_n(&g_lists[i].r.lines, __ATOMIC_RELAXED);
+        *dropped += __atomic_load_n(&g_lists[i].r.dropped, __ATOMIC_RELAXED);
+        t += g_lists[i].write_ticks;
+    }
+    *ms = armTicksToNs(t) / 1000000ull;
+}
+
 /* A file read in blocks: no stdio buffer. newlib's buffer is 1 KiB here
    (libnx gives files no block size), and a buffered fread fills it again
    for each KiB: one file system request per KiB, several for a pack entry
@@ -1501,6 +1596,35 @@ static const O2nPackIndex *pack_find(uint64_t key, PackPart **part)
 }
 
 static uint32_t g_code_gen; /* shader code uploads so far (shader_inval) */
+
+/* Code blocks made in a load (code_alloc) and their ticks; made ahead
+   (code_ahead), their ticks, and tries that found no room in the GPU arena. */
+static uint64_t g_code_made, g_code_made_ticks, g_code_ahead, g_code_ahead_ticks,
+    g_code_ahead_no_room;
+/* code_ahead's block, not used yet, and its storage in the GPU arena. */
+static DkMemBlock g_code_spare;
+static void *g_code_spare_mem;
+/* The storage of each block made ahead (NULL: deko3d's own). */
+static void *g_code_mem[CODE_ARENAS];
+
+static void code_block_add(DkMemBlock blk, void *mem, uint32_t bs, bool own, const char *how)
+{
+    const int32_t b = (int32_t)g_ncode++;
+    g_code[b] = blk;
+    g_code_mem[b] = mem;
+    g_code_used[b] = 0;
+    g_code_size[b] = bs;
+    uint64_t all = 0;
+    for (uint32_t i = 0; i < g_ncode; i++) {
+        all += g_code_size[i];
+    }
+    O2N_INFO("NVN: shader code block %u (%u KiB%s; %lu KiB in all)%s", g_ncode, bs >> 10,
+             own ? ", one shader" : "", (unsigned long)(all >> 10), how);
+    if (!own) {
+        g_code_cur = b; /* a large shader's block takes no small ones after it */
+    }
+}
+
 static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
 {
     size = (size + DK_SHADER_CODE_ALIGNMENT - 1) & ~(DK_SHADER_CODE_ALIGNMENT - 1);
@@ -1515,28 +1639,35 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
             return false;
         }
         bool own = need > CODE_BLOCK;
-        uint32_t bs = own ? (need + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1)
-                          : CODE_BLOCK;
-        DkMemBlockMaker mm;
-        dkMemBlockMakerDefaults(&mm, g_nvn.dev, bs);
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
-        DkMemBlock blk = memblock_create(&mm);
-        if (!blk) {
-            ONCE("NVN: shader code memory block (%u KiB) failed", bs >> 10);
-            return false;
+        if (!own && g_code_spare) {
+            code_block_add(g_code_spare, g_code_spare_mem, CODE_BLOCK, false,
+                           ", made ahead at a present");
+            g_code_spare = NULL;
+            g_code_spare_mem = NULL;
+        } else {
+            uint32_t bs = own ? (need + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1)
+                              : CODE_BLOCK;
+            const uint64_t t0 = armGetSystemTick();
+            DkMemBlockMaker mm;
+            dkMemBlockMakerDefaults(&mm, g_nvn.dev, bs);
+            mm.flags =
+                DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+            DkMemBlock blk = memblock_create(&mm);
+            if (!blk) {
+                ONCE("NVN: shader code memory block (%u KiB) failed", bs >> 10);
+                return false;
+            }
+            const uint64_t took = armGetSystemTick() - t0;
+            g_code_made++;
+            g_code_made_ticks += took;
+            char how[48];
+            snprintf(how, sizeof(how), ", made in a load in %lu ms",
+                     (unsigned long)(armTicksToNs(took) / 1000000ull));
+            code_block_add(blk, NULL, bs, own, how);
         }
-        b = (int32_t)g_ncode++;
-        g_code[b] = blk;
-        g_code_used[b] = 0;
-        g_code_size[b] = bs;
-        uint64_t all = 0;
-        for (uint32_t i = 0; i < g_ncode; i++) {
-            all += g_code_size[i];
-        }
-        O2N_INFO("NVN: shader code block %u (%u KiB%s; %lu KiB in all)", g_ncode, bs >> 10,
-                 own ? ", one shader" : "", (unsigned long)(all >> 10));
-        if (!own) {
-            g_code_cur = b; /* a large shader's block takes no small ones after it */
+        b = g_code_cur;
+        if (own) {
+            b = (int32_t)g_ncode - 1;
         }
     }
     *mb = g_code[b];
@@ -1544,6 +1675,55 @@ static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
     g_code_used[b] += size;
     g_code_gen++; /* the caller writes the code before anything else is recorded */
     return true;
+}
+
+/* At a present (service thread): once half of the block small shaders go into
+   is used, the next one is made, so that a scene's burst of loads finds it
+   made (EVT217's two frames of 1.3 and 1.1 s of shader loads that were not
+   reading each made code blocks). Its storage comes from the GPU arena without
+   waiting for memory: with no room there, the load makes the block as before.
+   The block is never given back before the device closes, as every code block. */
+static uint32_t g_code_ahead_skip; /* presents to skip after a try that found no room */
+static bool g_code_ahead_on = true;
+
+void o2n_nvn_set_code_ahead(bool on)
+{
+    g_code_ahead_on = on;
+}
+
+static void code_ahead(void)
+{
+    const int32_t b = g_code_cur;
+    if (!g_code_ahead_on || g_code_spare || b < 0 || g_ncode + 1 >= CODE_ARENAS ||
+        g_code_used[b] * 2u < g_code_size[b]) {
+        return;
+    }
+    if (g_code_ahead_skip) {
+        g_code_ahead_skip--;
+        return;
+    }
+    const uint64_t t0 = armGetSystemTick();
+    void *mem = arena_alloc_opt(DK_MEMBLOCK_ALIGNMENT, CODE_BLOCK, true);
+    if (!mem) {
+        g_code_ahead_no_room++;
+        g_code_ahead_skip = 600;
+        return;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, CODE_BLOCK);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+    mm.storage = mem;
+    DkMemBlock blk = memblock_create(&mm);
+    if (!blk) {
+        o2n_slab_free(&g_arena, mem);
+        g_code_ahead_skip = 600;
+        ONCE("NVN: a shader code block made ahead failed; loads make their own");
+        return;
+    }
+    g_code_spare = blk;
+    g_code_spare_mem = mem;
+    g_code_ahead++;
+    g_code_ahead_ticks += armGetSystemTick() - t0;
 }
 
 /* gpu_data_invalidate (EVT165): an invalidation of the shader caches for data
@@ -1611,7 +1791,6 @@ static uint32_t g_gfx_scratch_max;
 #define MISSING_SET 16384
 static uint64_t g_missing_set[MISSING_SET];
 static uint32_t g_missing_n;
-static FILE *g_missing_file;
 
 static void note_missing(uint64_t key)
 {
@@ -1627,18 +1806,8 @@ static void note_missing(uint64_t key)
     }
     g_missing_set[i] = key;
     g_missing_n++;
-    if (!g_missing_file) {
-        if (o2n_log_get_level() == O2N_LOG_OFF) {
-            return; /* log_level off: no log files */
-        }
-        g_missing_file = log_fopen("shaders-missing.txt", "w");
-        if (!g_missing_file) {
-            return;
-        }
-    }
-    fprintf(g_missing_file, "%016lx\n", (unsigned long)key);
-    if ((g_missing_n & 31) == 1) {
-        fflush(g_missing_file);
+    if (o2n_log_get_level() != O2N_LOG_OFF) { /* log_level off: no log files */
+        list_put(LIST_MISSING, "%016lx\n", (unsigned long)key);
     }
 }
 
@@ -1741,7 +1910,6 @@ static void dump_write(const NvnProgHost *p, uint32_t i)
 #define LOADED_SET 32768
 static uint64_t g_loaded_set[LOADED_SET];
 static uint32_t g_loaded_n;
-static FILE *g_loaded_file;
 
 /* --- shader prefetch -------------------------------------------------------------
    A shader is read from the pack when a draw first binds it, on the service
@@ -1817,7 +1985,6 @@ static struct {
 
 static uint64_t *g_warm;
 static uint32_t g_warm_n, g_warm_added;
-static FILE *g_warm_file;
 
 /* When each key was first registered (for the gap to its first load). */
 static struct {
@@ -1884,18 +2051,8 @@ static void warm_add(uint64_t key)
     if (warm_has(key) || g_warm_n + g_warm_added >= WARM_MAX) {
         return;
     }
-    if (!g_warm_file) {
-        char path[O2N_PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, WARM_NAME) >= (int)sizeof(path) ||
-            !(g_warm_file = fopen(path, "a"))) {
-            g_warm_added = WARM_MAX; /* not again */
-            return;
-        }
-    }
-    fprintf(g_warm_file, "%016lx\n", (unsigned long)key);
-    if ((++g_warm_added & 15) == 1) {
-        fflush(g_warm_file);
-    }
+    g_warm_added++;
+    list_put(LIST_WARM, "%016lx\n", (unsigned long)key);
 }
 
 static void seen_note(uint64_t key)
@@ -1986,10 +2143,16 @@ static void pf_main(void *arg)
             }
             no_room = g_pf.f[n] && !pf_heap_room(size);
             buf = g_pf.f[n] && !no_room ? malloc(size) : NULL;
-            if (buf && (fseek(g_pf.f[n], (long)ix->off, SEEK_SET) != 0 ||
-                        fread(buf, 1, size, g_pf.f[n]) != size)) {
-                free(buf);
-                buf = NULL;
+            if (buf) {
+                const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq);
+                const uint64_t c0 = armGetSystemTick();
+                const bool ok = fseek(g_pf.f[n], (long)ix->off, SEEK_SET) == 0 &&
+                                fread(buf, 1, size, g_pf.f[n]) == size;
+                o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, armGetSystemTick() - c0);
+                if (!ok) {
+                    free(buf);
+                    buf = NULL;
+                }
             }
         }
         mutexLock(&g_pf.lock);
@@ -2166,14 +2329,8 @@ static void note_loaded(uint64_t key, const PackPart *part)
     g_loaded_n++;
     const int64_t gap = seen_gap(key);
     warm_add(key);
-    if (!g_loaded_file) {
-        if (o2n_log_get_level() == O2N_LOG_OFF) {
-            return;
-        }
-        g_loaded_file = log_fopen("shaders-loaded.txt", "w");
-        if (!g_loaded_file) {
-            return;
-        }
+    if (o2n_log_get_level() == O2N_LOG_OFF) {
+        return;
     }
     /* Then the uptime of the load and the ms since the game registered
        the key (-1: never), so a run's loads can be replayed offline
@@ -2181,13 +2338,10 @@ static void note_loaded(uint64_t key, const PackPart *part)
     uint32_t n = (uint32_t)(part - g_packs);
     const unsigned long up = (unsigned long)(armTicksToNs(armGetSystemTick()) / 1000000ull);
     if (g_fix_open && n == 0) {
-        fprintf(g_loaded_file, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
+        list_put(LIST_LOADED, "%016lx fix %lu %ld\n", (unsigned long)key, up, (long)gap);
     } else {
-        fprintf(g_loaded_file, "%016lx %u %lu %ld\n", (unsigned long)key,
-                n - (g_fix_open ? 1u : 0u), up, (long)gap);
-    }
-    if ((g_loaded_n & 63) == 1) {
-        fflush(g_loaded_file);
+        list_put(LIST_LOADED, "%016lx %u %lu %ld\n", (unsigned long)key,
+                 n - (g_fix_open ? 1u : 0u), up, (long)gap);
     }
 }
 
@@ -2208,29 +2362,17 @@ static uint64_t tic_addr(const uint32_t *w);
 static void tic_log(uint32_t qi, uint32_t id, const uint32_t *w, const char *why);
 
 #define IMG_NOTES_MAX 4096u
-static FILE *g_img_file;
 static uint32_t g_img_notes;
 
-/* The open list, NULL when there is none or it is full (counted). */
-static FILE *img_log(void)
+/* Whether a line may go to the list: not with log_level off, nor once it is
+   full (counted). */
+static bool img_log(void)
 {
-    if (g_img_notes >= IMG_NOTES_MAX) {
-        return NULL;
-    }
-    if (!g_img_file) {
-        g_img_file = o2n_log_get_level() == O2N_LOG_OFF
-                         ? NULL
-                         : log_fopen("shader-images.txt", "w");
-        if (!g_img_file) {
-            g_img_notes = IMG_NOTES_MAX;
-            return NULL;
-        }
+    if (g_img_notes >= IMG_NOTES_MAX || o2n_log_get_level() == O2N_LOG_OFF) {
+        return false;
     }
     g_img_notes++;
-    if (g_img_notes == 1 || g_img_notes == IMG_NOTES_MAX) {
-        fflush(g_img_file);
-    }
-    return g_img_file;
+    return true;
 }
 
 static void note_image(NvnShader *s, uint32_t k, uint64_t handle)
@@ -2245,10 +2387,9 @@ static void note_image(NvnShader *s, uint32_t k, uint64_t handle)
         return;
     }
     s->img_fmt[k] = (uint16_t)fmt;
-    FILE *f = img_log();
-    if (f) {
-        fprintf(f, "%016lx %u 0x%x %u\n", (unsigned long)s->key, s->img[k].slot & 7u, fmt,
-                t->buffer ? 1u : 0u);
+    if (img_log()) {
+        list_put(LIST_IMAGES, "%016lx %u 0x%x %u\n", (unsigned long)s->key, s->img[k].slot & 7u,
+                 fmt, t->buffer ? 1u : 0u);
     }
 }
 
@@ -2369,22 +2510,8 @@ static void note_pitch(const NvnReplayState *rs, NvnShader *s, uint32_t binding,
         return;
     }
     s->pitch_noted |= bit;
-    FILE *f = img_log();
-    if (f) {
-        fprintf(f, "%016lx t%u pitch\n", (unsigned long)s->key, binding);
-    }
-}
-
-static void flush_missing(void)
-{
-    if (g_missing_file) {
-        fflush(g_missing_file);
-    }
-    if (g_loaded_file) {
-        fflush(g_loaded_file);
-    }
-    if (g_img_file) {
-        fflush(g_img_file);
+    if (img_log()) {
+        list_put(LIST_IMAGES, "%016lx t%u pitch\n", (unsigned long)s->key, binding);
     }
 }
 
@@ -2392,6 +2519,37 @@ static void flush_missing(void)
    it, ticks), the loads, the loads that reused a loaded shader (sh_keep),
    and the time making GPU memory blocks: the frame pacing report. */
 static uint64_t g_ld_ticks, g_ld_read_ticks, g_ld_n, g_ld_reused, g_blk_ticks;
+/* Where the time of the loads that made a shader record goes (the frame
+   pacing lines): those loads and their ticks, the service thread's CPU ticks
+   in them (kernel ThreadTickCount: what is left of their time it waited or was
+   kept from running), bytes the prefetch had read, reads of their own and
+   their ticks, shader code blocks made in them and their ticks, the code's
+   copy with deko3d's setup, the lists and the record table (note), and code
+   blocks made ahead at presents (code_ahead) and their ticks. Service thread. */
+typedef struct {
+    uint64_t fresh, ticks, cpu, read_ticks, found, own, own_ticks, init_ticks, note_ticks;
+} LdPhase;
+static LdPhase g_ldp;
+
+/* The frame pacing's view of the shader loads (LdPhase, with the code blocks)
+   and of the SD card's reads and the pack store's writes (o2n/cardq.h): totals,
+   all uint64_t, so a span is one subtraction per field (io_sub). */
+typedef struct {
+    LdPhase ld;
+    uint64_t code_made, code_made_ticks, code_ahead, code_ahead_ticks, code_ahead_no_room;
+    uint64_t reads[O2N_CARDQ_KINDS], read_ticks[O2N_CARDQ_KINDS];
+    uint64_t behind[O2N_CARDQ_KINDS], behind_ticks[O2N_CARDQ_KINDS];
+    uint64_t pieces, piece_ticks, pauses, pause_ticks, pause_cut;
+} IoTotals;
+_Static_assert(sizeof(IoTotals) % sizeof(uint64_t) == 0, "IoTotals: uint64_t fields only");
+
+static uint64_t own_cpu_ticks(void)
+{
+    u64 t = 0;
+    return R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX))
+               ? t
+               : 0;
+}
 
 /* Loaded shaders by key, kept for the run: games free their programs and
    make them again, and each load would read the pack entry from the SD card
@@ -2576,14 +2734,23 @@ static NvnShader *load_shader(uint64_t key)
         return NULL;
     }
     uint64_t t0 = armGetSystemTick();
+    const uint64_t cpu0 = own_cpu_ticks();
     uint8_t *buf = pf_take(src, e->size);
     bool read_ok = buf != NULL;
+    g_ldp.found += read_ok;
     if (!buf) {
         buf = heap_or_arena(16, e->size);
+        const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq);
+        const uint64_t r0 = armGetSystemTick();
         read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
                   fread(buf, 1, e->size, part->f) == e->size;
+        const uint64_t rt = armGetSystemTick() - r0;
+        o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_SHADER, behind, rt);
+        g_ldp.own++;
+        g_ldp.own_ticks += rt;
     }
-    g_ld_read_ticks += armGetSystemTick() - t0;
+    const uint64_t rd = armGetSystemTick() - t0;
+    g_ld_read_ticks += rd;
     if (!read_ok) {
         O2N_ERR("NVN: shader %016lx: pack read failed", (unsigned long)key);
         dk_free(NULL, buf);
@@ -2662,12 +2829,14 @@ static NvnShader *load_shader(uint64_t key)
         dk_free(NULL, buf);
         return NULL;
     }
+    const uint64_t i0 = armGetSystemTick();
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, buf + hdr + dh->control_size, dh->code_size);
     DkShaderMaker sm;
     dkShaderMakerDefaults(&sm, mb, off);
     sm.control = buf + hdr;
     uint32_t err0 = g_dk_errors;
     dkShaderInitialize(&s->shader, &sm);
+    g_ldp.init_ticks += armGetSystemTick() - i0;
     if (g_dk_errors != err0 || !dkShaderIsValid(&s->shader)) {
         O2N_ERR("NVN: shader %016lx: deko3d refused it", (unsigned long)key);
         free(s);
@@ -2745,8 +2914,16 @@ static NvnShader *load_shader(uint64_t key)
     if (g_fix_open && part == &g_packs[0]) {
         g_shaders_fix++;
     }
+    const uint64_t n0 = armGetSystemTick();
     note_loaded(key, part);
     sh_keep(s);
+    const uint64_t n1 = armGetSystemTick();
+    g_ldp.note_ticks += n1 - n0;
+    g_ldp.fresh++;
+    g_ldp.ticks += n1 - t0;
+    g_ldp.read_ticks += rd;
+    const uint64_t cpu1 = own_cpu_ticks();
+    g_ldp.cpu += cpu0 && cpu1 > cpu0 ? cpu1 - cpu0 : 0;
     if (g_shaders_loaded <= 4 || (g_shaders_loaded & (g_shaders_loaded - 1)) == 0) {
         O2N_INFO("NVN: %u shader(s) loaded from the pack, %u of them from %s (%u missing, %u "
                  "over the scratch limit so far; graphics scratch at most 0x%x per warp)",
@@ -31203,9 +31380,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     if (!g_ovl.first_present) {
         g_ovl.first_present = now;
     }
-    if ((w->presents & 63) == 0) {
-        flush_missing();
-    }
+    code_ahead();
     if (w->presents <= 3 || (w->presents & (w->presents - 1)) == 0) {
         O2N_INFO("NVN: present %lu (texture slot %u, %s); %u deko3d errors so far, uptime %lu "
                  "ms",
@@ -31748,6 +31923,16 @@ static uint32_t device_reset(void)
     sh_table_reset();
     for (uint32_t i = 0; i < g_ncode; i++) {
         dkMemBlockDestroy(g_code[i]);
+        if (g_code_mem[i]) {
+            o2n_slab_free(&g_arena, g_code_mem[i]);
+            g_code_mem[i] = NULL;
+        }
+    }
+    if (g_code_spare) {
+        dkMemBlockDestroy(g_code_spare);
+        o2n_slab_free(&g_arena, g_code_spare_mem);
+        g_code_spare = NULL;
+        g_code_spare_mem = NULL;
     }
     g_ncode = 0;
     g_code_cur = -1;
@@ -31973,6 +32158,11 @@ typedef struct {
        since the previous present; GPU maps that waited for the headroom and
        their ticks; the supervisor's log write and memory reclaim ticks. */
     O2nPackFrameTotals pk;
+    /* Totals at its present: shader load phases, SD card reads and store
+       writes (IoTotals); the longest read behind a store write since the
+       previous present (ticks). */
+    IoTotals io;
+    uint64_t io_behind_max;
     uint64_t pk_read_max, gmw_n, gmw_ticks, sup_log, sup_rec;
     const char *sup_step; /* the supervisor's step at its present, and since when */
     uint64_t sup_since;
@@ -34104,6 +34294,95 @@ static void fp_cpu_log(uint64_t n)
 #undef D10
 }
 
+/* The longest read behind a store write in the frames since the last summary
+   (ticks). */
+static uint64_t g_io_window_max;
+
+static void io_totals(IoTotals *t)
+{
+    O2nCardQ *q = &g_o2n_cardq;
+    t->ld = g_ldp;
+    t->code_made = g_code_made;
+    t->code_made_ticks = g_code_made_ticks;
+    t->code_ahead = g_code_ahead;
+    t->code_ahead_ticks = g_code_ahead_ticks;
+    t->code_ahead_no_room = g_code_ahead_no_room;
+    for (uint32_t k = 0; k < O2N_CARDQ_KINDS; k++) {
+        t->reads[k] = __atomic_load_n(&q->reads[k], __ATOMIC_RELAXED);
+        t->read_ticks[k] = __atomic_load_n(&q->read_ticks[k], __ATOMIC_RELAXED);
+        t->behind[k] = __atomic_load_n(&q->behind[k], __ATOMIC_RELAXED);
+        t->behind_ticks[k] = __atomic_load_n(&q->behind_ticks[k], __ATOMIC_RELAXED);
+    }
+    t->pieces = __atomic_load_n(&q->pieces, __ATOMIC_RELAXED);
+    t->piece_ticks = __atomic_load_n(&q->piece_ticks, __ATOMIC_RELAXED);
+    t->pauses = __atomic_load_n(&q->pauses, __ATOMIC_RELAXED);
+    t->pause_ticks = __atomic_load_n(&q->pause_ticks, __ATOMIC_RELAXED);
+    t->pause_cut = __atomic_load_n(&q->pause_cut, __ATOMIC_RELAXED);
+}
+
+/* d = b - a, field by field. */
+static void io_sub(IoTotals *d, const IoTotals *b, const IoTotals *a)
+{
+    uint64_t *dv = (uint64_t *)d;
+    const uint64_t *bv = (const uint64_t *)b, *av = (const uint64_t *)a;
+    for (size_t i = 0; i < sizeof(IoTotals) / sizeof(uint64_t); i++) {
+        dv[i] = bv[i] - av[i];
+    }
+}
+
+/* The lines of a span d of IoTotals (what names it: a frame, or the frames of
+   a summary); behind_max: its longest read behind a store write, ticks. */
+static void io_log(const char *what, const IoTotals *d, uint64_t behind_max)
+{
+    const LdPhase *l = &d->ld;
+    if (l->fresh || d->code_made || d->code_ahead) {
+        const uint64_t parts = l->read_ticks + d->code_made_ticks + l->init_ticks + l->note_ticks;
+        O2N_INFO_LONG("frame pacing: %s: %lu new shaders took %lu ms: %lu ms getting their bytes "
+                      "(%lu found read ahead, %lu read here in %lu ms), %lu code blocks made in "
+                      "loads in %lu ms, %lu ms copying code and in deko3d's setup, %lu ms in the "
+                      "lists and the table, %lu ms the rest; the service thread ran %lu ms of "
+                      "those loads on the CPU; %lu code blocks made ahead at presents in %lu ms "
+                      "(%lu tries found no room in the GPU arena)",
+                      what, (unsigned long)l->fresh, (unsigned long)fp_ms(l->ticks),
+                      (unsigned long)fp_ms(l->read_ticks), (unsigned long)l->found,
+                      (unsigned long)l->own, (unsigned long)fp_ms(l->own_ticks),
+                      (unsigned long)d->code_made, (unsigned long)fp_ms(d->code_made_ticks),
+                      (unsigned long)fp_ms(l->init_ticks), (unsigned long)fp_ms(l->note_ticks),
+                      (unsigned long)fp_ms(l->ticks > parts ? l->ticks - parts : 0),
+                      (unsigned long)fp_ms(l->cpu), (unsigned long)d->code_ahead,
+                      (unsigned long)fp_ms(d->code_ahead_ticks),
+                      (unsigned long)d->code_ahead_no_room);
+    }
+    uint64_t reads = 0, behind = 0, behind_ticks = 0;
+    for (uint32_t k = 0; k < O2N_CARDQ_KINDS; k++) {
+        reads += d->reads[k];
+        behind += d->behind[k];
+        behind_ticks += d->behind_ticks[k];
+    }
+    if (!reads && !d->pieces) {
+        return;
+    }
+    O2N_INFO_LONG("frame pacing: %s: SD card reads: %lu of packed memory in %lu ms, %lu of the "
+                  "shader pack in %lu ms, %lu of the RomFS in %lu ms; %lu of them began behind a "
+                  "pack store write (%lu of packed memory, %lu of shaders, %lu of the RomFS) and "
+                  "took %lu ms, the longest %lu ms; the store wrote %lu pieces in %lu ms and "
+                  "paused %lu times for reads in flight, %lu ms (%lu until a limit, reads still "
+                  "in flight; memory_pack_card_piece_kib %u)",
+                  what, (unsigned long)d->reads[O2N_CARDQ_PACK],
+                  (unsigned long)fp_ms(d->read_ticks[O2N_CARDQ_PACK]),
+                  (unsigned long)d->reads[O2N_CARDQ_SHADER],
+                  (unsigned long)fp_ms(d->read_ticks[O2N_CARDQ_SHADER]),
+                  (unsigned long)d->reads[O2N_CARDQ_ROMFS],
+                  (unsigned long)fp_ms(d->read_ticks[O2N_CARDQ_ROMFS]), (unsigned long)behind,
+                  (unsigned long)d->behind[O2N_CARDQ_PACK],
+                  (unsigned long)d->behind[O2N_CARDQ_SHADER],
+                  (unsigned long)d->behind[O2N_CARDQ_ROMFS], (unsigned long)fp_ms(behind_ticks),
+                  (unsigned long)fp_ms(behind_max), (unsigned long)d->pieces,
+                  (unsigned long)fp_ms(d->piece_ticks), (unsigned long)d->pauses,
+                  (unsigned long)fp_ms(d->pause_ticks), (unsigned long)d->pause_cut,
+                  o2n_packcard_piece() >> 10);
+}
+
 static void fp_window_log(void)
 {
     uint64_t n = g_fp.w.frames;
@@ -34733,6 +35012,22 @@ static void fp_window_log(void)
              "reused a shader loaded before (%u kept)",
              (unsigned long)g_fp.w.ld_n, X10(ld), X10(ldr), (unsigned long)g_fp.w.blocks, X10(bk),
              (unsigned long)g_ld_reused, (unsigned long)g_ld_n, g_sh_table_n);
+    {
+        static IoTotals last;
+        IoTotals now, d;
+        io_totals(&now);
+        io_sub(&d, &now, &last);
+        last = now;
+        char what[48];
+        snprintf(what, sizeof(what), "these %lu frames together", (unsigned long)n);
+        io_log(what, &d, g_io_window_max);
+        g_io_window_max = 0;
+        uint64_t lines, dropped, ms;
+        lists_totals(&lines, &dropped, &ms);
+        O2N_INFO("frame pacing: shader lists since the start: %lu lines handed to the "
+                 "supervisor, %lu dropped for want of room, written in %lu ms",
+                 (unsigned long)lines, (unsigned long)dropped, (unsigned long)ms);
+    }
     if (g_bk_on) {
         O2N_INFO_LONG("frame pacing: gpu_block_reuse since the start: %lu GPU blocks kept, %lu "
                       "reused, %lu made new (%lu not kept for low memory, %lu attribute "
@@ -35179,6 +35474,7 @@ static void fp_read(uint64_t r)
         g_fp.w.scpu += d_scpu;
         g_fp.w.scpu_n++;
     }
+    g_io_window_max = b->io_behind_max > g_io_window_max ? b->io_behind_max : g_io_window_max;
     g_fp.w.ld += d_ld;
     g_fp.w.ld_read += d_ldr;
     g_fp.w.ld_n += d_ldn;
@@ -35330,6 +35626,13 @@ static void fp_read(uint64_t r)
                       (unsigned long)(b->sup_since && b->tick > b->sup_since
                                           ? fp_ms(b->tick - b->sup_since)
                                           : 0));
+        {
+            IoTotals d;
+            io_sub(&d, &b->io, &a->io);
+            char what[32];
+            snprintf(what, sizeof(what), "frame %lu", (unsigned long)r);
+            io_log(what, &d, b->io_behind_max);
+        }
         wt_frame_log(r);
         O2N_INFO_LONG("frame pacing: frame %lu: the game made %lu SVC calls (ArbitrateLock %lu, "
                       "ArbitrateUnlock %lu, WaitForAddress %lu, SignalToAddress %lu, SleepThread "
@@ -35538,6 +35841,8 @@ static void fp_present(uint32_t qslot)
     f->cb_max = __atomic_exchange_n(&g_o2n_nvn_cb_stats.ticks_max, 0, __ATOMIC_RELAXED);
     o2n_pack_frame_totals(&f->pk);
     f->pk_read_max = o2n_pack_take_card_read_max();
+    io_totals(&f->io);
+    f->io_behind_max = __atomic_exchange_n(&g_o2n_cardq.behind_max, 0, __ATOMIC_RELAXED);
     f->gmw_n = __atomic_load_n(&g_gpu_map_wait_n, __ATOMIC_RELAXED);
     f->gmw_ticks = __atomic_load_n(&g_gpu_map_wait_ticks, __ATOMIC_RELAXED);
     f->sup_log = __atomic_load_n(&g_o2n_sup_log_ticks, __ATOMIC_RELAXED);

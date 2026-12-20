@@ -1,4 +1,5 @@
 #include "o2n/config.h"
+#include "o2n/cardq.h"
 #include "o2n/cubefaces.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
@@ -1482,6 +1483,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->zram_pools = true;
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
+    gi->memory_pack_card_piece_kib = O2N_CARDQ_PIECE_KIB;
+    gi->shader_code_ahead = true;
     gi->reclaim_urgent_below_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
@@ -1664,6 +1667,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "shader_prefetch_mib") == 0) {
             if (parse_u64(val, &u) && u <= 64) {
                 gi->shader_prefetch_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_code_ahead") == 0) {
+            static const char *const k_ca[] = {"off", "on"};
+            int i2 = lookup(val, k_ca, 2);
+            if (i2 >= 0) {
+                gi->shader_code_ahead = i2 == 1;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
@@ -2222,6 +2233,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "memory_pack_card") == 0) {
             if (parse_u64(val, &u) && u <= 1024 && (!u || u >= 64)) {
                 gi->memory_pack_card_mib = (uint32_t)u;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_pack_card_piece_kib") == 0) {
+            if (parse_u64(val, &u) && u <= O2N_CARDQ_PIECE_MAX_KIB &&
+                (!u || (u >= O2N_CARDQ_PIECE_MIN_KIB && u % 64 == 0))) {
+                gi->memory_pack_card_piece_kib = (uint32_t)u;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }

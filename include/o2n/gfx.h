@@ -177,6 +177,10 @@ unsigned o2n_nvn_implemented(void);
 void o2n_nvn_set_game_dir(const char *dir);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
+/* The supervisor, after the log: writes the lines the graphics service thread
+   listed for the shader files (shaders-loaded.txt, shaders-warm.txt and the
+   rest; o2n/linering.h). */
+void o2n_nvn_lists_write(void);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
@@ -457,6 +461,8 @@ uint32_t o2n_nvn_map_first_forced(void);
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
+/* shader_code_ahead (o2n/config.h). Boot. */
+void o2n_nvn_set_code_ahead(bool on);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);

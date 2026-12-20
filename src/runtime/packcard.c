@@ -1,10 +1,13 @@
 /* The pack store's file on the SD card: see o2n/packcard.h. Everything here
-   runs on the boot thread or the supervisor (packcard_io.c has the read). */
+   runs on the boot thread or the supervisor (packcard_io.c has the read). The
+   store's writes go in pieces, with room for the card's reads between them
+   (o2n/cardq.h). */
 #include <switch.h>
 
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/packcard.h"
 #include "o2n/romfs_io.h"
@@ -177,17 +180,72 @@ uint64_t o2n_packcard_start(void)
     return (uint64_t)mib << 20;
 }
 
-static bool g_hurry;
+static bool g_hurry, g_urgent;
+static uint32_t g_piece = O2N_CARDQ_PIECE_KIB << 10;
 
 void o2n_packcard_hurry(bool on)
 {
     g_hurry = on;
 }
 
+void o2n_packcard_urgent(bool on)
+{
+    g_urgent = on;
+}
+
+void o2n_packcard_set_piece(uint32_t kib)
+{
+    g_piece = kib << 10;
+}
+
+uint32_t o2n_packcard_piece(void)
+{
+    return g_piece;
+}
+
+/* Before a piece after the first: waits while reads of the card are in flight,
+   within o2n/cardq.h's limits. The ns it waited. */
+static uint64_t make_room(uint64_t run_ns)
+{
+    O2nCardQ *q = &g_o2n_cardq;
+    const u64 t0 = armGetSystemTick();
+    uint64_t waited = 0, step;
+    uint32_t readers;
+    bool paused = false;
+    while ((step = o2n_cardq_pause(readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE),
+                                   g_urgent, waited, run_ns + waited))) {
+        svcSleepThread((s64)step);
+        paused = true;
+        waited = armTicksToNs(armGetSystemTick() - t0);
+    }
+    if (paused) {
+        __atomic_add_fetch(&q->pauses, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->pause_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->pause_cut, readers != 0, __ATOMIC_RELAXED);
+    }
+    return waited;
+}
+
 uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size)
 {
+    O2nCardQ *q = &g_o2n_cardq;
     fsSetPriority(g_hurry ? FsPriority_Normal : FsPriority_Low);
-    Result rc = fsFileWrite(&g_file, (s64)off, from, size, FsWriteOption_None);
+    Result rc = 0;
+    uint64_t run_ns = 0;
+    for (uint32_t done = 0; done < size && R_SUCCEEDED(rc);) {
+        if (done) {
+            run_ns += make_room(run_ns);
+        }
+        const uint32_t n = o2n_cardq_piece(size - done, g_piece);
+        const u64 t0 = armGetSystemTick();
+        __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
+        rc = fsFileWrite(&g_file, (s64)(off + done), (const u8 *)from + done, n,
+                         FsWriteOption_None);
+        __atomic_store_n(&q->writing, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&q->pieces, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->piece_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+        done += n;
+    }
     fsSetPriority(FsPriority_Normal);
     return rc;
 }

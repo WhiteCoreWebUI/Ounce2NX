@@ -20,6 +20,7 @@
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
 #include "o2n/pack.h"
+#include "o2n/packcard.h"
 #include "o2n/packpolicy.h"
 #include "o2n/reclaim.h"
 #include "o2n/heapalias.h"
@@ -2222,6 +2223,9 @@ static uint64_t card_tick(bool oom, uint64_t left)
     const O2nCardDo what = o2n_card_when(left, g_card_below, oom, fast, &to);
     o2n_pack_card_hurry(oom || fast);
     o2n_pack_card_rest(what == O2N_CARD_REST);
+    /* A thread that waits for memory waits for these writes: no room for reads
+       between their pieces then (o2n/cardq.h). */
+    o2n_packcard_urgent(oom || __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) != 0);
     if (what == O2N_CARD_REST) {
         g_card_rests++;
         return 0;

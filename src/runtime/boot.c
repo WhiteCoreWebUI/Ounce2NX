@@ -1368,6 +1368,13 @@ static bool g_no_new_threads;
 #define SUP_LOG_OOM_LINES 2048u
 static uint64_t g_sup_log_put_off;
 
+/* The log, then the shader lists the graphics service thread handed over. */
+static void sup_log_write(void)
+{
+    o2n_logfile_pump();
+    o2n_nvn_lists_write();
+}
+
 static bool sup_log_due(void)
 {
     static u64 last;
@@ -1557,7 +1564,7 @@ static void supervise(Handle game_thread)
             }
         }
         if (sup_log_due()) {
-            SUP_STEP("log write", o2n_logfile_pump());
+            SUP_STEP("log write", sup_log_write());
         }
         g_o2n_step = "waiting";
     }
@@ -1572,7 +1579,7 @@ static void supervise(Handle game_thread)
     extern void o2n_nvn_gpu_stop_report(bool last);
     for (int k = 0; k < 20; k++) {
         o2n_nvn_gpu_stop_report(k == 19);
-        o2n_logfile_pump();
+        sup_log_write();
         svcSleepThread(100000000ULL);
     }
     o2n_diagfile_finish(3000000000ULL);
@@ -2177,7 +2184,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (gi->memory_warp_bad_line) {
         FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "
-             "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024",
+             "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
+             "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -3343,6 +3351,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "is made, at most half the time (gpu_map_first)");
     }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
+    o2n_nvn_set_code_ahead(gi->shader_code_ahead);
+    if (!gi->shader_code_ahead) {
+        O2N_INFO("NVN: shader_code_ahead off: a shader load makes the next code block itself");
+    }
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
                  gi->shader_prefetch_mib);
@@ -3733,6 +3745,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t card_mib = died ? 0 : gi->memory_pack_card_mib;
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
+        o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
         o2n_reclaim_set_burst(gi->memory_pack_burst);
         o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
         /* The fork's memory paths (LZ4 packing, memory_pack_card,
@@ -3786,6 +3799,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      gi->memory_pack_card_below_mib
                          ? " (in play the card is written only with less free)"
                          : " (the card is written ahead of need)");
+            O2N_INFO("%s: memory_pack_card_piece_kib %u%s", O2N_GAME_INFO_NAME,
+                     gi->memory_pack_card_piece_kib,
+                     gi->memory_pack_card_piece_kib
+                         ? " (the card's writes go in pieces of that size, with room for its "
+                           "reads between them)"
+                         : " (each of the card's writes goes whole)");
             if (gi->zalias_probe) {
                 o2n_zalias_probe();
             }

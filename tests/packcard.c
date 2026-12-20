@@ -7,6 +7,7 @@
 #include <switch.h>
 #include <time.h>
 
+#include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/packcard.h"
 #include "o2n/romfs_io.h"
@@ -27,6 +28,8 @@ static bool g_no_session, g_no_clone;
 static uint8_t g_data[0x20000];
 static uint32_t g_writes, g_reads, g_deletes, g_makes, g_prio;
 static char g_said[4096];
+static uint32_t g_sleeps, g_write_at_fail; /* g_write_at_fail: the write that fails, 0: none */
+static uint64_t g_write_off[64], g_write_size[64];
 
 void o2n_log(int level, const char *fmt, ...)
 {
@@ -111,8 +114,13 @@ Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 {
     (void)f;
     CHECK(!option && off >= 0 && off + (s64)size <= g_size && g_prio == FsPriority_Low);
+    CHECK(g_o2n_cardq.writing == 1);
+    if (g_writes < 64) {
+        g_write_off[g_writes] = (uint64_t)off;
+        g_write_size[g_writes] = size;
+    }
     g_writes++;
-    if (g_how == WRITE_FAILS) {
+    if (g_how == WRITE_FAILS || g_writes == g_write_at_fail) {
         return 0x1234;
     }
     if (g_how != STALE) {
@@ -128,6 +136,12 @@ void fsFileClose(FsFile *f)
 void fsSetPriority(FsPriority p)
 {
     g_prio = p;
+}
+void svcSleepThread(s64 ns)
+{
+    g_sleeps++;
+    struct timespec ts = {0, (long)ns};
+    nanosleep(&ts, NULL);
 }
 u64 armGetSystemTick(void)
 {
@@ -197,6 +211,43 @@ int main(void)
     g_room = 4096ll << 20;
     CHECK(start(GOOD, 64, 7) == 64ull << 20);
     CHECK(start(GOOD, 0, 7) == 0 && g_deletes == 1 && strstr(g_said, "deleted"));
+    /* A store write in pieces (o2n/cardq.h): offsets and bytes in order, no
+       pause without readers, pauses within the limits with them, none when
+       urgent, and the first failed piece ends the write. */
+    CHECK(start(GOOD, 64, 7) == 64ull << 20);
+    static uint8_t run[0x20000];
+    for (uint32_t i = 0; i < sizeof(run); i++) {
+        run[i] = (uint8_t)(i * 7 + 3);
+    }
+    CHECK(o2n_packcard_piece() == O2N_CARDQ_PIECE_KIB << 10);
+    o2n_packcard_set_piece(32);
+    g_writes = g_sleeps = 0;
+    memset(&g_o2n_cardq, 0, sizeof(g_o2n_cardq));
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && !g_sleeps);
+    for (uint32_t i = 0; i < 4; i++) {
+        CHECK(g_write_off[i] == i * 0x8000u && g_write_size[i] == 0x8000u);
+    }
+    CHECK(!memcmp(g_data, run, sizeof(run)) && g_prio == FsPriority_Normal);
+    CHECK(g_o2n_cardq.pieces == 4 && !g_o2n_cardq.pauses && !g_o2n_cardq.writing);
+    g_o2n_cardq.readers = 1; /* a read that does not end */
+    g_writes = g_sleeps = 0;
+    const u64 t0 = armGetSystemTick();
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4);
+    const u64 ms = armTicksToNs(armGetSystemTick() - t0) / 1000000u;
+    CHECK(g_o2n_cardq.pauses == 3 && g_o2n_cardq.pause_cut == 3 && g_sleeps >= 3);
+    CHECK(ms >= O2N_CARDQ_RUN_PAUSE_NS / 1000000u && ms < 1000);
+    o2n_packcard_urgent(true);
+    g_writes = g_sleeps = 0;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && !g_sleeps);
+    o2n_packcard_urgent(false);
+    g_o2n_cardq.readers = 0;
+    g_writes = 0;
+    g_write_at_fail = 2;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0x1234 && g_writes == 2);
+    g_write_at_fail = 0;
+    o2n_packcard_set_piece(0); /* off: one write */
+    g_writes = 0;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 1);
     printf("packcard: ok\n");
     return 0;
 }

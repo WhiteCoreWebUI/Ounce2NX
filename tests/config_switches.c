@@ -75,6 +75,7 @@ int main(int argc, char **argv)
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
     CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
+    CHECK(gi->memory_pack_card_piece_kib == 512 && gi->shader_code_ahead && !gi->mem_bad_line);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
     free(gi);
 
@@ -145,6 +146,25 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_card_below = 0\n"
                    "memory_pack_card_below = 95\n"); /* line 2 */
     CHECK(!gi->memory_pack_card_below_mib && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "shader_code_ahead = off\n");
+    CHECK(!gi->shader_code_ahead && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "shader_code_ahead = on\n"
+                   "shader_code_ahead = maybe\n"); /* line 2 */
+    CHECK(gi->shader_code_ahead && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 0\n");
+    CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 2048\n"
+                   "memory_pack_card_piece_kib = 64\n");
+    CHECK(gi->memory_pack_card_piece_kib == 64 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 256\n"
+                   "memory_pack_card_piece_kib = 100\n"     /* line 2: not a step of 64 */
+                   "memory_pack_card_piece_kib = 4096\n");
+    CHECK(gi->memory_pack_card_piece_kib == 256 && gi->memory_warp_bad_line == 2);
     free(gi);
     {
         /* o2n/cardwhen.h */
