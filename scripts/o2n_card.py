@@ -359,7 +359,13 @@ class FtpCard(Card):
         for p in owned(path).strip("/").split("/"):
             cur += "/" + p
             if cur not in self.made and not self.exists(cur):
-                self.ftp.mkd(cur)
+                try:
+                    self.ftp.mkd(cur)
+                except error_perm as e:
+                    # DBI's FTP lists /switch but refuses CWD into some
+                    # folders; its MKD then says the folder exists.
+                    if "exist" not in str(e).lower():
+                        raise
             self.made.add(cur)
 
     def rename(self, src, dst):
@@ -668,7 +674,7 @@ def ftp_connect():
     port = int(os.environ.get("O2N_FTP_PORT", "5000"))
     ftp = FTP()
     try:
-        ftp.connect(host, port, timeout=20)
+        ftp.connect(host, port, timeout=int(os.environ.get("O2N_FTP_TIMEOUT", "20")))
     except OSError as e:
         raise CardError("cannot reach %s:%d (%s). Is the FTP app running on the console?" %
                         (host, port, e))
