@@ -2834,7 +2834,17 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 gpu_mesh_empty_skip = on, and mesh cost lines a frame and by shader. If a mesh draw faults, set
 gpu_mesh_batch_ind back to off first.
 
-**Result.** Not tested yet.
+**Result.** Into the Spirit Temple and around it, 10868 frames on battery: no crash, no hang.
+nvdrv's free memory held at about 10.4 MiB (lowest 10383 KiB), 0 refusals; texture blocks of
+their own 9 live of 139 made, 130 gone with their textures. Frames of 100 ms or more: 16.7 per
+1000 frames (EVT210c 39.0, 210d 31.9); 48 of 250 ms or more, 8 of 1 s or more (worst 2610 ms).
+The worst ones are SD card reads: single packed-chunk reads of 650-1080 ms and 2 shader loads
+of 484 ms, while card writes ran, and 565-576 shader loads at a scene arrival. Mesh switches:
+gpu_mesh_batch_ind on cost more in 2 of 3 paired summaries (32.3 vs 30.7, 31.0 vs 24.2, 16.3 vs
+20.2 ms of mesh GPU time a frame; batched indirect draws ran ~7x the workgroups, their worst-case
+room), so it is off now; gpu_mesh_cond_ind held back 330 and 2401 draws in two summaries, no
+fault, so it is on. The grass 3fa631a8 (128 registers, 688 local bytes) took 6.3 ms a frame in
+Hyrule Field.
 
 ### EVT215 (12-19)
 
