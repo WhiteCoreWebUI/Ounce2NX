@@ -2861,6 +2861,18 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT219 (12-20)
+
+**Change.** The log goes out in batches (a write every 2 s, an fsync every 5 s) on the pack
+store's own fs session; core-mask lines rate-limited; an "SD card:" status line every 5 s.
+
+EVT217 (Texture memory 768, battery): of 21 frames with 400 ms or more of SD reads, 14 began
+behind a pack store write and the other 7 all fell inside a log write (the log was written and
+fsynced every 100 ms); one log write of 104 KiB took 5151 ms. EVT218 (2625 frames): no shader code
+block made in a load took more than 3 ms (EVT217: 2004 and 2969 ms).
+
+**Result.** Not tested yet.
+
 ### EVT218 (12-20)
 
 **Change.** Shader code blocks without the wait (one block always made ahead; a load with none
