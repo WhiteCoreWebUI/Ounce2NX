@@ -2861,6 +2861,47 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### Volumetric fog Off: the haze that came and went (12-20, no run yet)
+
+**Before.** BakedMountain92 (fork issue #11): in the Forest Temple the scene flickers and the fog
+breaks, with Volumetric fog on or off. In their videos the courtyard and the main hall swap every
+game frame between a deep haze (mean brightness 57 and 95) and no fog at all (12 and 30); the
+Sacred Forest Meadow does it too (130 swaps in 135 frame pairs); Dodongo's Cavern does not. Their
+logs: the Forest Temple and Meadow runs booted on the charger with the fog On (filled 113 of 113
+frames), and a mode profile switched to handheld turned Off live (`live: gpu_skip 23 shader(s)
+(was 8), option fog:off`) a few hundred frames later; from there the fog was filled 0 times while
+the environment buffers kept their smaller grid. The Dodongo run booted with Off: the fog grid
+was never filled (0x0x0), the low mist ran, no flicker. So the flicker is the volumes left as they
+were by a live Off, read by the scene's fog composite (888c1068ac8f7043) in every frame.
+
+**What the game does.** Six 128x72 volumes, two sets of three (descriptors 877-882 in that run),
+taken in turns: the cells step reads one set as its history and writes the other (877/881/879 to
+878/880/882, the next frame the other way round), and the sum along the view (5b2bb0924ecc403b,
+or b78bb1280606e796 with zero in-scatter where the scene has none) reads this frame's cells and,
+having no other volume to write, writes its sums into the set the cells read, for the composite.
+With every one of the 15 shaders left out, one set kept the last sums and the other the last
+cells, and the composite took them in turns: haze, none, haze.
+
+**Change.** Off keeps 13 of the 15 shaders left out and swaps the two sums for custom shaders
+0e0e0e0e0e0e0030 (for 5b2bb092) and 0e0e0e0e0e0e0031 (for b78bb128), compiled with their bindings.
+They read no texture and write zeros to the three images over the game's own bounds (the grid in
+c3[32] plus a cell, z to 96 at most), so both sets are empty within two frames: no in-scatter, no
+extinction, the look of a boot with Off. The cost is one 9x5 dispatch of stores a frame. A swap
+is set at boot, so the Volumetric fog row is now read at boot: a mode profile's fog choice waits
+for the next boot (the settings app lists it as later). The fix pack is 223-gfar plus these two
+shaders. A live Off that empties the volumes needs the runtime (a substitute dispatch for a left
+out one); not done.
+
+Not explained: the purple smear around the Deku Babas in the courtyard. It is there in the haze
+frames and in the clear ones alike, so it is not what swaps; it may be the enemies' own effect.
+To look at again once the fog is steady.
+
+**Questions for a run.** Boot with the fog Off, go to the Forest Temple courtyard and main hall,
+and the Sacred Forest Meadow: steady, no haze? Boot with it On: the game's fog, steady? With a mode
+profile that turns it Off on battery, unplug: the fog stays as booted until the next boot?
+
+**Result.** Not tested yet.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
