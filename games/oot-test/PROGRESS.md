@@ -2861,6 +2861,21 @@ windows is worth building)? How many MiB of left-out levels stay under windows? 
 
 **Result.** Not tested yet.
 
+### EVT220 (12-20)
+
+**Change.** The pack store's card file is a log: writes take the slots at a write head, one after
+the other, in runs of up to 512 KiB (2 MiB while a scene loads), gathered from anywhere in the
+store; chunks packed together sit together; a blob over two pages whose copies follow each other
+is one read; chunks that came back within 30 s of packing go to warm pages, written and dropped
+last (memory_pack_card_layout = log, memory_pack_card_warm = on). New "memory pack churn:" line.
+
+EVT219 (3317 frames): 650 of 726 MiB of store writes were made while scenes loaded, none ahead of
+need; late writes of 64-110 KiB at scattered offsets ran at 3.6-9 MiB/s against 23-32 MiB/s for
+2 MiB writes. EVT219 long run (8232 frames, a fight in Hyrule Field at f7000-7983): 0-5 MiB free,
+167 chunks a second came back within 30 s of packing, 64 card reads a second.
+
+**Result.** Not tested yet.
+
 ### EVT219 (12-20)
 
 **Change.** The log goes out in batches (a write every 2 s, an fsync every 5 s) on the pack
