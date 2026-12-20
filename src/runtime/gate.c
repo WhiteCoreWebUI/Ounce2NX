@@ -142,6 +142,11 @@ static uint32_t g_threads_full; /* a game thread the list could not hold */
    the id cleared before the slot is free again. */
 static uint64_t g_thread_id[O2N_GATE_MAX_THREADS];
 static int32_t g_thread_prio[O2N_GATE_MAX_THREADS];
+/* SetThreadCoreMask calls of each game thread: the first MASK_LINES are
+   logged, then the 32nd, 64th... (EVT217: 11449 such lines, 0.9 MB, most of
+   them one thread hopping between cores). A call that fails is always logged. */
+static uint32_t g_mask_calls[O2N_GATE_MAX_THREADS];
+#define MASK_LINES 16u
 /* Its TLS address, once it is known (o2n_gate_threads_at), and the threads that
    made an SVC, each by the thread itself: a handle leads to the thread id, and
    that to the TLS. The tid is written before the TLS and cleared after it. */
@@ -318,6 +323,7 @@ void o2n_gate_note_thread(uint32_t handle)
         if (__atomic_compare_exchange_n(&g_threads[i], &z, handle, false, __ATOMIC_ACQ_REL,
                                         __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_thread_tls[i], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_mask_calls[i], 0, __ATOMIC_RELAXED);
             u64 tid = 0;
             s32 prio = -1;
             if (R_SUCCEEDED(svcGetThreadId(&tid, handle)) &&
@@ -420,6 +426,7 @@ void o2n_gate_reset(void)
     o2n_memset(g_threads, 0, sizeof(g_threads));
     o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
     o2n_memset(g_thread_prio, 0, sizeof(g_thread_prio));
+    o2n_memset(g_mask_calls, 0, sizeof(g_mask_calls));
     o2n_memset(g_thread_arg, 0, sizeof(g_thread_arg));
     o2n_memset(g_thread_tls, 0, sizeof(g_thread_tls));
     o2n_memset(g_tls_of, 0, sizeof(g_tls_of));
@@ -2318,10 +2325,19 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             }
             u64 tid = 0;
             svcGetThreadId(&tid, (Handle)in[0]);
-            O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal %d: "
-                     "0x%x",
-                     (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
-                     (unsigned long)sent_mask, sent_core, (uint32_t)r[0]);
+            const uint32_t at = thread_place(tid);
+            const uint32_t nth =
+                at < O2N_GATE_MAX_THREADS ? __atomic_add_fetch(&g_mask_calls[at], 1u,
+                                                               __ATOMIC_RELAXED)
+                                          : 1u;
+            if ((uint32_t)r[0] != 0 || nth <= MASK_LINES || !(nth & (nth - 1u))) {
+                O2N_INFO("game thread %lu: core mask 0x%lx, ideal core %d -> mask 0x%lx, ideal "
+                         "%d: 0x%x%s",
+                         (unsigned long)tid, (unsigned long)in[2], (int32_t)in[1],
+                         (unsigned long)sent_mask, sent_core, (uint32_t)r[0],
+                         nth == MASK_LINES ? " (its later calls: only the 32nd, 64th... logged)"
+                                           : "");
+            }
         }
         break;
     }
