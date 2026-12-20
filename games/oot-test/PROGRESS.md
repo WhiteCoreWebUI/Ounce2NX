@@ -2871,7 +2871,12 @@ behind a pack store write and the other 7 all fell inside a log write (the log w
 fsynced every 100 ms); one log write of 104 KiB took 5151 ms. EVT218 (2625 frames): no shader code
 block made in a load took more than 3 ms (EVT217: 2004 and 2969 ms).
 
-**Result.** Not tested yet.
+**Result.** Console, battery, Texture memory 768, Hyrule Field and Lon Lon Ranch (3317 frames):
+frames of 100 ms or more 26.5 per 1000 (EVT218: 36.9, EVT217: 39.0), 6 of 1 s or more, worst 2669 ms.
+The log wrote 407 KiB in 5 writes and 1 fsync per 5 s; no slow read fell behind a log write. The
+1 s frames left were all at the arrival in Hyrule Field (f1970-1983: 440 and 377 new shaders, and
+up to 605 packed-memory reads a frame) but one (f2683, 18 packed reads in 1244 ms). The pack store
+wrote 721 MiB, all with memory short; 213 MiB were read back.
 
 ### EVT218 (12-20)
 
