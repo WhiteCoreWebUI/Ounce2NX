@@ -2773,6 +2773,25 @@ longer than before?
 
 **Result.** Not tested yet.
 
+### Thread census every 30 s, between frames (12-20, no run yet)
+
+**Before.** The supervisor's thread census (boot.c sup_census) ran every 10 s; its comment and
+the watchdog's line said 30 s, and the 10 s was there from the first version (1280da9), so 30 s
+was the intent. It paused each game thread while it wrote that thread's lines: about 600 lines
+a census with 83 threads, 16% of the log's bytes in runs 224 and 232. 15-24% of the censuses
+had a frame of 100 ms or more within 3 frames, against 11-13% for any 5 frames.
+
+**Change.** Every 30 s. Each thread is paused only while its registers, SVC arguments and frame
+chain are read; the lines are written after all threads run again, with one more line for the
+time the reads took. The census starts right after a present reaches the graphics service (it
+waits at most 100 ms for one, else tries at the next status line), never while a thread waits
+for memory; one more than 60 s late runs anyway (a hang).
+
+**Expected.** A third of the censuses and of their log bytes; the 17-19 frames of 250 ms or more
+next to a census in runs 224 and 232 should mostly go, if the census was their cause.
+
+**Result.** Not tested yet.
+
 ### EVT210's long frames (12-19, no run yet)
 
 **Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the

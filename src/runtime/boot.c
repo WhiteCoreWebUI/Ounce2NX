@@ -937,46 +937,102 @@ const char *o2n_sup_step_now(uint64_t *since)
 #define SUP_WD_AFTER_S 15u
 static Thread g_sup_wd;
 
-static void sup_wd_thread(Handle h, const char *who, bool chain)
+/* Where a game thread stood: what sup_snap_take reads while the thread is
+   paused, and sup_snap_log writes after it runs again. The pause holds only
+   the reads (registers, the SVC arguments, the return addresses of its frame
+   chain); the names and the log lines come after, so a thread of the census
+   is held for microseconds, not for the formatting of its lines. */
+#define SNAP_DEPTH 12
+typedef struct {
+    u64 tid, pc, lr, sp;
+    Result prc, rc;
+    bool svc, glr_ok;
+    u64 args[4], glr;
+    uint32_t depth;
+    u64 ret[SNAP_DEPTH];
+} SupSnap;
+
+static void sup_snap_take(Handle h, SupSnap *s)
 {
-    char pc[48], lr[48];
     ThreadContext ctx;
-    u64 tid = 0;
-    svcGetThreadId(&tid, h);
-    Result prc = svcSetThreadActivity(h, ThreadActivity_Paused);
-    Result rc = svcGetThreadContext3(&ctx, h);
-    if (R_SUCCEEDED(rc)) {
-        o2n_gate_describe(ctx.pc.x, pc, sizeof(pc));
-        o2n_gate_describe(ctx.lr, lr, sizeof(lr));
+    memset(s, 0, sizeof(*s));
+    svcGetThreadId(&s->tid, h);
+    s->prc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    s->rc = svcGetThreadContext3(&ctx, h);
+    if (R_SUCCEEDED(s->rc)) {
+        s->pc = ctx.pc.x;
+        s->lr = ctx.lr;
+        s->sp = ctx.sp;
         /* In o2n_svc_invoke x19 points at the game's SVC registers, and the
            game's x30 sits above the trampoline's frame (stall.c snap). */
-        char args[128] = "";
         uint64_t inv = (uint64_t)(uintptr_t)&o2n_svc_invoke;
         uint64_t x19 = ctx.cpu_gprs[19].x;
         if (ctx.pc.x >= inv && ctx.pc.x < inv + 0x40 + 0x80 * 8 && o2n_gate_readable(x19, 32)) {
             const volatile uint64_t *a = (const volatile uint64_t *)(uintptr_t)x19;
-            char glr[48] = "?";
-            if (o2n_gate_readable(x19 + sizeof(O2nGateFrame) + 8, 8)) {
-                o2n_gate_describe(*(const volatile uint64_t *)(uintptr_t)(x19 + sizeof(O2nGateFrame) + 8),
-                                  glr, sizeof(glr));
+            s->svc = true;
+            for (int i = 0; i < 4; i++) {
+                s->args[i] = a[i];
             }
-            snprintf(args, sizeof(args), "; svc args 0x%lx 0x%lx 0x%lx 0x%lx, game lr %s",
-                     (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
-                     (unsigned long)a[3], glr);
+            const uint64_t g = x19 + sizeof(O2nGateFrame) + 8;
+            if (o2n_gate_readable(g, 8)) {
+                s->glr_ok = true;
+                s->glr = *(const volatile uint64_t *)(uintptr_t)g;
+            }
         }
-        O2N_ERR("watchdog:   %s thread %lu: pc %s, lr %s, sp 0x%lx%s%s", who, (unsigned long)tid,
-                pc, lr, (unsigned long)ctx.sp,
-                R_SUCCEEDED(prc) ? "" : " (it was paused already)", args);
-        if (chain || !strncmp(pc, "o2n", 3) || !strncmp(lr, "o2n", 3)) {
-            o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
+        /* The frame chain, as o2n_gate_log_backtrace walks it. */
+        uint64_t fp = ctx.fp;
+        while (s->depth < SNAP_DEPTH && fp && !(fp & 0xF) && o2n_gate_readable(fp, 16)) {
+            const volatile uint64_t *frame = (const volatile uint64_t *)(uintptr_t)fp;
+            const uint64_t next = frame[0];
+            s->ret[s->depth++] = frame[1];
+            if (next <= fp) {
+                break;
+            }
+            fp = next;
         }
-    } else {
-        O2N_ERR("watchdog:   %s thread %lu: registers not read (pause 0x%x, context 0x%x)", who,
-                (unsigned long)tid, prc, rc);
     }
-    if (R_SUCCEEDED(prc)) {
+    if (R_SUCCEEDED(s->prc)) {
         svcSetThreadActivity(h, ThreadActivity_Runnable);
     }
+}
+
+static void sup_snap_log(const SupSnap *s, const char *who, bool chain)
+{
+    if (R_FAILED(s->rc)) {
+        O2N_ERR("watchdog:   %s thread %lu: registers not read (pause 0x%x, context 0x%x)", who,
+                (unsigned long)s->tid, s->prc, s->rc);
+        return;
+    }
+    char pc[48], lr[48];
+    o2n_gate_describe(s->pc, pc, sizeof(pc));
+    o2n_gate_describe(s->lr, lr, sizeof(lr));
+    char args[128] = "";
+    if (s->svc) {
+        char glr[48] = "?";
+        if (s->glr_ok) {
+            o2n_gate_describe(s->glr, glr, sizeof(glr));
+        }
+        snprintf(args, sizeof(args), "; svc args 0x%lx 0x%lx 0x%lx 0x%lx, game lr %s",
+                 (unsigned long)s->args[0], (unsigned long)s->args[1], (unsigned long)s->args[2],
+                 (unsigned long)s->args[3], glr);
+    }
+    O2N_ERR("watchdog:   %s thread %lu: pc %s, lr %s, sp 0x%lx%s%s", who, (unsigned long)s->tid,
+            pc, lr, (unsigned long)s->sp, R_SUCCEEDED(s->prc) ? "" : " (it was paused already)",
+            args);
+    if (chain || !strncmp(pc, "o2n", 3) || !strncmp(lr, "o2n", 3)) {
+        for (uint32_t d = 0; d < s->depth; d++) {
+            char where[48];
+            o2n_gate_describe(s->ret[d], where, sizeof(where));
+            O2N_ERR("  #%-2u %s", d, where);
+        }
+    }
+}
+
+static void sup_wd_thread(Handle h, const char *who, bool chain)
+{
+    SupSnap s;
+    sup_snap_take(h, &s);
+    sup_snap_log(&s, who, chain);
 }
 
 static void sup_wd_main(void *arg)
@@ -986,7 +1042,7 @@ static void sup_wd_main(void *arg)
     uint32_t still = 0, told = 0, census = 0;
     while (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_NONE) {
         svcSleepThread(1000000000ull);
-        /* Every 10 s, where every game thread is (run 45: the game's logic
+        /* Every 30 s, where every game thread is (run 45: the game's logic
            stopped in the menu while frames and sound went on, with nothing
            in the log to say which thread waited on what). */
         if (++census >= 30 && __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) &&
@@ -1320,29 +1376,72 @@ size_t o2n_sup_watch_text(char *out, size_t outsz, bool force, uint32_t part)
 /* Every 30 s, where every game thread is (run 45: the game's logic stopped
    in the menu while frames and sound went on). From the supervisor: the
    process has 96 threads and the game uses them all (run 47: a watchdog
-   thread of the runtime's own left the video decoder's worker none). */
+   thread of the runtime's own left the video decoder's worker none).
+
+   Up to this build it ran every 10 s (the interval said 10 s since the first
+   version; this comment and the watchdog's line always said 30 s), and paused
+   each game thread for the formatting of its lines: some 600 lines a census
+   with 83 threads, 16% of all the log's bytes in runs 224 and 232, and a
+   frame of 100 ms or more within 3 frames of 15-24% of them (13% at random).
+   Now: every 30 s; each thread is paused only while its registers and frame
+   chain are read (sup_snap_take), all lines are written after; and the
+   census starts right after a present reaches the graphics service, not in
+   the middle of a frame, unless no present comes for CENSUS_FRAME_NS (a long
+   frame or a load: it tries again at the next status line). A census later
+   than CENSUS_LATE_NS runs whatever the frames do (a game whose frames
+   stopped is when it matters most). Not while a thread waits for memory. */
+#define CENSUS_EVERY_NS 30000000000ull
+#define CENSUS_LATE_NS 60000000000ull
+#define CENSUS_FRAME_NS 100000000ull
+static SupSnap g_census[O2N_GATE_MAX_THREADS + 1];
+
 static void sup_census(void)
 {
     static u64 last;
     u64 now = armGetSystemTick();
-    if ((last && armTicksToNs(now - last) < 10000000000ull) ||
-        !__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED)) {
+    const uint32_t f0 = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    if ((last && armTicksToNs(now - last) < CENSUS_EVERY_NS) || !f0) {
         return;
     }
-    last = now;
-    o2n_pause_lock();
+    const bool late = last && armTicksToNs(now - last) >= CENSUS_LATE_NS;
+    if (!late) {
+        if (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        /* The next present: the frame before is built, the next begins. */
+        while (__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) == f0) {
+            if (armTicksToNs(armGetSystemTick() - now) >= CENSUS_FRAME_NS ||
+                __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+            svcSleepThread(500000);
+        }
+    }
+    last = armGetSystemTick();
+    const uint32_t frame = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
     uint32_t handles[O2N_GATE_MAX_THREADS];
+    const u64 t0 = armGetSystemTick();
+    o2n_pause_lock();
     uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    O2N_INFO("census: %u game threads at frame %u:", n,
-             __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
-    uint32_t svc = o2n_gfx_service_handle();
+    const uint32_t svc = o2n_gfx_service_handle();
     if (svc) {
-        sup_wd_thread(svc, "census graphics service", false);
+        sup_snap_take(svc, &g_census[O2N_GATE_MAX_THREADS]);
     }
     for (uint32_t i = 0; i < n; i++) {
-        sup_wd_thread(handles[i], "census", false);
+        sup_snap_take(handles[i], &g_census[i]);
     }
     o2n_pause_unlock();
+    const u64 took = armGetSystemTick() - t0;
+    O2N_INFO("census: %u game threads at frame %u:", n, frame);
+    if (svc) {
+        sup_snap_log(&g_census[O2N_GATE_MAX_THREADS], "census graphics service", false);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        sup_snap_log(&g_census[i], "census", false);
+    }
+    O2N_INFO("census: the threads were read in %lu us, one at a time%s",
+             (unsigned long)(armTicksToNs(took) / 1000ull),
+             late ? " (late: taken without waiting for a present)" : ", right after a present");
     /* The Switch 2 NVN calls that do nothing here, with their counts so far:
        the frame pacing report that also lists them comes too seldom to show
        a scene's (EVT67: once, at frame 164). */
