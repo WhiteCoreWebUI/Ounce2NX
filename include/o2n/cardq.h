@@ -86,6 +86,13 @@ typedef struct {
        longest since the SD status line last took it. */
     uint64_t near_reads[O2N_CARDQ_NEARS], near_ticks[O2N_CARDQ_NEARS];
     uint64_t near_max[O2N_CARDQ_NEARS];
+    /* For the supervisor's watch from the graphics service thread (boot.c
+       o2n_sup_watch_tick; run 231: the log file stopped while the process
+       went on, so the card's state goes on the screen): when the store piece
+       and the file write in flight began (ticks; read with writing and
+       file_writing), and the reads that ended so far (none ending for long
+       with readers in flight: the card's reads stand still). */
+    uint64_t write_t0, file_t0, reads_ended;
 } O2nCardQ;
 
 /* The run's counters (src/runtime/packcard_io.c). */
@@ -125,6 +132,7 @@ static inline void o2n_cardq_max(uint64_t *m, uint64_t v)
 /* The read of kind that began with behind (o2n_cardq_begin) ended, ticks after. */
 static inline void o2n_cardq_end(O2nCardQ *q, uint32_t kind, uint32_t behind, uint64_t ticks)
 {
+    __atomic_add_fetch(&q->reads_ended, 1u, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&q->readers, 1u, __ATOMIC_ACQ_REL);
     if (kind >= O2N_CARDQ_KINDS) {
         return;
@@ -143,10 +151,12 @@ static inline void o2n_cardq_end(O2nCardQ *q, uint32_t kind, uint32_t behind, ui
     o2n_cardq_max(&q->behind_max, ticks);
 }
 
-/* A write of the runtime's own files (the log, a list) or its fsync: begins,
-   and ends at tick now. One writer at a time (the supervisor's, or a stop's). */
-static inline void o2n_cardq_file_begin(O2nCardQ *q)
+/* A write of the runtime's own files (the log, a list) or its fsync: begins at
+   tick now, and ends at tick now. One writer at a time (the supervisor's, or a
+   stop's). */
+static inline void o2n_cardq_file_begin(O2nCardQ *q, uint64_t now)
 {
+    __atomic_store_n(&q->file_t0, now, __ATOMIC_RELAXED);
     __atomic_store_n(&q->file_writing, 1u, __ATOMIC_RELEASE);
 }
 

@@ -1266,7 +1266,7 @@ void o2n_nvn_lists_write(bool all)
         }
         if (g_lists[i].f) {
             fsSetPriority(FsPriority_Low);
-            o2n_cardq_file_begin(&g_o2n_cardq);
+            o2n_cardq_file_begin(&g_o2n_cardq, armGetSystemTick());
             o2n_write_all(fileno(g_lists[i].f), a, an);
             g_lists[i].writes++;
             if (bn) {
@@ -31475,11 +31475,19 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
                      g_ovl.draws10 / 10, g_ovl.draws10 % 10, g_dk_errors);
         ovl_line(px, 0, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x1D3557));
     }
-    o2n_snprintf(t, sizeof(t), " game %u svc/s  %u IPC/s  RomFS %u reads/s %u.%u MB/s  "
-                               "shaders %u",
-                 g_ovl.svc_s, g_ovl.ipc_s, g_ovl.rreads_s, g_ovl.rmb10_s / 10,
-                 g_ovl.rmb10_s % 10, g_shaders_loaded);
-    ovl_line(px, 1, t, OVL_RGB(0xD8DEE8), bg);
+    /* With a stall or a supervisor that stopped coming round: where it is and
+       what the runtime has in flight on the SD card (boot.c
+       o2n_sup_watch_text; run 231's log file kept nothing of its last 60 s). */
+    const bool watch = o2n_sup_watch_text(t, sizeof(t), stall_ms != 0, 0) != 0;
+    if (watch) {
+        ovl_line(px, 1, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x8A3A00));
+    } else {
+        o2n_snprintf(t, sizeof(t), " game %u svc/s  %u IPC/s  RomFS %u reads/s %u.%u MB/s  "
+                                   "shaders %u",
+                     g_ovl.svc_s, g_ovl.ipc_s, g_ovl.rreads_s, g_ovl.rmb10_s / 10,
+                     g_ovl.rmb10_s % 10, g_shaders_loaded);
+        ovl_line(px, 1, t, OVL_RGB(0xD8DEE8), bg);
+    }
     /* Red once less is free than the GPU maps keep for the game. */
     uint64_t avail = g_ovl.mem_total > g_ovl.mem_used ? g_ovl.mem_total - g_ovl.mem_used : 0;
     o2n_snprintf(t, sizeof(t), " memory %lu/%lu MiB used  free %lu (lowest %lu)  runtime heap "
@@ -31488,6 +31496,9 @@ static void ovl_render(uint32_t *px, const NvnWinHost *w, uint64_t stall_ms, uin
                  (unsigned long)(avail >> 20), (unsigned long)(g_ovl.mem_low_free >> 20),
                  (unsigned long)(g_ovl.rt_heap >> 20), (unsigned long)(g_ovl.rt_arena >> 20));
     ovl_line(px, 2, t, avail < g_map_headroom ? OVL_RGB(0xFF8A80) : OVL_RGB(0xD8DEE8), bg);
+    if (watch && o2n_sup_watch_text(t, sizeof(t), true, 1)) {
+        ovl_line(px, 2, t, OVL_RGB(0xFFFFFF), OVL_RGB(0x8A3A00)); /* the card, over memory */
+    }
     char recent[OVL_LOG_LINES][OVL_COLS + 1];
     size_t n = o2n_log_recent(&recent[0][0], sizeof(recent[0]), OVL_LOG_LINES);
     for (size_t i = 0; i < OVL_LOG_LINES; i++) {

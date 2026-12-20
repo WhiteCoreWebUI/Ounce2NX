@@ -1038,6 +1038,262 @@ static void sup_wd_main(void *arg)
     }
 }
 
+/* --- the supervisor seen from the graphics service thread ----------------------
+ * Run 231 (MKW): the loading screen stopped, the overlay's log lines went on
+ * for some 60 s, then the console no longer answered; the log file ends with
+ * ordinary lines, no stall report, nothing of those 60 s. The supervisor
+ * writes the log, runs the frame gap check and answers the threads that wait
+ * for memory, and MKW gets no watchdog thread (all 96 are the game's, EVT47),
+ * so nothing told where it stood. The graphics service thread, which drew
+ * those overlay frames, watches its heartbeat: after SUP_WATCH_AT_S it logs
+ * where the supervisor is and what the runtime has in flight on the SD card
+ * (red lines on the overlay), and the overlay's second and third lines say
+ * the same.
+ * It writes the log itself only with no runtime write in flight and the card's
+ * reads moving, or it would wait behind the same card. With the game stalled
+ * too it writes one small file (stuck.txt) on the runtime's sdmc session; the
+ * overlay says when that began: if "under way" stays, the card's file system
+ * answers no one, and the whole console stops after it. */
+#define SUP_WATCH_READS_S 3u /* reads in flight and none ended for that long: standing still */
+#define SUP_WATCH_STALL_S 10u /* no new frame for that long: the game is stalled */
+static const uint32_t k_sup_watch_at[] = {10u, 30u, 60u, 120u, 240u};
+enum { SW_PROBE_NONE, SW_PROBE_DUE, SW_PROBE_BUSY, SW_PROBE_DONE, SW_PROBE_FAILED };
+static struct {
+    uint64_t beat, beat_at;   /* the supervisor's heartbeat, and when it last moved */
+    uint64_t ended, ended_at; /* card reads that ended, and when that last moved */
+    uint32_t frames;          /* frames presented, and when that last moved */
+    uint64_t frames_at;
+    uint64_t last; /* the last tick that acted */
+    uint32_t told; /* reports for this stop */
+    uint32_t stuck_s;
+    uint32_t probe, probe_ms, probe_rc;
+    uint64_t probe_at; /* when the test write began */
+} g_sw;
+
+static unsigned long sw_ms(u64 ticks)
+{
+    return (unsigned long)(armTicksToNs(ticks) / 1000000ull);
+}
+
+static bool sw_reads_still(u64 now)
+{
+    return __atomic_load_n(&g_o2n_cardq.readers, __ATOMIC_ACQUIRE) &&
+           armTicksToNs(now - g_sw.ended_at) >= SUP_WATCH_READS_S * 1000000000ull;
+}
+
+/* The runtime's I/O on the card now. */
+static void sw_card_text(char *t, size_t n, u64 now)
+{
+    O2nCardQ *q = &g_o2n_cardq;
+    char w[32] = "none", f[32] = "none", r[48] = "";
+    if (__atomic_load_n(&q->writing, __ATOMIC_ACQUIRE)) {
+        snprintf(w, sizeof(w), "for %lu ms", sw_ms(now - __atomic_load_n(&q->write_t0, __ATOMIC_RELAXED)));
+    }
+    if (__atomic_load_n(&q->file_writing, __ATOMIC_ACQUIRE)) {
+        snprintf(f, sizeof(f), "for %lu ms", sw_ms(now - __atomic_load_n(&q->file_t0, __ATOMIC_RELAXED)));
+    }
+    const uint32_t readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE);
+    if (readers) {
+        snprintf(r, sizeof(r), ", none ended for %lu ms", sw_ms(now - g_sw.ended_at));
+    }
+    snprintf(t, n, "SD card: store write %s, log or list write %s, %u reads in flight%s", w, f,
+             readers, r);
+}
+
+/* Registers read while the supervisor is paused, logged once it runs again
+   (it may hold the log ring's lock). */
+static void sw_where(void)
+{
+    const Handle h = envGetMainThreadHandle();
+    ThreadContext ctx;
+    const Result prc = svcSetThreadActivity(h, ThreadActivity_Paused);
+    const Result rc = svcGetThreadContext3(&ctx, h);
+    if (R_SUCCEEDED(prc)) {
+        svcSetThreadActivity(h, ThreadActivity_Runnable);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("watchdog:   supervisor: registers not read (pause 0x%x, context 0x%x)", prc, rc);
+        return;
+    }
+    char pc[48], lr[48];
+    o2n_gate_describe(ctx.pc.x, pc, sizeof(pc));
+    o2n_gate_describe(ctx.lr, lr, sizeof(lr));
+    O2N_ERR("watchdog:   supervisor: pc %s, lr %s, sp 0x%lx", pc, lr, (unsigned long)ctx.sp);
+    o2n_gate_log_backtrace(O2N_LOG_ERROR, ctx.fp);
+}
+
+/* One small file on the runtime's sdmc session, then its outcome. */
+static void sw_probe(u64 now)
+{
+    g_sw.probe = SW_PROBE_BUSY;
+    g_sw.probe_at = now;
+    static const char k_dev[] = "sdmc:";
+    const char *dir = o2n_log_dir();
+    char path[FS_MAX_PATH];
+    snprintf(path, sizeof(path), "%s/stuck.txt",
+             strncmp(dir, k_dev, sizeof(k_dev) - 1) == 0 ? dir + sizeof(k_dev) - 1 : dir);
+    char card[160], text[512];
+    sw_card_text(card, sizeof(card), now);
+    uint64_t since;
+    const char *step = o2n_sup_step_now(&since);
+    const int n = snprintf(text, sizeof(text),
+                           "uptime %lu ms, frame %u: the supervisor has not come round for %u s, "
+                           "in \"%s\" (reclaim step \"%s\"); %s\n",
+                           sw_ms(now), __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED),
+                           g_sw.stuck_s, step, g_o2n_reclaim_step, card);
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    Result rc = sd ? 0 : MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    if (R_SUCCEEDED(rc)) {
+        fsFsDeleteFile(sd, path);
+        rc = fsFsCreateFile(sd, path, 0, 0);
+    }
+    FsFile f;
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFsOpenFile(sd, path, FsOpenMode_Write | FsOpenMode_Append, &f);
+        if (R_SUCCEEDED(rc)) {
+            rc = fsFileWrite(&f, 0, text, n > 0 ? (u64)n : 0, FsWriteOption_Flush);
+            fsFileClose(&f);
+        }
+    }
+    g_sw.probe_ms = (uint32_t)sw_ms(armGetSystemTick() - now);
+    g_sw.probe_rc = rc;
+    g_sw.probe = R_SUCCEEDED(rc) ? SW_PROBE_DONE : SW_PROBE_FAILED;
+    O2N_ERR("watchdog:   test write of sdmc:%s on the runtime's session: %s in %u ms (0x%x); "
+            "the card's file system %s",
+            path, R_SUCCEEDED(rc) ? "written" : "failed", g_sw.probe_ms, rc,
+            R_SUCCEEDED(rc) ? "still answers" : "answered with an error");
+}
+
+void o2n_sup_watch_tick(void)
+{
+    const u64 now = armGetSystemTick();
+    if (g_sw.last && armTicksToNs(now - g_sw.last) < 1000000000ull) {
+        return;
+    }
+    g_sw.last = now;
+    const uint64_t e = __atomic_load_n(&g_o2n_cardq.reads_ended, __ATOMIC_RELAXED);
+    if (e != g_sw.ended || !__atomic_load_n(&g_o2n_cardq.readers, __ATOMIC_ACQUIRE)) {
+        g_sw.ended = e;
+        g_sw.ended_at = now;
+    }
+    const uint32_t frames = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    if (frames != g_sw.frames || !g_sw.frames_at) {
+        g_sw.frames = frames;
+        g_sw.frames_at = now;
+    }
+    const uint64_t b = __atomic_load_n(&g_sup_beat, __ATOMIC_ACQUIRE);
+    if (b != g_sw.beat || !g_sw.beat_at || !frames) {
+        if (g_sw.told) {
+            O2N_INFO("watchdog: the supervisor came round again after %u s", g_sw.stuck_s);
+        }
+        g_sw.beat = b;
+        g_sw.beat_at = now;
+        g_sw.told = g_sw.stuck_s = 0;
+        g_sw.probe = SW_PROBE_NONE;
+        return;
+    }
+    g_sw.stuck_s = (uint32_t)(armTicksToNs(now - g_sw.beat_at) / 1000000000ull);
+    if (g_sw.probe == SW_PROBE_DUE) {
+        sw_probe(now); /* a round after the overlay said it would come */
+        return;
+    }
+    const uint32_t nat = sizeof(k_sup_watch_at) / sizeof(k_sup_watch_at[0]);
+    if (g_sw.told >= nat || g_sw.stuck_s < k_sup_watch_at[g_sw.told]) {
+        return;
+    }
+    g_sw.told++;
+    const bool stalled =
+        armTicksToNs(now - g_sw.frames_at) >= SUP_WATCH_STALL_S * 1000000000ull;
+    char card[160];
+    sw_card_text(card, sizeof(card), now);
+    uint64_t since;
+    const char *step = o2n_sup_step_now(&since);
+    O2N_ERR("watchdog (graphics service thread): the supervisor has not come round for %u s, in "
+            "\"%s\" for %lu ms (reclaim step \"%s\"); frame %u, %s; a game thread %s for memory; "
+            "no log write from the supervisor meanwhile",
+            g_sw.stuck_s, step, sw_ms(now - since), g_o2n_reclaim_step, frames,
+            stalled ? "no new frame either" : "frames go on",
+            __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) ? "waits" : "does not wait");
+    O2N_ERR("watchdog:   %s", card);
+    if (g_sw.told == 1) {
+        sw_where();
+    }
+    O2nCardQ *q = &g_o2n_cardq;
+    if (!__atomic_load_n(&q->writing, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&q->file_writing, __ATOMIC_ACQUIRE) && !sw_reads_still(now)) {
+        O2N_ERR("watchdog:   no runtime write in flight and the card's reads move: the log is "
+                "written from here");
+        o2n_logfile_pump();
+    } else {
+        O2N_ERR("watchdog:   the log is not written from here: this thread would wait behind the "
+                "card as well (the overlay shows these lines)");
+    }
+    if (stalled && g_sw.told >= 2 && g_sw.probe == SW_PROBE_NONE) {
+        g_sw.probe = SW_PROBE_DUE;
+    }
+}
+
+/* "-" or how long since tick t0, in seconds with a tenth. */
+static void sw_age(char *t, size_t n, bool on, u64 now, u64 t0)
+{
+    if (!on) {
+        snprintf(t, n, "-");
+        return;
+    }
+    const unsigned long ms = sw_ms(now - t0);
+    snprintf(t, n, "%lu.%lus", ms / 1000ul, ms / 100ul % 10ul);
+}
+
+size_t o2n_sup_watch_text(char *out, size_t outsz, bool force, uint32_t part)
+{
+    out[0] = 0;
+    if (g_sw.stuck_s < 5u && !force) {
+        return 0;
+    }
+    const u64 now = armGetSystemTick();
+    int n;
+    if (part == 0) {
+        uint64_t since;
+        const bool oom = __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) != 0;
+        if (g_sw.stuck_s >= 5u) {
+            n = snprintf(out, outsz, " supervisor stuck %u s: %s / %s%s", g_sw.stuck_s,
+                         o2n_sup_step_now(&since), g_o2n_reclaim_step, oom ? " | memory wait" : "");
+        } else {
+            n = snprintf(out, outsz, " supervisor comes round%s", oom ? " | memory wait" : "");
+        }
+        return n > 0 ? (size_t)n : 0;
+    }
+    O2nCardQ *q = &g_o2n_cardq;
+    char w[16], f[16], r[16], probe[32];
+    sw_age(w, sizeof(w), __atomic_load_n(&q->writing, __ATOMIC_ACQUIRE), now,
+           __atomic_load_n(&q->write_t0, __ATOMIC_RELAXED));
+    sw_age(f, sizeof(f), __atomic_load_n(&q->file_writing, __ATOMIC_ACQUIRE), now,
+           __atomic_load_n(&q->file_t0, __ATOMIC_RELAXED));
+    const uint32_t readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE);
+    sw_age(r, sizeof(r), readers != 0, now, g_sw.ended_at);
+    switch (g_sw.probe) {
+    case SW_PROBE_DUE:
+        snprintf(probe, sizeof(probe), "next (stays: hung)");
+        break;
+    case SW_PROBE_BUSY:
+        snprintf(probe, sizeof(probe), "busy");
+        break;
+    case SW_PROBE_DONE:
+        snprintf(probe, sizeof(probe), "ok %u ms", g_sw.probe_ms);
+        break;
+    case SW_PROBE_FAILED:
+        snprintf(probe, sizeof(probe), "err 0x%x", g_sw.probe_rc);
+        break;
+    default:
+        snprintf(probe, sizeof(probe), "-");
+        break;
+    }
+    /* store piece / log or list write in flight for; reads in flight, none ended for */
+    n = snprintf(out, outsz, " SD: store %s | log %s | reads %u, none done %s | test %s", w, f,
+                 readers, r, probe);
+    return n > 0 ? (size_t)n : 0;
+}
+
 /* Every 30 s, where every game thread is (run 45: the game's logic stopped
    in the menu while frames and sound went on). From the supervisor: the
    process has 96 threads and the game uses them all (run 47: a watchdog

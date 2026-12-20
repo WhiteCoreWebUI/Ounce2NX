@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/boot.h"
 #include "o2n/config.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -116,6 +117,9 @@ static unsigned long uptime_ms(void)
 
 /* With NVN on the window: how often the service looks for a game stall. */
 #define NVN_IDLE_NS 250000000ull
+/* With no overlay, the idle wait still ends once a second for the supervisor's
+   watch (o2n_sup_watch_tick). */
+#define SUP_WATCH_IDLE_NS 1000000000ull
 /* How often an idle service thread looks for a free swapchain image while
    a present waits for one (o2n_nvn_presents_pending); new work wakes it at
    once. */
@@ -343,6 +347,7 @@ static void service_main(void *arg)
     __atomic_store_n(&g_o2n_gfx_service_tls, (uint64_t)(uintptr_t)armGetTls(), __ATOMIC_RELEASE);
     for (;;) {
         bool overlay = g_o2n_gfx.nvn_window && g_o2n_gfx.overlay;
+        o2n_sup_watch_tick(); /* the supervisor's heartbeat, once a second at most */
         uint32_t bell = o2n_gfx_bell();
         o2n_nvn_ts_serve(); /* after the bell: an ask that rings it is seen next round */
         uint64_t a[2];
@@ -360,7 +365,7 @@ static void service_main(void *arg)
             (void)o2n_gfx_wait_bell(bell, NVN_PP_SLICE_NS);
             continue;
         } else {
-            if (!o2n_gfx_wait_bell(bell, overlay ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
+            if (!o2n_gfx_wait_bell(bell, overlay ? NVN_IDLE_NS : SUP_WATCH_IDLE_NS) && overlay) {
                 o2n_nvn_idle();
             }
             continue;

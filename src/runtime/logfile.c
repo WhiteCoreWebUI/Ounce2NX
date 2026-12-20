@@ -92,8 +92,8 @@ static void file_put(const char *p, uint32_t n)
         return;
     }
     fsSetPriority(FsPriority_Low);
-    o2n_cardq_file_begin(&g_o2n_cardq);
     const u64 t0 = armGetSystemTick();
+    o2n_cardq_file_begin(&g_o2n_cardq, t0);
     bool ok;
     if (g_own) {
         ok = R_SUCCEEDED(fsFileWrite(&g_ff, g_off, p, n, FsWriteOption_None));
@@ -120,8 +120,8 @@ static void file_sync(void)
         return;
     }
     fsSetPriority(FsPriority_Low);
-    o2n_cardq_file_begin(&g_o2n_cardq);
     const u64 t0 = armGetSystemTick();
+    o2n_cardq_file_begin(&g_o2n_cardq, t0);
     if (g_own) {
         fsFileFlush(&g_ff);
     } else {

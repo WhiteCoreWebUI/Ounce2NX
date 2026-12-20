@@ -309,6 +309,7 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
             }
         }
         const u64 t0 = armGetSystemTick();
+        __atomic_store_n(&q->write_t0, t0, __ATOMIC_RELAXED);
         __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
         rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
         const u64 t1 = armGetSystemTick();

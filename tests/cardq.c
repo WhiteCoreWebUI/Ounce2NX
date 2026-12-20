@@ -77,7 +77,7 @@ static void nears(void)
 {
     O2nCardQ q = {0};
     const uint64_t t = 50 * O2N_CARDQ_TICK_HZ;
-    o2n_cardq_file_begin(&q);
+    o2n_cardq_file_begin(&q, t);
     uint32_t b = o2n_cardq_begin(&q, t);
     CHECK(b == O2N_CARDQ_IN_FILE && o2n_cardq_near(b) == O2N_CARDQ_NEAR_FILE);
     o2n_cardq_end(&q, O2N_CARDQ_SHADER, b, 900);
@@ -99,7 +99,7 @@ static void nears(void)
     CHECK(o2n_cardq_near(b) == O2N_CARDQ_NEAR_AFTER_STORE);
     o2n_cardq_end(&q, O2N_CARDQ_ROMFS, b, 30);
     q.writing = 1;
-    o2n_cardq_file_begin(&q);
+    o2n_cardq_file_begin(&q, t);
     b = o2n_cardq_begin(&q, t + 40);
     CHECK(o2n_cardq_near(b) == O2N_CARDQ_NEAR_STORE);
     o2n_cardq_end(&q, O2N_CARDQ_ROMFS, b, 60);
