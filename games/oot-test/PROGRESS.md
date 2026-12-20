@@ -2747,6 +2747,20 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### Pool window pin race (12-20, no run yet)
+
+**Before.** `o2n_win_pin` (o2n/winrel.h, memory_pack_windows) read the window index again only
+when the window was not pinned yet. A reader whose pin failed (the reaper had taken the window
+out and read `pinned` before the store) left `pinned` true on a window that went; a second
+reader that had loaded it from the index before then trusted the flag and handed out the freed
+window's GPU address. tests/winrel.c failed about 1 run in 5 (8 of 40 here).
+
+**Change.** The index is read again every time, and the flag is read sequentially consistent.
+tests/test_winrel: 200 of 200 runs passed (each with the ASan/UBSan and TSan builds), and 200
+more of each build alone.
+
+**Result.** Not tested yet on the console.
+
 ### EVT210's long frames (12-19, no run yet)
 
 **Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the
