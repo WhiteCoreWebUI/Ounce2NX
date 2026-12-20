@@ -2827,6 +2827,15 @@ pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more f
 
 **Result.** Not tested yet.
 
+### EVT216 (12-20)
+
+**Change.** EVT215's texture blocks plus the first mesh pass: gpu_mesh_cond_ind = alternate
+(indirect mesh draws without a task follow the game's condition), gpu_mesh_batch_ind = alternate,
+gpu_mesh_empty_skip = on, and mesh cost lines a frame and by shader. If a mesh draw faults, set
+gpu_mesh_batch_ind back to off first.
+
+**Result.** Not tested yet.
+
 ### EVT215 (12-19)
 
 **Change.** Only textures with levels left out get a block of their own; the rest share their
