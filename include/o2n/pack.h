@@ -33,6 +33,7 @@
  * doubling, and for good after the fifth time; at once for a chunk touched
  * inside a preemption-free section of the SDK, o2n_pack_section_fault).
  */
+#include "o2n/packpolicy.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -135,6 +136,9 @@ uint64_t o2n_pack_vetoed(void);
    one may pack it. Supervisor. */
 #define O2N_PACK_BURST_SECONDS 2u /* of whole seconds: 1 to 2 s */
 void o2n_pack_set_burst(bool on);
+/* The hot guard of bursts (o2n/packpolicy.h): while on, a burst leaves a
+   chunk that came back hot for O2N_PACK_HOT_HOLD_S. On at boot. Supervisor. */
+void o2n_pack_set_hot_guard(bool on);
 /* The cold age outside bursts, O2N_PACK_COLD_SECONDS unless
    memory_pack_burst = auto raises it while packed chunks keep coming back
    (o2n/packpolicy.h). Supervisor. */
@@ -245,6 +249,9 @@ typedef struct {
     uint64_t card_runs, card_hits, card_backs, card_young_backs, young_packed_s, warm_packs;
 } O2nPackFrameTotals;
 void o2n_pack_frame_totals(O2nPackFrameTotals *t);
+/* Restores by how long their chunks had been packed, and the hot guard's
+   count (o2n/packpolicy.h). No lock: counts for the log. */
+void o2n_pack_gap_totals(O2nPackGapTotals *t);
 /* The store's file on the card so far (memory_pack_card), for the SD status
    line: bytes written (of them ahead of need: not with memory short), writes,
    their ticks, the longest; bytes read back,

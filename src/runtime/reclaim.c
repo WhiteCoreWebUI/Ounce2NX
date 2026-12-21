@@ -2185,6 +2185,50 @@ static void churn_from(const O2nPackFrameTotals *t)
     g_pol_from.warm = t->warm_packs;
 }
 
+/* The burst's hot guard (o2n/packpolicy.h) and the restores of each policy
+   window by how long their chunks had been packed (from the totals at the
+   window's start). */
+static O2nHotGuard g_guard;
+static O2nPackGapTotals g_gap_from;
+static O2nHotGuard g_guard_from;
+
+static void gap_buckets(char *out, size_t size, const uint64_t *now, const uint64_t *from)
+{
+    size_t at = 0;
+    out[0] = 0;
+    for (uint32_t i = 0; i < O2N_PACK_GAP_BUCKETS && at < size; i++) {
+        int k = snprintf(out + at, size - at, i ? "/%lu" : "%lu",
+                         (unsigned long)since(now[i], from[i]));
+        if (k < 0) {
+            break;
+        }
+        at += (size_t)k;
+    }
+}
+
+static void gap_log(void)
+{
+    O2nPackGapTotals t;
+    o2n_pack_gap_totals(&t);
+    char all[96], card[96], own[96], first[96];
+    gap_buckets(all, sizeof(all), t.gap, g_gap_from.gap);
+    gap_buckets(card, sizeof(card), t.card, g_gap_from.card);
+    gap_buckets(own, sizeof(own), t.own, g_gap_from.own);
+    gap_buckets(first, sizeof(first), t.first, g_gap_from.first);
+    O2N_INFO_LONG("memory pack gaps: chunks back after 0/1/2-3/4-7/8-15/16-29/30-59/60+ s packed: "
+                  "%s; of them from the card %s, of the game's own memory %s, first returns %s; "
+                  "%lu hot (back within %u s); hot guard: bursts left hot chunks %lu times, %lu "
+                  "guarded stages, off %lu times (%lu stages while off)",
+                  all, card, own, first,
+                  (unsigned long)since(t.hot_backs, g_gap_from.hot_backs), O2N_PACK_HOT_GAP_S,
+                  (unsigned long)since(t.guard_held, g_gap_from.guard_held),
+                  (unsigned long)since(g_guard.stages, g_guard_from.stages),
+                  (unsigned long)since(g_guard.offs, g_guard_from.offs),
+                  (unsigned long)since(g_guard.open_stages, g_guard_from.open_stages));
+    g_gap_from = t;
+    g_guard_from = g_guard;
+}
+
 /* The re-pack and restore churn of one policy window (EVT219's fights in
    Hyrule Field: 60 to 95% of what was packed came back within 30 s, from the
    card), and the working set out of memory it says (o2n_pack_cycling_bytes):
@@ -2199,7 +2243,7 @@ static void churn_log(const O2nPackFrameTotals *t, uint64_t packs, uint64_t youn
     const uint64_t ms = window_ns / 1000000ull ? window_ns / 1000000ull : 1;
     const uint64_t young_s = since(t->young_packed_s, g_pol_from.young_s);
     const uint64_t cycling = o2n_pack_cycling_bytes(young, young_s, window_ns);
-    O2N_INFO("memory pack churn: %lu chunks packed (%lu KiB/s) and %lu back (%lu KiB/s) in "
+    O2N_INFO_LONG("memory pack churn: %lu chunks packed (%lu KiB/s) and %lu back (%lu KiB/s) in "
              "%lu ms; %lu back within %u s of their packing, packed %lu.%lu s on average: some "
              "%lu MiB of the working set out of memory at any time; %lu back from the card "
              "(%lu of them young), %lu runs of pages read whole, %lu chunks from those with no "
@@ -2215,6 +2259,7 @@ static void churn_log(const O2nPackFrameTotals *t, uint64_t packs, uint64_t youn
              (unsigned long)since(t->card_hits, g_pol_from.hits),
              (unsigned long)since(t->warm_packs, g_pol_from.warm),
              (unsigned long)(free_bytes() >> 20));
+    gap_log();
 }
 
 static void policy_tick(u64 now, bool oom)
@@ -2264,7 +2309,7 @@ static void policy_tick(u64 now, bool oom)
     const uint64_t ticks = g_pol_win.oom + g_pol_win.fall + g_pol_win.low + g_pol_win.gentle +
                            g_pol_win.held + g_pol_win.skipped;
     if (smp.packs || smp.young || reads || ticks || was != g_policy.thrash) {
-        O2N_INFO("memory packing policy: %s, %s%s; churn %u%% (%lu chunks came back within %u s "
+        O2N_INFO_LONG("memory packing policy: %s, %s%s; churn %u%% (%lu chunks came back within %u s "
                  "of their packing, %lu packed, in this %lu ms; weighted %lu of %lu), card reads "
                  "%lu in %lu ms (%u%%); burst ticks %lu for failed maps, %lu for fast falls, %lu full and %lu gentle "
                  "(%lu MiB) for less than %lu MiB free, %lu held back, %lu left out; cold after "
@@ -2468,7 +2513,20 @@ static uint64_t pack_burst(bool oom, uint64_t left)
                          !(gentle && __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE));
          k++) {
         g_pack_seen_only = g_burst_phase < PACK_BURST_ROUND / 2;
+        /* The hot guard: off for a while once a guarded stage found too
+           little with memory pressed, so bursts take hot chunks as before. */
+        const bool guarded =
+            !gentle && o2n_pack_guard_on(&g_guard, armTicksToNs(armGetSystemTick()));
+        o2n_pack_set_hot_guard(guarded);
         const uint64_t n = pack_stage(want - got, RECLAIM_GAP_NS, low_prio, &stopped);
+        if (!gentle) {
+            /* Pressed: a map failed, a thread waits for memory, or the free
+               memory falls fast (a scene loads). */
+            o2n_pack_guard_stage(&g_guard, guarded, n,
+                                 oom || g_burst ||
+                                     __atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE),
+                                 free_bytes(), armTicksToNs(armGetSystemTick()));
+        }
         got += n;
         g_burst_round += n;
         g_burst_seen_bytes += g_pack_seen_only ? n : 0;
@@ -2483,6 +2541,7 @@ static uint64_t pack_burst(bool oom, uint64_t left)
     }
     g_pack_seen_only = false;
     g_pack_yields = false;
+    o2n_pack_set_hot_guard(true);
     if (!gentle) {
         g_pack_bursting = false;
         o2n_pack_set_burst(false);
@@ -2989,6 +3048,13 @@ void o2n_reclaim_log_status(bool final)
                  (unsigned long)g_burst_stages, (unsigned long)(PACK_BURST_BELOW >> 20),
                  (unsigned long)(g_burst_bytes >> 20), (unsigned long)(g_burst_ns / 1000000ull),
                  (unsigned long)(g_burst_seen_bytes >> 20));
+        O2nPackGapTotals gt;
+        o2n_pack_gap_totals(&gt);
+        O2N_INFO("memory packing: hot guard: %lu guarded burst stages, %lu while off (off %lu "
+                 "times); bursts left hot chunks %lu times; %lu chunks came back hot (within %u s)",
+                 (unsigned long)g_guard.stages, (unsigned long)g_guard.open_stages,
+                 (unsigned long)g_guard.offs, (unsigned long)gt.guard_held,
+                 (unsigned long)gt.hot_backs, O2N_PACK_HOT_GAP_S);
     }
     if (g_burst_why_oom + g_burst_why_fall + g_burst_why_low + g_burst_low_skipped +
         g_burst_gentle + g_burst_low_held) {

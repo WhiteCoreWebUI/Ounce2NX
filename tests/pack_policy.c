@@ -119,6 +119,59 @@ int main(void)
     CHECK(o2n_pack_band_hurry(64 * M - 1) && !o2n_pack_band_hurry(64 * M));
     CHECK(O2N_PACK_BAND_TO > (96ull << 20));
 
+    /* The hot guard of bursts. Run 234: chunks back after 4 to 8 s packed. */
+    CHECK(o2n_pack_hot_back(0) && o2n_pack_hot_back(O2N_PACK_HOT_GAP_S - 1));
+    CHECK(!o2n_pack_hot_back(O2N_PACK_HOT_GAP_S) && !o2n_pack_hot_back(40));
+    /* Unguarded, as before: n times O2N_PACK_BURST_BACK_S after the n-th return. */
+    CHECK(o2n_pack_burst_takes(6, 1, true, false) && !o2n_pack_burst_takes(5, 1, true, false));
+    CHECK(o2n_pack_burst_takes(24, 4, true, false) && !o2n_pack_burst_takes(23, 4, true, false));
+    /* Never back, and back after a long time packed: the guard changes nothing. */
+    CHECK(o2n_pack_burst_takes(0xffffffffu, 0, false, true));
+    CHECK(o2n_pack_burst_takes(0xffffffffu, 0, true, true)); /* backn 0: no return to judge */
+    CHECK(o2n_pack_burst_takes(6, 1, false, true) && !o2n_pack_burst_takes(5, 1, false, true));
+    /* A hot one is left for O2N_PACK_HOT_HOLD_S, then taken as before. */
+    CHECK(!o2n_pack_burst_takes(6, 1, true, true));
+    CHECK(!o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S - 1, 4, true, true));
+    CHECK(o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 1, true, true));
+    CHECK(o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 4, true, true));
+    /* The hold never shortens the old back-off. */
+    CHECK(!o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 11, true, true));
+    CHECK(!o2n_pack_burst_takes(O2N_PACK_HOT_HOLD_S, 11, false, true));
+
+    /* The guard goes off when a guarded stage finds too little with memory pressed. */
+    O2nHotGuard g = {0};
+    const uint64_t SHORT = O2N_PACK_GUARD_SHORT, PRESS = O2N_PACK_GUARD_PRESSED_BELOW;
+    CHECK(o2n_pack_guard_on(&g, 0) && o2n_pack_guard_on(&g, 100 * S));
+    /* Enough found, or little found with memory not pressed: it stays on. */
+    o2n_pack_guard_stage(&g, true, SHORT, true, 0, 1 * S);
+    CHECK(o2n_pack_guard_on(&g, 1 * S) && g.offs == 0 && g.stages == 1);
+    o2n_pack_guard_stage(&g, true, 0, false, PRESS, 2 * S);
+    CHECK(o2n_pack_guard_on(&g, 2 * S) && g.offs == 0);
+    /* A failed map, or little free: off for O2N_PACK_GUARD_OFF_NS. */
+    o2n_pack_guard_stage(&g, true, SHORT - 1, true, 300 * M, 3 * S);
+    CHECK(!o2n_pack_guard_on(&g, 3 * S) && g.offs == 1);
+    CHECK(!o2n_pack_guard_on(&g, 3 * S + O2N_PACK_GUARD_OFF_NS - 1));
+    /* Stages while it is off are open; they do not keep it off longer. */
+    o2n_pack_guard_stage(&g, false, 0, true, 0, 4 * S);
+    CHECK(g.open_stages == 1 && g.offs == 1);
+    CHECK(o2n_pack_guard_on(&g, 3 * S + O2N_PACK_GUARD_OFF_NS));
+    o2n_pack_guard_stage(&g, true, 0, false, PRESS - 1, 6 * S);
+    CHECK(!o2n_pack_guard_on(&g, 6 * S) && g.offs == 2);
+    /* A guarded stage that finds enough turns it on again at once. */
+    o2n_pack_guard_stage(&g, true, 96 * M, true, 0, 7 * S);
+    CHECK(o2n_pack_guard_on(&g, 7 * S) && g.stages == 5);
+
+    /* The restores' buckets by seconds packed. */
+    CHECK(o2n_pack_gap_bucket(0) == 0 && o2n_pack_gap_bucket(1) == 1);
+    CHECK(o2n_pack_gap_bucket(2) == 2 && o2n_pack_gap_bucket(3) == 2);
+    CHECK(o2n_pack_gap_bucket(4) == 3 && o2n_pack_gap_bucket(7) == 3);
+    CHECK(o2n_pack_gap_bucket(8) == 4 && o2n_pack_gap_bucket(15) == 4);
+    CHECK(o2n_pack_gap_bucket(16) == 5 && o2n_pack_gap_bucket(29) == 5);
+    CHECK(o2n_pack_gap_bucket(30) == 6 && o2n_pack_gap_bucket(59) == 6);
+    CHECK(o2n_pack_gap_bucket(60) == 7 && o2n_pack_gap_bucket(0xffffffffu) == 7);
+    /* The hot edge is a bucket edge: the log's 0 to 4-7 s buckets are the hot returns. */
+    CHECK(O2N_PACK_HOT_GAP_S == 8u);
+
     printf("pack policy passed\n");
     return 0;
 }
