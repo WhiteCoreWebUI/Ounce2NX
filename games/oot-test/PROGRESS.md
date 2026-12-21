@@ -3018,6 +3018,42 @@ Temple and the Meadow. Any `image range ... for page kind` or `reserved plain, n
 
 **Result.** Not tested yet.
 
+### Neon L2 (no run yet)
+
+**Why.** A tester's bisect at Lake Hylia (fork issue comment 7927797298, child save, daytime): the
+neon lines on the water and their bloom go only with `gpu_barrier_l2 = on` and `gpu_l2_wait =
+lists` (or `barriers`) together; either alone leaves them. That makes every game barrier that
+invalidates texture or shader caches wait for the GPU and flush the L2: 82 to 94 a frame on
+queue 1 alone (the frame pacing line counts only the presenting queue; queue 2's got them too),
+22.7 fps down to 17.6. The light lists the water reads are built on queue 2, the compute queue
+(c109d8aafce9a7f3, one of the three "culling, light lists" shaders of `gpu_queue_times`), and
+queue 1 waits for them through events, so the flush and wait likely matter only where a queue
+hands over work it just did.
+
+**Change.** Two more values of `gpu_barrier_l2` (no new key: the profile is at 48 options), both
+the flush and the wait at once, whatever `gpu_l2_wait` says (o2n/barrierl2.h):
+- `compute [shaders]`: the first texture or shader invalidating barrier after a game dispatch on
+  the same queue; with up to 8 shaders named, only after their dispatches.
+- `waits`: the first such barrier after an event or sync wait on the same queue.
+A queue stays due from the dispatch or wait to that barrier; a barrier that asks for the L2 itself
+counts too. The frame pacing summary gets `gpu_barrier_l2 compute: N barriers a frame ... (queue
+1, 2, 3, 4)` for every queue, and the first flush of each queue and shader is logged once. Other
+values and the default are as before.
+
+**Cost, expected.** Field logs (runs 232 to 234, off): queue 2 runs about 62 dispatches and 11
+waits a frame, queue 1 about 12 waits; game barriers that waited right after compute work came to
+24 to 48 a frame. So `compute` with the three culling and light-list shaders named: about 1 to 3
+flushes a frame (well under a millisecond); `waits`: 23 at most; `compute` alone: about 40 to 60,
+still half or more of what on + lists cost.
+
+**Questions for a run.** Lake Hylia and Zora's River at drs:720 (card-l2.ini, then
+card-water2-l2.ini with the finite-light swaps): neon and bloom gone with `compute
+c109d8aafce9a7f3 9bdbca01d3ee6022 84adcffc236e35a4`? The summary's flushes a frame by queue and the
+`after compute shader` lines (which queue, which barrier bits), and the fps against 22.7. If the
+neon stays: `compute` alone, then `waits`.
+
+**Result.** Not tested yet.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges

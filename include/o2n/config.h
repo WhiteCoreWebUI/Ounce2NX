@@ -476,7 +476,15 @@ typedef struct {
     uint16_t w, h;
 } O2nSize;
 
-enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
+enum {
+    O2N_BARRIER_L2_OFF = 0,
+    O2N_BARRIER_L2_ON = 1,
+    O2N_BARRIER_L2_ALTERNATE = 2,
+    O2N_BARRIER_L2_COMPUTE = 3, /* o2n/barrierl2.h */
+    O2N_BARRIER_L2_WAITS = 4
+};
+/* The compute shaders gpu_barrier_l2 = compute may name. */
+#define O2N_BARRIER_L2_KEYS_MAX 8u
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum { O2N_GS_FOLD_OFF = 0, O2N_GS_FOLD_ON = 1, O2N_GS_FOLD_ALTERNATE = 2 };
 enum { O2N_LOCK_SPIN_OFF = 0, O2N_LOCK_SPIN_ON = 1, O2N_LOCK_SPIN_ALTERNATE = 2 };
@@ -722,15 +730,23 @@ typedef struct {
        nvn_discard_bad_line; the boot refuses. */
     uint32_t nvn_discard_pool;
     uint32_t nvn_discard_bad_line;
-    /* gpu_barrier_l2 = off | on | alternate: whether a game barrier that
-       invalidates texture or shader caches also flushes and invalidates the
-       GPU's L2 cache (O2N_BARRIER_L2_*). off, the default, is what the
-       Switch 1 driver does: only barriers that ask for it (bit 0x100) flush
-       the L2. deko3d also does it after every queue flush, and the runtime
-       flushes after every submit. alternate switches with every frame
-       pacing summary (600 frames), to compare the two. An invalid line sets
-       barrier_l2_bad_line; the boot refuses. */
+    /* gpu_barrier_l2 = off | on | alternate | compute [keys] | waits:
+       whether a game barrier that invalidates texture or shader caches also
+       flushes and invalidates the GPU's L2 cache (O2N_BARRIER_L2_*). off,
+       the default, is what the Switch 1 driver does: only barriers that ask
+       for it (bit 0x100) flush the L2. deko3d also does it after every queue
+       flush, and the runtime flushes after every submit. alternate switches
+       with every frame pacing summary (600 frames), to compare the two.
+       compute and waits flush only at the first such barrier after a game
+       dispatch (of one of the up to O2N_BARRIER_L2_KEYS_MAX compute shaders
+       in barrier_l2_keys, when the line names any) or after a wait for an
+       event or sync on the same queue, and wait for the GPU before that
+       flush (as gpu_l2_wait barriers does), whatever gpu_l2_wait says
+       (o2n/barrierl2.h). An invalid line sets barrier_l2_bad_line; the boot
+       refuses. */
     uint32_t barrier_l2;
+    uint32_t barrier_l2_nkeys;
+    uint64_t barrier_l2_keys[O2N_BARRIER_L2_KEYS_MAX];
     uint32_t barrier_l2_bad_line;
     /* gpu_bind_cache = off | on | alternate: whether a draw sends only the
        graphics bindings (uniform and storage buffers, textures, images)

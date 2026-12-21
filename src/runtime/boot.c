@@ -2518,8 +2518,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->scene_fxaa_bad_line);
     }
     if (gi->barrier_l2_bad_line) {
-        FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
-             gi->barrier_l2_bad_line);
+        FAIL("%s line %u: gpu_barrier_l2 must be on, off, alternate, waits or compute (then up "
+             "to %u compute shaders, 16 hex digits each)",
+             O2N_GAME_INFO_NAME, gi->barrier_l2_bad_line, O2N_BARRIER_L2_KEYS_MAX);
     }
     if (gi->bind_cache_bad_line) {
         FAIL("%s line %u: gpu_bind_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
@@ -3546,7 +3547,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
     o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
-    o2n_nvn_set_barrier_l2(gi->barrier_l2);
+    o2n_nvn_set_barrier_l2(gi->barrier_l2, gi->barrier_l2_keys, gi->barrier_l2_nkeys);
     o2n_nvn_set_bind_cache(gi->bind_cache);
     if (gi->bind_cache != O2N_BIND_CACHE_OFF) {
         O2N_INFO("%s: draws send only the graphics bindings that changed%s (gpu_bind_cache %s)",
@@ -4137,7 +4138,25 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME, aniso, aniso_opt ? ", option " : "",
                  aniso_opt ? aniso_opt : "");
     }
-    if (gi->barrier_l2 != O2N_BARRIER_L2_OFF) {
+    if (gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE) {
+        char keys[O2N_BARRIER_L2_KEYS_MAX * 17 + 1];
+        size_t at = 0;
+        keys[0] = 0;
+        for (uint32_t i = 0; i < gi->barrier_l2_nkeys && at + 18 <= sizeof(keys); i++) {
+            at += (size_t)snprintf(keys + at, sizeof(keys) - at, " %016lx",
+                                   (unsigned long)gi->barrier_l2_keys[i]);
+        }
+        O2N_INFO("%s: the first game barrier that invalidates texture or shader caches after a "
+                 "dispatch of %s on its queue waits for the GPU and flushes the L2 cache "
+                 "(gpu_barrier_l2 compute%s)",
+                 O2N_GAME_INFO_NAME,
+                 gi->barrier_l2_nkeys ? "a listed compute shader" : "any compute shader", keys);
+    } else if (gi->barrier_l2 == O2N_BARRIER_L2_WAITS) {
+        O2N_INFO("%s: the first game barrier that invalidates texture or shader caches after a "
+                 "wait for an event or sync on its queue waits for the GPU and flushes the L2 "
+                 "cache (gpu_barrier_l2 waits)",
+                 O2N_GAME_INFO_NAME);
+    } else if (gi->barrier_l2 != O2N_BARRIER_L2_OFF) {
         O2N_INFO("%s: game barriers that invalidate texture or shader caches also flush the "
                  "GPU's L2 cache%s (gpu_barrier_l2 %s)",
                  O2N_GAME_INFO_NAME,

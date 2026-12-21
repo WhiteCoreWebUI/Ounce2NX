@@ -856,15 +856,21 @@ def read_discard_pool(path):
 
 
 def read_barrier_l2(path):
-    """The profile's 'gpu_barrier_l2 = on|off|alternate' value, or None."""
+    """The profile's 'gpu_barrier_l2 = on|off|alternate|waits|compute [keys]'
+    value, or None. compute may name up to 8 compute shaders (16 hex digits)."""
     lines = read_key_lines(path, "gpu_barrier_l2")
     if not lines:
         return None
     at, v = lines[-1]
-    v = v.strip()
-    if v not in ("on", "off", "alternate"):
-        die("%s: gpu_barrier_l2 must be on, off or alternate" % at)
-    return v
+    words = v.replace(",", " ").split()
+    keys = words[1:]
+    if (not words or words[0] not in ("on", "off", "alternate", "waits", "compute")
+            or (keys and words[0] != "compute") or len(keys) > 8
+            or any(len(k) != 16 or any(c not in "0123456789abcdefABCDEF" for c in k)
+                   for k in keys)):
+        die("%s: gpu_barrier_l2 must be on, off, alternate, waits or compute (then up to 8 "
+            "compute shaders, 16 hex digits each)" % at)
+    return " ".join(words)
 
 
 def read_bind_cache(path):

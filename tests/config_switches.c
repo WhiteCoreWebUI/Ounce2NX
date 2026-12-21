@@ -632,6 +632,43 @@ int main(int argc, char **argv)
     CHECK(gi->caller_prio_own == 0 && gi->caller_prio_bad_line == 5);
     free(gi);
 
+    /* gpu_barrier_l2: off by default; compute may name compute shaders, the
+       other values none; the last good line holds after a bad one. */
+    gi = load(dir, "gpu_trails = on\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_OFF && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = alternate\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_ALTERNATE && !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3 9BDBCA01D3EE6022\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && gi->barrier_l2_nkeys == 2 &&
+          gi->barrier_l2_keys[0] == 0xc109d8aafce9a7f3ull &&
+          gi->barrier_l2_keys[1] == 0x9bdbca01d3ee6022ull && !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3\n"
+                   "gpu_barrier_l2 = waits\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_WAITS && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3\n"
+                   "gpu_barrier_l2 = waits c109d8aafce9a7f3\n" /* line 2 */
+                   "gpu_barrier_l2 = compute c109d8aafce9a7f\n"
+                   "gpu_barrier_l2 = computer\n"
+                   "gpu_barrier_l2 = compute 1111111111111111 2222222222222222 3333333333333333 "
+                   "4444444444444444 5555555555555555 6666666666666666 7777777777777777 "
+                   "8888888888888888 9999999999999999\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && gi->barrier_l2_nkeys == 1 &&
+          gi->barrier_l2_keys[0] == 0xc109d8aafce9a7f3ull && gi->barrier_l2_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = on c109d8aafce9a7f3\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_OFF && gi->barrier_l2_bad_line == 1);
+    free(gi);
+
     if (g_fail) {
         printf("config switches: %d checks failed\n", g_fail);
         return 1;
