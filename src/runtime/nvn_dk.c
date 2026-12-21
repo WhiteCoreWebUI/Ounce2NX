@@ -78,6 +78,7 @@
 #include "o2n/winrel.h"
 #include "o2n/util.h"
 #include "o2n/gmem_cache.h"
+#include "o2n/barrierl2.h"
 #include "o2n/flowhalf.h"
 #include "o2n/foglight.h"
 #include "o2n/foggrid.h"
@@ -9940,6 +9941,13 @@ void o2n_nvn_set_l2_wait(uint32_t mode)
     g_l2_wait = mode;
 }
 
+/* gpu_barrier_l2 = compute or waits (o2n/barrierl2.h): the queues due for an
+   L2 flush and wait at their next texture or shader cache invalidation, set
+   by game dispatches (compute_open) or waits (event_op, OP_WAIT); mode 0
+   for the other values. Service thread, after the boot. */
+_Static_assert(NVN_MAX_QUEUES <= O2N_BL2_QUEUES, "gpu_barrier_l2 queues");
+static O2nBarrierL2 g_bl2;
+
 /* gpu_serialize waits for game queue i to go idle, also for a queue
    nothing went to since its last wait: each wait is a fence with a cache
    flush on that queue, a driver call and the wait. Leaving out the waits
@@ -11009,6 +11017,9 @@ static void rcw_compute(uint32_t qi);
 static void compute_open(NvnQueueHost *q, uint64_t key)
 {
     rcw_compute((uint32_t)(q - g_nvn.queues));
+    if (g_bl2.mode) {
+        o2n_bl2_dispatch(&g_bl2, (uint32_t)(q - g_nvn.queues), key);
+    }
     if (!q->cs_open) {
         q->cs_open = true;
         q->cs_bits = 0;
@@ -18363,10 +18374,42 @@ static void mesh_draw(NvnQueueHost *q, const RecMeshDraw *r)
 static uint32_t g_barrier_l2_mode;
 static bool g_barrier_l2;
 
-void o2n_nvn_set_barrier_l2(uint32_t mode)
+void o2n_nvn_set_barrier_l2(uint32_t mode, const uint64_t *keys, uint32_t n)
 {
     g_barrier_l2_mode = mode;
-    g_barrier_l2 = mode != O2N_BARRIER_L2_OFF;
+    g_barrier_l2 = mode == O2N_BARRIER_L2_ON || mode == O2N_BARRIER_L2_ALTERNATE;
+    o2n_bl2_init(&g_bl2, mode, keys, n);
+}
+
+/* gpu_barrier_l2 compute or waits: the first flush of each queue and
+   dispatched shader (0: after a wait), logged once (at most BL2_LOGGED). */
+#define BL2_LOGGED 16u
+static uint64_t g_bl2_logged[BL2_LOGGED];
+static uint32_t g_bl2_nlogged;
+
+static void bl2_note(uint32_t qi, uint32_t bits)
+{
+    const uint64_t key = g_bl2.key[qi];
+    const uint64_t tag = key ^ (uint64_t)qi << 60;
+    for (uint32_t i = 0; i < g_bl2_nlogged; i++) {
+        if (g_bl2_logged[i] == tag) {
+            return;
+        }
+    }
+    if (g_bl2_nlogged >= BL2_LOGGED) {
+        return;
+    }
+    g_bl2_logged[g_bl2_nlogged++] = tag;
+    if (g_bl2.mode == O2N_BARRIER_L2_COMPUTE) {
+        O2N_INFO("NVN: queue %u: a barrier (bits 0x%x) after compute shader %016lx waits for the "
+                 "GPU and flushes the L2 cache (gpu_barrier_l2 compute; %u of at most %u logged)",
+                 qi + 1, bits, (unsigned long)key, g_bl2_nlogged, BL2_LOGGED);
+    } else {
+        O2N_INFO("NVN: queue %u: a barrier (bits 0x%x) after a wait for an event or sync waits "
+                 "for the GPU and flushes the L2 cache (gpu_barrier_l2 waits; %u of at most %u "
+                 "logged)",
+                 qi + 1, bits, g_bl2_nlogged, BL2_LOGGED);
+    }
 }
 
 /* A game barrier, as the Switch 1 driver sends it: the L2 cache is flushed
@@ -18415,6 +18458,19 @@ static void barrier(NvnQueueHost *q, uint32_t bits)
     }
     if (bits & NVN_BARRIER_INVALIDATE_ZCULL) {
         inv |= DkInvalidateFlags_Zcull;
+    }
+    /* gpu_barrier_l2 compute or waits: a barrier barrier_l2 on would flush,
+       on a queue due (o2n/barrierl2.h), as with gpu_l2_wait below. */
+    if (g_bl2.mode &&
+        o2n_bl2_barrier(&g_bl2, (uint32_t)(q - g_nvn.queues),
+                        (bits & (NVN_BARRIER_INVALIDATE_TEXTURE | NVN_BARRIER_INVALIDATE_SHADER |
+                                 NVN_BARRIER_INVALIDATE_L2_CACHE)) != 0)) {
+        bl2_note((uint32_t)(q - g_nvn.queues), bits);
+        dkCmdBufBarrier(q->cb, b, inv & ~(uint32_t)DkInvalidateFlags_L2Cache);
+        dkCmdBufBarrier(q->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        q->cs_open = false; /* the full barrier waited for its compute work */
+        ds_wait(q, false);
+        return;
     }
     if ((g_l2_wait & 1) && (inv & DkInvalidateFlags_L2Cache)) {
         /* gpu_l2_wait: the game's barrier, then SetReference and the flush. */
@@ -26539,6 +26595,9 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
         dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
         wt_end(q, q->cb, wt);
         rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
+        if (g_bl2.mode) {
+            o2n_bl2_wait(&g_bl2, (uint32_t)(q - g_nvn.queues));
+        }
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
@@ -29245,6 +29304,9 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             wt_end(q, cb, wt);
             rcw_mark((uint32_t)(q - g_nvn.queues), RCW_SYNC);
             list_ents(q, LIST_ENTS_DISPATCH);
+            if (g_bl2.mode) {
+                o2n_bl2_wait(&g_bl2, (uint32_t)(q - g_nvn.queues));
+            }
         } else {
             g_wait_unfenced++;
         }
@@ -34311,7 +34373,29 @@ static void fp_pass_log(uint64_t n)
              (unsigned long)g_fp.w.l2_frames, (unsigned long)n,
              g_barrier_l2_mode == O2N_BARRIER_L2_OFF         ? "off"
              : g_barrier_l2_mode == O2N_BARRIER_L2_ALTERNATE ? "alternate"
+             : g_barrier_l2_mode == O2N_BARRIER_L2_COMPUTE   ? "compute"
+             : g_barrier_l2_mode == O2N_BARRIER_L2_WAITS     ? "waits"
                                                              : "on");
+    if (g_bl2.mode) {
+        /* gpu_barrier_l2 compute or waits: the flushes with a wait, every
+           queue's, since the last summary. */
+        static uint64_t shown[O2N_BL2_QUEUES];
+        uint64_t f[4], all = 0;
+        for (uint32_t i = 0; i < O2N_BL2_QUEUES; i++) {
+            const uint64_t d = g_bl2.flushes[i] - shown[i];
+            shown[i] = g_bl2.flushes[i];
+            all += d;
+            if (i < 4) {
+                f[i] = d;
+            }
+        }
+        O2N_INFO("frame pacing: gpu_barrier_l2 %s: %lu.%lu barriers a frame waited for the GPU and "
+                 "flushed the L2 cache (queue 1 %lu.%lu, 2 %lu.%lu, 3 %lu.%lu, 4 %lu.%lu; %u "
+                 "shaders named)",
+                 g_bl2.mode == O2N_BARRIER_L2_COMPUTE ? "compute" : "waits", X10(all * 10 / n),
+                 X10(f[0] * 10 / n), X10(f[1] * 10 / n), X10(f[2] * 10 / n), X10(f[3] * 10 / n),
+                 (unsigned)g_bl2.nkeys);
+    }
     O2N_INFO("frame pacing: barriers added where the game drew and then bound other render "
              "targets with none between %lu.%lu a frame; on in %lu of these %lu frames "
              "(gpu_target_barrier %s)",

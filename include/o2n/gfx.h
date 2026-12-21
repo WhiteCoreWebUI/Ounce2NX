@@ -329,8 +329,9 @@ void o2n_nvn_live_retarget(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, b
    render targets are discarded, 0 for none. Boot, before the game. */
 void o2n_nvn_set_discard_pool(uint32_t slot);
 
-/* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*). Boot, before the game. */
-void o2n_nvn_set_barrier_l2(uint32_t mode);
+/* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*), and the n compute shaders
+   compute names (none: every dispatch). Boot, before the game. */
+void o2n_nvn_set_barrier_l2(uint32_t mode, const uint64_t *keys, uint32_t n);
 
 /* gpu_probe_every's alternate (o2n/config.h): whether the environment map's
    wait turns off and on with the frame pacing summaries. Boot, before the

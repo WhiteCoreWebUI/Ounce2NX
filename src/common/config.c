@@ -1853,10 +1853,25 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->nvn_discard_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_barrier_l2") == 0) {
-            static const char *const k_l2[] = {"off", "on", "alternate"};
-            int i2 = lookup(val, k_l2, 3);
-            if (i2 >= 0) {
+            /* O2N_BARRIER_L2_*; compute may name compute shaders after it. */
+            static const char *const k_l2[] = {"off", "on", "alternate", "compute", "waits"};
+            const size_t n = word_len(val);
+            int i2 = -1;
+            for (int j = 0; j < 5; j++) {
+                if (strlen(k_l2[j]) == n && strncmp(val, k_l2[j], n) == 0) {
+                    i2 = j;
+                }
+            }
+            uint32_t nkeys = 0;
+            uint64_t keys[O2N_BARRIER_L2_KEYS_MAX];
+            const bool ok =
+                i2 >= 0 &&
+                (val[n] == 0 || (i2 == O2N_BARRIER_L2_COMPUTE &&
+                                 o2n_bisect_add_keys(val + n, keys, &nkeys, O2N_BARRIER_L2_KEYS_MAX)));
+            if (ok) {
                 gi->barrier_l2 = (uint32_t)i2;
+                gi->barrier_l2_nkeys = nkeys;
+                memcpy(gi->barrier_l2_keys, keys, nkeys * sizeof(keys[0]));
             } else if (!gi->barrier_l2_bad_line) {
                 gi->barrier_l2_bad_line = lineno;
             }
