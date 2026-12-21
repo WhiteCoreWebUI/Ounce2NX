@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
+#include <pthread.h>
 #include <time.h>
 
 #include "o2n/cardq.h"
@@ -31,6 +32,7 @@ static u64 g_emummc_type;
 static u32 g_cache_creates, g_cache_commits, g_cache_6706_left;
 /* Cache files open for writing: a commit with one is refused (2002-6457). */
 static int g_cache_wopen;
+static bool g_cache_open_fail; /* opening the cache file again fails */
 static bool g_no_session, g_no_clone, g_cache_write_fail, g_cache_commit_fail;
 static uint8_t g_data[0x20000];
 static uint32_t g_writes, g_reads, g_deletes, g_makes, g_prio;
@@ -146,14 +148,18 @@ FsFileSystem *fsdevGetDeviceFileSystem(const char *name)
 Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *out)
 {
     const bool is_cache = fs->s.object_id == 20;
-    CHECK(!strcmp(path, is_cache ? O2N_PACKCARD_CACHE_PATH : O2N_PACKCARD_PATH) &&
-          (mode == 3 || (is_cache && mode == 1)));
-    /* cache: 24 the writes' handle, 25 the reads' (read-only) */
-    out->s = (Service){fs->s.session, is_cache ? (mode == 1 ? 25u : 24u) : 4u};
+    CHECK(!strcmp(path, is_cache ? O2N_PACKCARD_CACHE_PATH : O2N_PACKCARD_PATH) && mode == 3);
+    out->s = (Service){fs->s.session, is_cache ? 24u : 4u};
     if ((is_cache ? g_cache_size : g_size) < 0) {
         return 0x202;
     }
-    if (is_cache && mode == 3) {
+    if (is_cache) {
+        if (g_cache_wopen) {
+            return 0xe02u; /* 2002-0007 TargetLocked: one handle, as the console */
+        }
+        if (g_cache_open_fail) {
+            return 0x1fe02u;
+        }
         g_cache_wopen++;
     }
     return 0;
@@ -196,12 +202,11 @@ Result fsFsDeleteFile(FsFileSystem *fs, const char *path)
 }
 Result fsFileGetSize(FsFile *f, s64 *out)
 {
-    *out = f->s.object_id == 24 || f->s.object_id == 25 ? g_cache_size : g_size;
+    *out = f->s.object_id == 24 ? g_cache_size : g_size;
     return 0;
 }
 Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 {
-    CHECK(f->s.object_id != 25); /* the reads' handle is read-only */
     const bool is_cache = f->s.object_id == 24;
     CHECK(!is_cache || g_cache_wopen == 1);
     const s64 fsz = is_cache ? g_cache_size : g_size;
@@ -270,9 +275,10 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
                              uint64_t *got)
 {
     CHECK(h->session == g_want_session && h->object == g_want_object && !h->nparts);
+    CHECK(h->object != 24 || g_cache_wopen == 1); /* never a closed cache file */
     CHECK(off % 512 == 0 && size % 512 == 0 && size && size <= 0x10000 &&
           off + size <= sizeof(g_data));
-    g_reads++;
+    __atomic_add_fetch(&g_reads, 1, __ATOMIC_RELAXED);
     *got = g_how == SHORT ? size - 512 : size;
     if (g_how == READ_FAILS && g_reads == 3) {
         return 0x4321;
@@ -283,6 +289,24 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
         ((uint8_t *)(uintptr_t)addr)[size - 1] ^= 1;
     }
     return 0;
+}
+
+/* A game thread reading the card the whole time (the gate keeps it off the
+   file while a commit has it closed). */
+static int g_bg_stop;
+static uint64_t g_bg_reads, g_bg_bad;
+static void *bg_reader(void *arg)
+{
+    (void)arg;
+    static uint8_t b[0x1000];
+    while (!__atomic_load_n(&g_bg_stop, __ATOMIC_ACQUIRE)) {
+        uint64_t got = 0;
+        if (o2n_packcard_read(0, b, sizeof(b), &got) || got != sizeof(b)) {
+            __atomic_add_fetch(&g_bg_bad, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&g_bg_reads, 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
 }
 
 static uint64_t start(int how, uint32_t mib, uint32_t session)
@@ -408,7 +432,7 @@ int main(void)
     g_cache_creates = 0;
     g_cache_create_fail = false;
     g_emummc_type = 0; /* SysNAND */
-    g_want_object = 25; /* reads on the read-only handle */
+    g_want_object = 24;
     o2n_packcard_set_storage(O2N_PACKCARD_STORAGE_AUTO);
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && g_cache_creates == 1 && g_makes == 1);
     CHECK(strstr(g_said, "cache:/memory-pack.bin (eMMC)") && strstr(g_said, "removed stale SD"));
@@ -442,6 +466,22 @@ int main(void)
         CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0);
     }
     CHECK(g_cache_commits == c1 + 1 && strstr(g_said, "(forced,"));
+    /* Reads on another thread through two forced commits: none meets the file
+       closed (the mock's read checks), none fails. */
+    {
+        pthread_t th;
+        g_bg_stop = 0;
+        g_bg_reads = g_bg_bad = 0;
+        const u32 c = g_cache_commits;
+        CHECK(pthread_create(&th, NULL, bg_reader, NULL) == 0);
+        for (int i = 0; i < 1800; i++) {
+            CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0);
+        }
+        __atomic_store_n(&g_bg_stop, 1, __ATOMIC_RELEASE);
+        CHECK(pthread_join(th, NULL) == 0);
+        CHECK(g_cache_commits >= c + 2 && g_bg_reads > 0 && !g_bg_bad);
+        CHECK(g_o2n_packcard_readers == 0 && !g_o2n_packcard_committing);
+    }
     o2n_packcard_hurry(false);
     /* 2002-6706 on write triggers commit + one retry and succeeds. */
     const u32 c2 = g_cache_commits;
@@ -481,6 +521,23 @@ int main(void)
           strstr(g_said, "sdmc:/switch/ounce2nx/memory-pack.bin"));
     CHECK(g_cache_wopen == 0); /* the fallback closed the cache's handles */
     g_cache_write_fail = false;
+    /* The file does not open again after a commit: no more writes, reads fail. */
+    g_want_object = 24;
+    CHECK(start(GOOD, 512, 9) == 512ull << 20 && strstr(g_said, "(eMMC)"));
+    g_cache_open_fail = true;
+    o2n_packcard_hurry(true);
+    for (int i = 0; i < 900 && !strstr(g_said, "the card is gone"); i++) {
+        (void)o2n_packcard_write(0, run, sizeof(run));
+    }
+    o2n_packcard_hurry(false);
+    CHECK(strstr(g_said, "the card is gone"));
+    {
+        uint8_t b[512];
+        uint64_t got = 1;
+        CHECK(o2n_packcard_read(0, b, sizeof(b), &got) == O2N_PACKCARD_DEAD_RC && got == 0);
+    }
+    g_cache_open_fail = false;
+    g_cache_wopen = 0;
     o2n_packcard_set_storage(O2N_PACKCARD_STORAGE_SD);
     g_want_object = 4;
     CHECK(start(GOOD, 256, 9) == 256ull << 20);

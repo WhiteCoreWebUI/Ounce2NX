@@ -74,9 +74,20 @@ typedef struct {
     uint64_t commits, commit_forced, commit_ticks, commit_max_ticks, commit_read_max_ticks;
 } O2nPackcardIoStats;
 void o2n_packcard_io_stats(O2nPackcardIoStats *t);
-/* Atomic commit-in-flight state (packcard_io.c), for tracking read latency during fsFsCommit. */
+/* On cache storage the file has one handle only (a second open is refused,
+   2002-0007 TargetLocked) and a commit is refused while it is open for
+   writing (2002-6457): for a commit the supervisor closes it. The reads
+   (packcard_io.c, any thread and the exception entry) go through a gate:
+   committing set, no read starts; readers, the reads in flight; the
+   supervisor closes the file only with none, and sets the handle again before
+   it lets them go. dead: the file did not open again, every read fails with
+   O2N_PACKCARD_DEAD_RC. commit_read_max: the longest read (its wait at the
+   gate included) that met a commit, in ticks. */
 extern uint32_t g_o2n_packcard_committing;
+extern uint32_t g_o2n_packcard_readers;
+extern uint32_t g_o2n_packcard_dead;
 extern uint64_t g_o2n_packcard_commit_read_max;
+#define O2N_PACKCARD_DEAD_RC 0x3e8202u /* 2002-8001-like: no file to read */
 /* The writes from here on go before the game's own reads of the card, not behind
    them (memory is short: what they write is what the game waits for). */
 void o2n_packcard_hurry(bool on);

@@ -31,12 +31,11 @@ static uint64_t g_cache_dirty;
 static Service g_proxy, g_reader; /* two sessions of one domain: writes, reads */
 static FsFileSystem g_fs, g_sd_log_fs;
 static FsFile g_file;
-/* On cache storage: the reads' handle, read-only and open for the whole run.
-   A commit is refused while a file is open for writing (2002-6457,
-   WriteModeFileNotClosed), so g_file closes for each commit and opens again;
-   the reads, from any thread and the exception entry, never see that. */
-static FsFile g_rfile;
-static bool g_wfile_open;
+/* On cache storage g_file is the one handle (a second open is refused,
+   2002-0007), and a commit is refused while it is open for writing (2002-6457):
+   it closes for each commit behind the reads' gate (o2n/packcard.h) and opens
+   again. g_two: the reads have a session of their own. */
+static bool g_wfile_open, g_two;
 
 void o2n_packcard_set(uint32_t mib)
 {
@@ -290,18 +289,8 @@ static bool try_start_cache(uint64_t *size_out)
         return false;
     }
     g_wfile_open = true;
-    /* The reads' own handle, read-only: it stays open over the commits. */
-    rc = fsFsOpenFile(&g_fs, O2N_PACKCARD_CACHE_PATH, FsOpenMode_Read, &g_rfile);
-    if (R_FAILED(rc)) {
-        O2N_ERR("memory pack card: cache:%s has no read-only handle beside the writes' (0x%x, "
-                "2%03u-%04u); falling back to SD card",
-                O2N_PACKCARD_CACHE_PATH, rc, R_MODULE(rc), R_DESCRIPTION(rc));
-        fsFileClose(&g_file);
-        g_wfile_open = false;
-        serviceClose(&g_fs.s);
-        serviceClose(&g_proxy);
-        return false;
-    }
+    g_two = false;
+    __atomic_store_n(&g_o2n_packcard_dead, 0u, __ATOMIC_RELAXED);
     g_cache_disabled = false;
     g_cache_dirty = 0;
     /* Commit the file's making so the whole journal is free. */
@@ -314,15 +303,16 @@ static bool try_start_cache(uint64_t *size_out)
             fsFileClose(&g_file);
             g_wfile_open = false;
         }
-        fsFileClose(&g_rfile);
         g_cache_disabled = false;
+        __atomic_store_n(&g_o2n_packcard_dead, 0u, __ATOMIC_RELAXED);
         serviceClose(&g_fs.s);
         serviceClose(&g_proxy);
         return false;
     }
     const bool two = R_SUCCEEDED(serviceClone(&g_proxy, &g_reader));
-    g_o2n_packcard = (O2nRomfsHandle){.session = two ? g_reader.session : g_rfile.s.session,
-                                      .object = g_rfile.s.object_id};
+    g_two = two;
+    g_o2n_packcard = (O2nRomfsHandle){.session = two ? g_reader.session : g_file.s.session,
+                                      .object = g_file.s.object_id};
     g_on_cache = true;
     g_cache_ready = false;
     g_cache_disabled = false;
@@ -353,7 +343,7 @@ static bool try_start_cache(uint64_t *size_out)
             fsFileClose(&g_file);
             g_wfile_open = false;
         }
-        fsFileClose(&g_rfile);
+        __atomic_store_n(&g_o2n_packcard_dead, 0u, __ATOMIC_RELAXED);
         serviceClose(&g_fs.s);
         if (two) {
             serviceClose(&g_reader);
@@ -392,6 +382,7 @@ uint64_t o2n_packcard_start(void)
     g_cache_ready = false;
     g_cache_disabled = false;
     g_cache_dirty = 0;
+    __atomic_store_n(&g_o2n_packcard_dead, 0u, __ATOMIC_RELAXED);
     if (!g_mib) {
         FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
         if (sd && R_SUCCEEDED(fsFsDeleteFile(sd, path))) {
@@ -527,24 +518,43 @@ static Result cache_commit(const char *why)
 {
     const uint64_t dirty_mib = g_cache_dirty >> 20;
     const u64 t0 = armGetSystemTick();
-    __atomic_store_n(&g_o2n_packcard_committing, 1u, __ATOMIC_RELEASE);
-    /* The writes' handle closes for the commit (2002-6457 else) and opens
-       again; one that does not open again ends the card's writes for the run
-       (what is there stays readable through g_rfile). */
+    /* The gate shut, the reads in flight done: the file closes for the commit
+       (2002-6457 else) and opens again, its handle set before the reads go on.
+       One that does not open again after a few tries ends the card for the
+       run: no more writes, and reads fail (their chunks count as lost). */
+    __atomic_store_n(&g_o2n_packcard_committing, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&g_o2n_packcard_readers, __ATOMIC_SEQ_CST)) {
+        svcSleepThread(50000);
+    }
+    const u64 t_in = armGetSystemTick();
     if (g_wfile_open) {
         fsFileClose(&g_file);
         g_wfile_open = false;
     }
     Result rc = fsFsCommit(&g_fs);
-    Result orc = fsFsOpenFile(&g_fs, O2N_PACKCARD_CACHE_PATH, FsOpenMode_Read | FsOpenMode_Write,
-                              &g_file);
+    Result orc = 0;
+    for (int i = 0; i < 4; i++) {
+        orc = fsFsOpenFile(&g_fs, O2N_PACKCARD_CACHE_PATH, FsOpenMode_Read | FsOpenMode_Write,
+                           &g_file);
+        if (R_SUCCEEDED(orc)) {
+            break;
+        }
+        svcSleepThread(1000000);
+    }
     g_wfile_open = R_SUCCEEDED(orc);
+    if (g_wfile_open) {
+        g_o2n_packcard = (O2nRomfsHandle){.session = g_two ? g_reader.session : g_file.s.session,
+                                          .object = g_file.s.object_id};
+    } else {
+        __atomic_store_n(&g_o2n_packcard_dead, 1u, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&g_o2n_packcard_committing, 0u, __ATOMIC_RELEASE);
     const u64 dt = armGetSystemTick() - t0;
+    const unsigned long drain_us = (unsigned long)(armTicksToNs(t_in - t0) / 1000ull);
     if (!g_wfile_open) {
         g_cache_disabled = true;
         O2N_ERR("memory pack card: cache:%s did not open again after a commit (0x%x, 2%03u-%04u); "
-                "no more cache writes this run",
+                "the card is gone for this run: no more writes, its chunks are lost",
                 O2N_PACKCARD_CACHE_PATH, orc, R_MODULE(orc), R_DESCRIPTION(orc));
         if (R_SUCCEEDED(rc)) {
             rc = orc;
@@ -565,9 +575,10 @@ static Result cache_commit(const char *why)
     const unsigned long max_ms = (unsigned long)(armTicksToNs(g_io.commit_max_ticks) / 1000000ull);
     const unsigned long rmax_ms = (unsigned long)(armTicksToNs(
         __atomic_load_n(&g_o2n_packcard_commit_read_max, __ATOMIC_RELAXED)) / 1000000ull);
-    O2N_INFO("memory pack card: cache commit #%lu (%s, %lu MiB) in %lu ms (max %lu ms, read max "
-             "%lu ms, rc 0x%x)",
-             (unsigned long)g_io.commits, why, (unsigned long)dirty_mib, ms, max_ms, rmax_ms, rc);
+    O2N_INFO("memory pack card: cache commit #%lu (%s, %lu MiB) in %lu ms (reads drained in %lu "
+             "us; max %lu ms, the longest read held at the gate %lu ms, rc 0x%x)",
+             (unsigned long)g_io.commits, why, (unsigned long)dirty_mib, ms, drain_us, max_ms,
+             rmax_ms, rc);
     return rc;
 }
 

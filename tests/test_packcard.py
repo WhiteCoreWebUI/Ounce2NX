@@ -19,7 +19,7 @@ class PackCard(unittest.TestCase):
                             '-Wextra', '-Werror', '-fsanitize=address,undefined',
                             '-I', str(ROOT / 'tests/packcard'), '-I', str(ROOT / 'include'),
                             str(ROOT / 'tests/packcard.c'), str(ROOT / 'src/runtime/packcard.c'),
-                            str(ROOT / 'src/runtime/packcard_io.c'), '-o', str(exe)], check=True)
+                            str(ROOT / 'src/runtime/packcard_io.c'), '-pthread', '-o', str(exe)], check=True)
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
