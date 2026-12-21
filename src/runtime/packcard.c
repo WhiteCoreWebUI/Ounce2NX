@@ -25,8 +25,11 @@ static uint8_t *g_gather;
 extern O2nRomfsHandle g_o2n_packcard; /* packcard_io.c */
 
 static uint32_t g_mib;
+static uint32_t g_storage;
+static bool g_on_cache, g_cache_ready, g_cache_disabled;
+static uint64_t g_cache_dirty;
 static Service g_proxy, g_reader; /* two sessions of one domain: writes, reads */
-static FsFileSystem g_fs;
+static FsFileSystem g_fs, g_sd_log_fs;
 static FsFile g_file;
 
 void o2n_packcard_set(uint32_t mib)
@@ -34,11 +37,32 @@ void o2n_packcard_set(uint32_t mib)
     g_mib = mib > O2N_PACKCARD_MAX_MIB ? O2N_PACKCARD_MAX_MIB : mib;
 }
 
-/* A fsp-srv session of its own (IFileSystemProxy SetCurrentProcess, 1, then
-   OpenSdCardFileSystem, 18), so a chunk that comes back waits behind none of
-   the game's or the runtime's reads; after WhiteCoreWebUI's swap.c. As a
-   domain its objects take one session together, not three. */
-static Result own_sd(void)
+void o2n_packcard_set_storage(uint32_t storage)
+{
+    g_storage = storage <= O2N_PACKCARD_STORAGE_CACHE ? storage : O2N_PACKCARD_STORAGE_SD;
+}
+
+/* Atmosphere Exosphere ConfigItem_EmummcType (65007): 0 = SysNAND, non-zero = emuMMC. */
+#define O2N_SPL_EXOSPHERE_EMUMMC_TYPE ((SplConfigItem)65007)
+
+static bool is_emummc(u64 *type_out)
+{
+    *type_out = 0;
+    if (R_FAILED(splInitialize())) {
+        return false;
+    }
+    u64 v = 0;
+    Result rc = splGetConfig(O2N_SPL_EXOSPHERE_EMUMMC_TYPE, &v);
+    splExit();
+    if (R_SUCCEEDED(rc)) {
+        *type_out = v;
+        return v != 0;
+    }
+    return false;
+}
+
+/* Opens a dedicated fsp-srv domain session (SetCurrentProcess, cmd 1). */
+static Result open_proxy(void)
 {
     Result rc = smGetService(&g_proxy, "fsp-srv");
     if (R_FAILED(rc)) {
@@ -49,11 +73,79 @@ static Result own_sd(void)
         const u64 pid = 0;
         rc = serviceDispatchIn(&g_proxy, 1, pid, .in_send_pid = true);
     }
-    if (R_SUCCEEDED(rc)) {
-        rc = serviceDispatch(&g_proxy, 18, .out_num_objects = 1, .out_objects = &g_fs.s);
-    }
     if (R_FAILED(rc)) {
         serviceClose(&g_proxy);
+    }
+    return rc;
+}
+
+/* A fsp-srv session of its own (IFileSystemProxy SetCurrentProcess, 1, then
+   OpenSdCardFileSystem, 18), so a chunk that comes back waits behind none of
+   the game's or the runtime's reads; after WhiteCoreWebUI's swap.c. As a
+   domain its objects take one session together, not three. */
+static Result own_sd(void)
+{
+    Result rc = open_proxy();
+    if (R_FAILED(rc)) {
+        return rc;
+    }
+    rc = serviceDispatch(&g_proxy, 18, .out_num_objects = 1, .out_objects = &g_fs.s);
+    if (R_FAILED(rc)) {
+        serviceClose(&g_proxy);
+    }
+    return rc;
+}
+
+/* OpenSaveDataFileSystem (fsp-srv cmd 51) for this title's cache storage on
+   the User (eMMC) space, on g_proxy's domain. */
+static Result open_cache_fs(u64 pid)
+{
+    struct {
+        u8 space_id;
+        u8 pad[7];
+        FsSaveDataAttribute attr;
+    } in;
+    memset(&in, 0, sizeof(in));
+    in.space_id = FsSaveDataSpaceId_User;
+    in.attr.application_id = pid;
+    in.attr.save_data_type = FsSaveDataType_Cache;
+    return serviceDispatchIn(&g_proxy, 51, in, .out_num_objects = 1, .out_objects = &g_fs.s);
+}
+
+/* Creates this title's cache storage on User space (eMMC on SysNAND) with a
+   128 MiB journal, halving mib down to LEAST_MIB if space is tight. */
+static Result create_cache_fs(u64 pid, uint32_t mib)
+{
+    FsSaveDataAttribute attr;
+    FsSaveDataCreationInfo crt;
+    FsSaveDataMetaInfo meta;
+    memset(&attr, 0, sizeof(attr));
+    memset(&crt, 0, sizeof(crt));
+    memset(&meta, 0, sizeof(meta));
+    attr.application_id = pid;
+    attr.save_data_type = FsSaveDataType_Cache;
+    crt.journal_size = (s64)O2N_PACKCARD_CACHE_JOURNAL_MIB << 20;
+    crt.available_size = 0x4000;
+    crt.owner_id = pid;
+    crt.save_data_space_id = FsSaveDataSpaceId_User;
+    Result rc = 0;
+    while (mib >= LEAST_MIB) {
+        crt.save_data_size = ((s64)mib + (s64)O2N_PACKCARD_CACHE_HEADROOM_MIB) << 20;
+        rc = fsCreateSaveDataFileSystem(&attr, &crt, &meta);
+        if (R_SUCCEEDED(rc)) {
+            O2N_INFO("memory pack card: created cache storage (%u + %u MiB, %u MiB journal) for "
+                     "%016lx",
+                     mib, O2N_PACKCARD_CACHE_HEADROOM_MIB, O2N_PACKCARD_CACHE_JOURNAL_MIB,
+                     (unsigned long)pid);
+            return 0;
+        }
+        if (mib / 2 < LEAST_MIB) {
+            break;
+        }
+        O2N_ERR("memory pack card: cache storage %u MiB could not be created (0x%x, 2%03u-%04u); "
+                "trying %u MiB",
+                mib, rc, R_MODULE(rc), R_DESCRIPTION(rc), mib / 2);
+        mib /= 2;
     }
     return rc;
 }
@@ -127,9 +219,137 @@ static bool self_test(uint32_t *rc, uint32_t *write_us, uint32_t *read_us)
     return ok;
 }
 
+/* Tries to host the pack store file in this title's per-application cache
+   storage (SysNAND eMMC). Returns true and sets *size_out on success; returns
+   false cleanly (closing all opened handles) to fall back to the SD card. */
+static bool try_start_cache(uint64_t *size_out)
+{
+    if (g_storage == O2N_PACKCARD_STORAGE_AUTO) {
+        u64 emu_type = 0;
+        if (is_emummc(&emu_type)) {
+            O2N_INFO("memory pack card: emuMMC detected (type %lu); using SD card instead of "
+                     "cache storage",
+                     (unsigned long)emu_type);
+            return false;
+        }
+    }
+    u64 pid = 0;
+    Result rc = svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+    if (R_FAILED(rc) || !pid) {
+        O2N_ERR("memory pack card: cache storage skipped (ProgramId unavailable: 0x%x); "
+                "falling back to SD card",
+                rc);
+        return false;
+    }
+    rc = open_proxy();
+    if (R_FAILED(rc)) {
+        O2N_ERR("memory pack card: cache storage skipped (no fsp-srv session: 0x%x); "
+                "falling back to SD card",
+                rc);
+        return false;
+    }
+    rc = open_cache_fs(pid);
+    if (R_FAILED(rc)) {
+        Result crc = create_cache_fs(pid, g_mib);
+        if (R_SUCCEEDED(crc)) {
+            rc = open_cache_fs(pid);
+        } else {
+            rc = crc;
+        }
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("memory pack card: cache storage unavailable for %016lx (0x%x, 2%03u-%04u); "
+                "falling back to SD card",
+                (unsigned long)pid, rc, R_MODULE(rc), R_DESCRIPTION(rc));
+        serviceClose(&g_proxy);
+        return false;
+    }
+    const u64 t0 = armGetSystemTick();
+    bool made = false;
+    uint32_t mib = g_mib;
+    while (R_FAILED(rc = open_file(O2N_PACKCARD_CACHE_PATH, (s64)mib << 20, &made)) &&
+           mib / 2 >= LEAST_MIB) {
+        O2N_ERR("memory pack card: cache:/ %u MiB could not be made (0x%x); %u MiB now", mib, rc,
+                mib / 2);
+        mib /= 2;
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("memory pack card: cache:%s (%u MiB) could not be made or opened (0x%x); "
+                "falling back to SD card",
+                O2N_PACKCARD_CACHE_PATH, mib, rc);
+        serviceClose(&g_fs.s);
+        serviceClose(&g_proxy);
+        return false;
+    }
+    /* Commit initial file creation/open so the full 128 MiB journal is free. */
+    rc = fsFsCommit(&g_fs);
+    if (R_FAILED(rc)) {
+        O2N_ERR("memory pack card: cache:%s initial commit failed (0x%x, 2%03u-%04u); "
+                "falling back to SD card",
+                O2N_PACKCARD_CACHE_PATH, rc, R_MODULE(rc), R_DESCRIPTION(rc));
+        fsFileClose(&g_file);
+        serviceClose(&g_fs.s);
+        serviceClose(&g_proxy);
+        return false;
+    }
+    const bool two = R_SUCCEEDED(serviceClone(&g_proxy, &g_reader));
+    g_o2n_packcard = (O2nRomfsHandle){.session = two ? g_reader.session : g_file.s.session,
+                                      .object = g_file.s.object_id};
+    g_on_cache = true;
+    g_cache_ready = false;
+    g_cache_disabled = false;
+    g_cache_dirty = 0;
+    __atomic_store_n(&g_o2n_packcard_committing, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_o2n_packcard_commit_read_max, 0ull, __ATOMIC_RELAXED);
+    uint32_t bad = 0, write_us = 0, read_us = 0;
+    const unsigned long ms =
+        (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+    if (!self_test(&bad, &write_us, &read_us)) {
+        O2N_ERR("memory pack card: cache:%s self-test failed (0x%x); falling back to SD card",
+                O2N_PACKCARD_CACHE_PATH, bad);
+        g_on_cache = false;
+        g_cache_ready = false;
+        g_cache_disabled = false;
+        g_o2n_packcard = (O2nRomfsHandle){0};
+        fsFileClose(&g_file);
+        serviceClose(&g_fs.s);
+        if (two) {
+            serviceClose(&g_reader);
+        }
+        serviceClose(&g_proxy);
+        return false;
+    }
+    g_cache_ready = true;
+    O2N_INFO("memory pack card: a pattern of %u KiB went there in %u us and came back right, the "
+             "longest read %u us",
+             TEST_BYTES >> 10, write_us, read_us);
+    O2N_INFO("memory pack card: cache:%s (eMMC), %u MiB, %s in %lu ms; fsp-srv session: %s; "
+             "pages go to cache storage while the game plays",
+             O2N_PACKCARD_CACHE_PATH, mib, made ? "made" : "opened", ms,
+             two ? "its own, one more for reads" : "its own");
+    if (!g_gather) {
+        g_gather = aligned_alloc(0x1000, GATHER_BYTES); /* none: a piece an entry */
+    }
+    /* Keep the SD log on g_proxy's domain (off the runtime's RomFS session)
+       and remove any stale SD pack file left by an earlier run. */
+    if (R_SUCCEEDED(serviceDispatch(&g_proxy, 18, .out_num_objects = 1,
+                                    .out_objects = &g_sd_log_fs.s))) {
+        if (R_SUCCEEDED(fsFsDeleteFile(&g_sd_log_fs, O2N_PACKCARD_PATH))) {
+            O2N_INFO("memory pack card: removed stale SD file (sdmc:%s)", O2N_PACKCARD_PATH);
+        }
+        (void)o2n_logfile_move(&g_sd_log_fs);
+    }
+    *size_out = (uint64_t)mib << 20;
+    return true;
+}
+
 uint64_t o2n_packcard_start(void)
 {
     char path[FS_MAX_PATH] = O2N_PACKCARD_PATH;
+    g_on_cache = false;
+    g_cache_ready = false;
+    g_cache_disabled = false;
+    g_cache_dirty = 0;
     if (!g_mib) {
         FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
         if (sd && R_SUCCEEDED(fsFsDeleteFile(sd, path))) {
@@ -137,6 +357,12 @@ uint64_t o2n_packcard_start(void)
                      path);
         }
         return 0;
+    }
+    if (g_storage != O2N_PACKCARD_STORAGE_SD) {
+        uint64_t cache_sz = 0;
+        if (try_start_cache(&cache_sz)) {
+            return cache_sz;
+        }
     }
     Result rc = own_sd();
     const bool own = R_SUCCEEDED(rc);
@@ -250,6 +476,43 @@ static uint64_t g_io_end = ~0ull; /* where the last one ended */
 void o2n_packcard_io_stats(O2nPackcardIoStats *t)
 {
     *t = g_io;
+    t->commit_read_max_ticks = __atomic_load_n(&g_o2n_packcard_commit_read_max, __ATOMIC_RELAXED);
+}
+
+/* Commits the cache storage journal on the supervisor (writer) thread,
+   measuring commit duration and concurrent read latency. */
+static Result cache_commit(const char *why)
+{
+    const uint64_t dirty_mib = g_cache_dirty >> 20;
+    const u64 t0 = armGetSystemTick();
+    __atomic_store_n(&g_o2n_packcard_committing, 1u, __ATOMIC_RELEASE);
+    Result rc = fsFsCommit(&g_fs);
+    __atomic_store_n(&g_o2n_packcard_committing, 0u, __ATOMIC_RELEASE);
+    const u64 dt = armGetSystemTick() - t0;
+    g_io.commits++;
+    g_io.commit_ticks += dt;
+    if (dt > g_io.commit_max_ticks) {
+        g_io.commit_max_ticks = dt;
+    }
+    if (why[0] != 'q') {
+        g_io.commit_forced++;
+    }
+    if (R_SUCCEEDED(rc)) {
+        g_cache_dirty = 0;
+    }
+    const unsigned long ms = (unsigned long)(armTicksToNs(dt) / 1000000ull);
+    const unsigned long max_ms = (unsigned long)(armTicksToNs(g_io.commit_max_ticks) / 1000000ull);
+    const unsigned long rmax_ms = (unsigned long)(armTicksToNs(
+        __atomic_load_n(&g_o2n_packcard_commit_read_max, __ATOMIC_RELAXED)) / 1000000ull);
+    O2N_INFO("memory pack card: cache commit #%lu (%s, %lu MiB) in %lu ms (max %lu ms, read max "
+             "%lu ms, rc 0x%x)",
+             (unsigned long)g_io.commits, why, (unsigned long)dirty_mib, ms, max_ms, rmax_ms, rc);
+    return rc;
+}
+
+static bool is_journal_full(Result rc)
+{
+    return R_MODULE(rc) == 2u && R_DESCRIPTION(rc) == 6706u;
 }
 
 static void count_io(uint64_t at, uint32_t n, u64 ticks)
@@ -270,6 +533,9 @@ static void count_io(uint64_t at, uint32_t n, u64 ticks)
 
 uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
 {
+    if (g_on_cache && g_cache_disabled) {
+        return 0x346402u;
+    }
     O2nCardQ *q = &g_o2n_cardq;
     fsSetPriority(g_hurry ? FsPriority_Normal : FsPriority_Low);
     Result rc = 0;
@@ -277,7 +543,7 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
     bool first = true;
     uint32_t k = 0, done = 0; /* the next byte: entry k, done bytes in */
     while (k < nv && R_SUCCEEDED(rc)) {
-        if (!first) {
+        if (!first && !g_on_cache) {
             run_ns += make_room(run_ns);
         }
         first = false;
@@ -308,15 +574,42 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
                 done = 0;
             }
         }
+        if (g_on_cache && g_cache_ready &&
+            g_cache_dirty + n >= ((uint64_t)O2N_PACKCARD_CACHE_COMMIT_HARD_MIB << 20)) {
+            (void)cache_commit("forced");
+        }
         const u64 t0 = armGetSystemTick();
-        __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
+        if (!g_on_cache) {
+            __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
+        }
         rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
+        if (g_on_cache && g_cache_ready && R_FAILED(rc) && is_journal_full(rc)) {
+            if (R_SUCCEEDED(cache_commit("retry-6706"))) {
+                rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
+            }
+        }
         const u64 t1 = armGetSystemTick();
-        __atomic_store_n(&q->store_end, t1, __ATOMIC_RELAXED);
-        __atomic_store_n(&q->writing, 0u, __ATOMIC_RELEASE);
+        if (!g_on_cache) {
+            __atomic_store_n(&q->store_end, t1, __ATOMIC_RELAXED);
+            __atomic_store_n(&q->writing, 0u, __ATOMIC_RELEASE);
+        }
         __atomic_add_fetch(&q->pieces, 1u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&q->piece_ticks, t1 - t0, __ATOMIC_RELAXED);
         count_io(at, n, t1 - t0);
+        if (g_on_cache) {
+            if (R_SUCCEEDED(rc)) {
+                g_cache_dirty += n;
+            } else if (g_cache_ready) {
+                g_cache_disabled = true;
+                O2N_ERR("memory pack card: cache write failed (0x%x, 2%03u-%04u); disabling "
+                        "further cache writes for this run",
+                        rc, R_MODULE(rc), R_DESCRIPTION(rc));
+            }
+        }
+    }
+    if (g_on_cache && g_cache_ready && R_SUCCEEDED(rc) && !g_hurry && !g_urgent &&
+        g_cache_dirty >= ((uint64_t)O2N_PACKCARD_CACHE_COMMIT_SOFT_MIB << 20)) {
+        (void)cache_commit("quiet");
     }
     fsSetPriority(FsPriority_Normal);
     return rc;

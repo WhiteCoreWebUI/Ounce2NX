@@ -40,7 +40,8 @@ TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
               "save_size", "save_journal_size", "save_size_max", "save_journal_size_max",
-              "temporary_storage_size", "module_id", "game_version", "experimental",
+              "temporary_storage_size", "cache_storage_size", "cache_storage_journal_size",
+              "cache_storage_size_max", "module_id", "game_version", "experimental",
               "overclocking")
 # overclocking = required: the game needs the console overclocked to play
 # well (the desktop app lists such games apart); the default not_required.

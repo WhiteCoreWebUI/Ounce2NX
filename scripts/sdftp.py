@@ -2459,6 +2459,12 @@ def ini_text(profile, exefs=None):
                 "(o2n/config.h).\n"
         info += "memory_pack_burst = %s\n" % pb
         print("game.ini: memory_pack_burst = %s" % pb)
+    pcs = read_choice(profile, "memory_pack_card_storage", ("sd", "auto", "cache"))
+    if pcs:
+        info += "# Where the pack store file lives: sd, auto (eMMC cache on SysNAND), or cache " \
+                "(o2n/config.h).\n"
+        info += "memory_pack_card_storage = %s\n" % pcs
+        print("game.ini: memory_pack_card_storage = %s" % pcs)
     for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
                       ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
                       ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "

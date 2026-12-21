@@ -2301,6 +2301,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
             }
+        } else if (strcmp(key, "memory_pack_card_storage") == 0) {
+            static const char *const k_storage[] = {"sd", "auto", "cache"};
+            const int i3 = lookup(val, k_storage, 3);
+            if (i3 >= 0) {
+                gi->memory_pack_card_storage = (uint32_t)i3;
+            } else if (!gi->memory_warp_bad_line) {
+                gi->memory_warp_bad_line = lineno;
+            }
         } else if (strcmp(key, "log_write_ms") == 0 || strcmp(key, "log_sync_ms") == 0) {
             const bool w = key[4] == 'w';
             if (parse_u64(val, &u) && u <= (w ? O2N_LOG_WRITE_MAX_MS : O2N_LOG_SYNC_MAX_MS)) {

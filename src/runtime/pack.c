@@ -2212,6 +2212,13 @@ static void card_log(bool final)
                   (unsigned long)g_st.card_unread, (unsigned long)g_st.card_run_skipped,
                   (unsigned long)g_st.card_backs, (unsigned long)g_st.card_young_backs,
                   O2N_PACK_YOUNG_S, (unsigned long)g_st.warm_packs);
+    if (io.commits) {
+        O2N_INFO("memory pack card: cache commits: %lu (%lu forced), %lu ms total, longest %lu ms, "
+                 "longest read during commit %lu ms",
+                 (unsigned long)io.commits, (unsigned long)io.commit_forced,
+                 ms_of(io.commit_ticks), ms_of(io.commit_max_ticks),
+                 ms_of(io.commit_read_max_ticks));
+    }
 }
 
 void o2n_pack_log(bool final)

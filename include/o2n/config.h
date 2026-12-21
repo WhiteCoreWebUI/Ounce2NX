@@ -1288,6 +1288,12 @@ typedef struct {
        all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
     bool memory_pack_card_warm;
+    /* memory_pack_card_storage = sd|auto|cache (sd): where the pack store's
+       file lives (O2N_PACKCARD_STORAGE_* in o2n/packcard.h). auto uses the
+       title's per-application cache storage on SysNAND eMMC and falls back to
+       the SD card on emuMMC or if cache storage cannot be opened/created.
+       An invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_storage;
     /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
        (5000): the log's lines gather in memory and go to the card in one write
        every log_write_ms (at once with 64 KiB waiting), with an fsync every

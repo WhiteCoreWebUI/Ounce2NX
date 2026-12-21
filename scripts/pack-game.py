@@ -40,6 +40,11 @@ Profile keys:
   temporary_storage_size  temporary storage size in bytes (default: none). A
                    game that mounts nn::fs temporary storage (Zelda: Ocarina
                    of Time, "savt" at boot) aborts with 2002-1002 without it
+  cache_storage_size  per-application cache storage size in bytes (default:
+                   none); used on SysNAND for the pack store on eMMC
+  cache_storage_journal_size  its journal size in bytes (default: 0)
+  cache_storage_size_max  maximum data + journal size in bytes (default:
+                   cache_storage_size + cache_storage_journal_size)
   save_size_max, save_journal_size_max
                    the most the game may grow the two to with
                    nn::fs::ExtendSaveData (default: 4 GiB and 2 GiB, never
@@ -131,7 +136,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in SAVE_KEYS + ("temporary_storage_size",):
+    for k in SAVE_KEYS + ("temporary_storage_size", "cache_storage_size", "cache_storage_size_max"):
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -139,6 +144,15 @@ def read_profile(path):
                 die("%s is not a number: %r" % (k, prof[k]))
             if prof[k] <= 0 or prof[k] % 0x4000:
                 die("%s must be a positive multiple of 0x4000 (got 0x%x)" % (k, prof[k]))
+    if prof.get("cache_storage_journal_size"):
+        try:
+            prof["cache_storage_journal_size"] = int(prof["cache_storage_journal_size"], 0)
+        except ValueError:
+            die("cache_storage_journal_size is not a number: %r"
+                % prof["cache_storage_journal_size"])
+        if prof["cache_storage_journal_size"] < 0 or prof["cache_storage_journal_size"] % 0x4000:
+            die("cache_storage_journal_size must be a non-negative multiple of 0x4000 (got 0x%x)"
+                % prof["cache_storage_journal_size"])
     return prof
 
 
@@ -153,6 +167,9 @@ NACP_SAVE_OWNER = 0x3078
 NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
 NACP_TEMPORARY_STORAGE = 0x3168  # libnx NacpStruct.temporary_storage_size
+NACP_CACHE_STORAGE = 0x3170  # libnx NacpStruct.cache_storage_size
+NACP_CACHE_JOURNAL = 0x3178  # libnx NacpStruct.cache_storage_journal_size
+NACP_CACHE_SIZE_MAX = 0x3180  # libnx NacpStruct.cache_storage_data_and_journal_size_max
 NACP_USER_SAVE_MAX = 0x3148
 NACP_USER_JOURNAL_MAX = 0x3150
 # Profile key -> NACP field. Each is a positive multiple of 0x4000 when set.
@@ -216,6 +233,18 @@ def fix_nacp(path, tid, prof):
     if prof.get("temporary_storage_size"):
         struct.pack_into("<q", nacp, NACP_TEMPORARY_STORAGE, prof["temporary_storage_size"])
         print("pack-game: temporary storage 0x%x bytes" % prof["temporary_storage_size"])
+    if prof.get("cache_storage_size"):
+        csize = prof["cache_storage_size"]
+        cjour = prof.get("cache_storage_journal_size") or 0
+        cmax = prof.get("cache_storage_size_max") or (csize + cjour)
+        if cmax < csize + cjour:
+            die("cache_storage_size_max 0x%x is less than cache_storage_size + journal 0x%x"
+                % (cmax, csize + cjour))
+        struct.pack_into("<q", nacp, NACP_CACHE_STORAGE, csize)
+        struct.pack_into("<q", nacp, NACP_CACHE_JOURNAL, cjour)
+        struct.pack_into("<q", nacp, NACP_CACHE_SIZE_MAX, cmax)
+        print("pack-game: cache storage 0x%x bytes, journal 0x%x, max 0x%x"
+              % (csize, cjour, cmax))
     struct.pack_into("<I", nacp, NACP_SUPPORTED_LANGUAGES, (1 << NACP_LANGUAGES) - 1)
     entry = bytes(nacp[:NACP_LANGUAGE_ENTRY])
     for i in range(1, NACP_LANGUAGES):

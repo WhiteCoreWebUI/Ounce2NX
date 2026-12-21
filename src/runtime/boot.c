@@ -2448,7 +2448,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
              "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64, "
              "memory_pack_card_layout log or scatter, memory_pack_card_read page or blob, "
-             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off",
+             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off, "
+             "memory_pack_card_storage sd, auto or cache",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -4035,6 +4036,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t card_mib = died ? 0 : gi->memory_pack_card_mib;
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
+        o2n_packcard_set_storage(gi->memory_pack_card_storage);
         o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
         o2n_pack_card_layout(gi->memory_pack_card_layout, gi->memory_pack_card_read,
                              gi->memory_pack_card_readahead, gi->memory_pack_card_warm);
@@ -4076,8 +4078,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             g_o2n_gate.own_budget = (uint64_t)gi->memory_budget_mib << 20;
             O2N_INFO("%s: memory_game_budget_mib %u%s", O2N_GAME_INFO_NAME, gi->memory_budget_mib,
                      gi->memory_budget_mib ? "" : " (the game is told all that looks free)");
-            O2N_INFO("%s: memory_pack_card %u MiB, memory_pack_burst %s, memory_oom_wait %u s (%s)",
+            O2N_INFO("%s: memory_pack_card %u MiB (%s), memory_pack_burst %s, memory_oom_wait %u s (%s)",
                      O2N_GAME_INFO_NAME, card_mib,
+                     gi->memory_pack_card_storage == O2N_PACKCARD_STORAGE_CACHE  ? "cache"
+                     : gi->memory_pack_card_storage == O2N_PACKCARD_STORAGE_AUTO ? "auto"
+                                                                                 : "sd",
                      gi->memory_pack_burst == 3   ? "auto"
                      : gi->memory_pack_burst == 2 ? "urgent"
                      : gi->memory_pack_burst      ? "on"

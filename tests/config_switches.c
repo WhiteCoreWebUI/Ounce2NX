@@ -211,6 +211,13 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_card_warm = maybe\n");
     CHECK(gi->memory_pack_card_warm && gi->memory_warp_bad_line == 1);
     free(gi);
+    gi = load(dir, "memory_pack_card_storage = auto\n");
+    CHECK(gi->memory_pack_card_storage == 1 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_storage = cache\n"
+                   "memory_pack_card_storage = emmc\n"); /* line 2 */
+    CHECK(gi->memory_pack_card_storage == 2 && gi->memory_warp_bad_line == 2);
+    free(gi);
     gi = load(dir, "memory_pack_card_piece_kib = 0\n");
     CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);
     free(gi);

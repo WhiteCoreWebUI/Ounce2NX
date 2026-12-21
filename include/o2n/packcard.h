@@ -30,10 +30,24 @@
 #include <stdint.h>
 
 #define O2N_PACKCARD_PATH "/switch/ounce2nx/memory-pack.bin"
+#define O2N_PACKCARD_CACHE_PATH "/memory-pack.bin"
+#define O2N_PACKCARD_CACHE_HEADROOM_MIB 32u /* save-FS metadata room above the file size */
+#define O2N_PACKCARD_CACHE_JOURNAL_MIB 128u /* journal size for FsSaveDataType_Cache */
+#define O2N_PACKCARD_CACHE_COMMIT_SOFT_MIB 48u /* commit in quiet periods (!hurry && !urgent) */
+#define O2N_PACKCARD_CACHE_COMMIT_HARD_MIB 112u /* force commit before 128 MiB journal fills */
 #define O2N_PACKCARD_MAX_MIB 1024u /* the store's range (O2N_PACK_STORE_SIZE) */
+
+/* memory_pack_card_storage (game.ini): where the pack store file lives. */
+enum {
+    O2N_PACKCARD_STORAGE_SD = 0,    /* SD card (O2N_PACKCARD_PATH), default */
+    O2N_PACKCARD_STORAGE_AUTO = 1,  /* eMMC cache storage on SysNAND, SD on emuMMC or fallback */
+    O2N_PACKCARD_STORAGE_CACHE = 2, /* eMMC cache storage, falling back to SD if unavailable */
+};
 
 /* memory_pack_card (boot, before packing is set up); 0: none. */
 void o2n_packcard_set(uint32_t mib);
+/* memory_pack_card_storage (boot, before packing is set up). */
+void o2n_packcard_set_storage(uint32_t storage);
 /* o2n_pack_init: makes or opens the file. Its size in bytes, 0 if there is
    none (off, or it could not be made). Deletes the file of an earlier run
    when the switch is off. */
@@ -57,8 +71,12 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t n);
    Supervisor. */
 typedef struct {
     uint64_t ios, bytes, seq_ios, seq_bytes, small, mid, big, ticks, max_ticks;
+    uint64_t commits, commit_forced, commit_ticks, commit_max_ticks, commit_read_max_ticks;
 } O2nPackcardIoStats;
 void o2n_packcard_io_stats(O2nPackcardIoStats *t);
+/* Atomic commit-in-flight state (packcard_io.c), for tracking read latency during fsFsCommit. */
+extern uint32_t g_o2n_packcard_committing;
+extern uint64_t g_o2n_packcard_commit_read_max;
 /* The writes from here on go before the game's own reads of the card, not behind
    them (memory is short: what they write is what the game waits for). */
 void o2n_packcard_hurry(bool on);
