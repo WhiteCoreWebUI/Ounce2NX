@@ -3054,6 +3054,64 @@ neon stays: `compute` alone, then `waits`.
 
 **Result.** Not tested yet.
 
+### Run 235's hitches: GPU maps at 0 MiB free (12-21, no run yet)
+
+**Before.** Run 235 (zelda/next2, runtime 03FF8232D78C3A55; battery, GPU 768 MHz, 640x360 with the
+720x405 floor, fps:steady; Kokiri Forest, Lost Woods, Zora's River, Lake Hylia, 3523 frames; closed by
+hand) felt much faster but hitched, sometimes for seconds. Memory sat at 0 to 5 MiB free from about
+frame 1500 to the end, with packing in a thrash (churn 45-70%) in every policy window. Its 145
+long-frame lines, by what filled them (time over 33 ms; load = the black loading screens, GPU under 3
+ms; arrival = the first 10 s after one, frames 1506-1598 and 2949-2976; play = the rest):
+
+| Cause | Play | Arrival | Load |
+|---|---|---|---|
+| GPU maps waiting for 4 MiB above the block ("pool range", "texture init") | 11.7 s (16) | 6.0 s (14) | 1.2 s (9) |
+| Waits no counter showed: faults whose map found no memory (5 ms each), reclaim, SD writes | 7.8 s (34) | 0.4 s (4) | 0.5 s (3) |
+| Packed chunks read back from the SD card | 2.7 s (16) | 2.5 s (9) | 0.9 s (4) |
+| Submit (service thread, not the GPU) | 0.9 s (9) | 0.6 s (5) | - |
+| GPU | 0.8 s (10) | 0.2 s (2) | - |
+| Shader loads | 0.4 s (4) | 2.9 s (6) | - |
+
+- "pool range" and "texture init" were the GPU block's map, not the CPU's tiled conversion: in every
+  such long frame the "making N GPU blocks" time is the service thread's, and the "GPU maps waited N
+  ms for the memory headroom" time is nearly all of it (frame 2957: 1007 of 1007 ms; 3502: 994 of 998).
+- 90 GPU maps waited 20 ms or more, 27.0 s in all. 54 of them (12.3 s) had the memory they needed
+  free at the start but not 4 MiB more (GPU_MAP_WAIT_KEEP): 64 KiB with 856 KiB free waited 1045 ms,
+  768 KiB with 2092 KiB 1242 ms, 1984 KiB with 5092 KiB 596 ms. 24 more (10.3 s) were within 1 MiB.
+  The game's faults mapped 0-2 MiB during them; restores of packed chunks took what the passes gave
+  back. Two maps of 1984 KiB waited 2 s each and were refused (frame 1893, 4771 ms: queue 1 waited
+  2 s for an event the CPU signals, the CPU waited in the service thread's map).
+- The second cause shows in no per-frame count: between the frame 3404 and 3503 status lines the
+  game's faults waited 13,300 times for memory after a failed map (5 ms each), in frames whose service
+  thread, card reads and GPU were all short (3489: 523 ms, 0 faults mapped, 12727 SleepThread calls).
+- Gameplay GPU: 52 to 79 ms a frame at 768 MHz in the play windows (frames 1544-2146, 2951-3481), so nearly
+  every frame there is over 33 ms on the GPU alone; fps:steady held 20 fps (interval 3).
+
+**Change.**
+- `gpu_map_quick = tight` (a third value of the key; no new option): the floor of the at-once map and
+  of the waits is 512 KiB instead of 4 MiB (O2N_GPU_MAP_TIGHT_FLOOR, o2n/gpumap.h), and a map that
+  still waits keeps only that much from its first wait on, mapping its block piece by piece as memory
+  comes back, instead of after 100 ms. The service thread's own pass asks for what the block lacks
+  above the floor plus 8 MiB. `on` and `off` are as before; the Zelda profile sets `tight`.
+- The long-frame line `urgent memory passes started in it` gets the waits for memory after a failed
+  map in that frame (game threads' faults and GPU maps, g_o2n_commit.oom_waits).
+- With gpu_map_first, a hold that leaves the block fitting above the hold's 1 MiB no longer asks the
+  pass for a wrapped-around size (8 MiB instead).
+
+**Expected.** The 54 maps that had their memory are made at once (12 s of service-thread waits in
+run 235), most of the 24 within 1 MiB after the first pass or two: 12 to 20 s of the 27 s, a third to
+a half of the long frames' time over 33 ms, and the worst ones (frames 1743, 2957, 3502, 1747, 2959,
+3523: 0.7 to 1.9 s). Fewer refused maps (stand-in draws). Not helped: the faults' own waits, card
+reads behind store writes, the GPU time.
+
+**Questions for a run.** The `a GPU map of new memory waited` lines: how many, how long, the KiB
+needed against the KiB free; the end line's `small GPU maps made at once (gpu_map_quick)`. Any `no
+room to map` error, any crash or hang for want of memory. In the long-frame lines: "making N GPU
+blocks took" (was up to 1 s), and the new count of waits after a failed map in the quiet ones. Same
+route and settings as run 235, to compare the window averages (34-170 ms).
+
+**Result.** Not tested yet.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
