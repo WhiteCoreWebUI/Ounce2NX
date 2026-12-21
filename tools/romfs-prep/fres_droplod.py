@@ -31,10 +31,13 @@ class Skip(Exception):
     pass
 
 
-def drop(data, K=1, share=0):
+def drop(data, K=1, share=0, shape_share=0):
     """K: how many of the most detailed levels go (each shape: as many as it can, at most K, at
     least one level kept); levels 0..k-1 become copies of level k. share: the level that takes
-    their place keeps at least this many percent of level 0's indices (0: any). Many shapes end
+    their place keeps at least this many percent of level 0's indices (0: any). shape_share: the
+    same for each shape on its own whose level 0 is its most detailed (0: none): a model's total
+    hides a small part that loses most of itself (the inner face of a crawl hole in a big room,
+    four corners made three) and is seen up close indoors. Many shapes end
     in a stand-in level of one triangle or a few (hedges, the market's trees, spruce branches:
     [6453, 3]) for when they are far away; made level 0, the shape is gone up close too."""
     d = bytearray(data)
@@ -168,6 +171,19 @@ def drop(data, K=1, share=0):
                 ck = sum(U32(Q(s + 0x18) + k * 0x38 + 0x2C) for s, k in ks)
                 if ck * 100 < share * c0:
                     why = "levels under %d%% of level 0" % share
+                    continue
+            if shape_share:
+                lean = False
+                for s, k in ks:
+                    if not k:
+                        continue
+                    ma = Q(s + 0x18)
+                    c0, c1 = U32(ma + 0x2C), U32(ma + 0x38 + 0x2C)
+                    if c0 >= c1 and U32(ma + k * 0x38 + 0x2C) * 100 < shape_share * c0:
+                        lean = True
+                        break
+                if lean:
+                    why = "a shape's level under %d%% of its level 0" % shape_share
                     continue
             why = next((w for w in (fit(s, k) for s, k in ks) if w), None)
             if why is None:
@@ -307,9 +323,9 @@ def drop(data, K=1, share=0):
     return bytes(out), st
 
 
-def drop_safe(data, K=1, share=0):
+def drop_safe(data, K=1, share=0, shape_share=0):
     try:
-        return drop(data, K, share)
+        return drop(data, K, share, shape_share)
     except (KeyError, struct.error, IndexError, ValueError, StopIteration) as e:
         return None, {"why": "not understood: %s" % e, "before": len(data), "after": len(data)}
 

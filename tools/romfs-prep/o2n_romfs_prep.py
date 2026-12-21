@@ -4,9 +4,10 @@
 Steps (docs/romfs.md). Each writes only into <work>; the dump is never changed.
   textures <romfs> <work> [-j N]      the texture diet (diet_build.py): smaller copies of the
                                       BNTX files under <work>/changed, list in <work>/textures.tsv
-  models <romfs> <work> [-k K] [-s S] [-j N] the most detailed levels of each model's shapes
+  models <romfs> <work> [-k K] [-s S] [-S S] [-j N] the most detailed levels of each model's shapes
                                       dropped (fres_droplod.py; K levels, else one; the level kept
-                                      has S% of level 0's indices or more), list in models.tsv
+                                      has S% of level 0's indices or more, -S: each shape S% of
+                                      its own), list in models.tsv
   heap <romfs> <work> NAME=KIB ...    heap sizes of System/HeapSize/*.HeapDef.byml.zs set
   rstb <romfs> <work>                 the resource size table lowered by what the textures and
                                       models above lost (the game sizes its buffers from it)
@@ -80,8 +81,8 @@ def cmd_textures(romfs, work, jobs):
 _M = {}
 
 
-def _model_init(romfs, out, levels, share=0):
-    _M.update(romfs=romfs, out=out, levels=levels, share=share)
+def _model_init(romfs, out, levels, share=0, shape_share=0):
+    _M.update(romfs=romfs, out=out, levels=levels, share=share, shape_share=shape_share)
     load_dicts(romfs)
 
 
@@ -89,10 +90,10 @@ def _model_one(rel):
     try:
         raw = open(os.path.join(_M["romfs"], rel), "rb").read()
         plain = zr.unzs(raw)
-        new, st = fl.drop_safe(plain, _M["levels"], _M["share"])
+        new, st = fl.drop_safe(plain, _M["levels"], _M["share"], _M["shape_share"])
         if new is None and _M["levels"] > 1:
             # a model the deeper cut leaves alone may still take a one-level cut
-            new, st = fl.drop_safe(plain, 1, _M["share"])
+            new, st = fl.drop_safe(plain, 1, _M["share"], _M["shape_share"])
         if new is None:
             # an earlier run's cut of it (other rules then) must not go into the image
             old = os.path.join(_M["out"], rel)
@@ -107,7 +108,7 @@ def _model_one(rel):
         return rel, 0, 0, 0, 0, 0, "", traceback.format_exc()
 
 
-def cmd_models(romfs, work, levels, jobs, share=0):
+def cmd_models(romfs, work, levels, jobs, share=0, shape_share=0):
     out = changed_dir(work)
     os.makedirs(out, exist_ok=True)
     files = sorted(os.path.relpath(os.path.join(dp, f), romfs)
@@ -115,7 +116,7 @@ def cmd_models(romfs, work, levels, jobs, share=0):
     tot = collections.Counter()
     errs = []
     with open(os.path.join(work, "models.tsv"), "w") as man, \
-            multiprocessing.Pool(jobs, _model_init, (romfs, out, levels, share)) as pool:
+            multiprocessing.Pool(jobs, _model_init, (romfs, out, levels, share, shape_share)) as pool:
         for n, r in enumerate(pool.imap_unordered(_model_one, files, chunksize=4), 1):
             rel, s0, s1, p0, p1, dropped, _why, err = r
             if err:
@@ -399,8 +400,9 @@ def cmd_all(profile, romfs, work, out, jobs, tool):
         steps.append(("textures", lambda: cmd_textures(romfs, work, jobs)))
     levels = cfg.getint("models", "levels", fallback=0)
     share = cfg.getint("models", "min_share", fallback=0)
+    shape_share = cfg.getint("models", "min_shape_share", fallback=0)
     if levels:
-        steps.append(("models", lambda: cmd_models(romfs, work, levels, jobs, share)))
+        steps.append(("models", lambda: cmd_models(romfs, work, levels, jobs, share, shape_share)))
     if cfg.has_section("heap") and cfg.items("heap"):
         sets = [(k, int(v, 0)) for k, v in cfg.items("heap")]
         steps.append(("heap", lambda: cmd_heap(romfs, work, sets)))
@@ -439,6 +441,7 @@ def main(argv):
     jobs = int(opt("-j", str(max(1, (os.cpu_count() or 2) - 1))))
     levels = int(opt("-k", "3"))
     share = int(opt("-s", "0"))
+    shape_share = int(opt("-S", "0"))
     tool = opt("--tool")
     full = opt("--full", flag=True)
     profile = opt("--profile")
@@ -446,7 +449,7 @@ def main(argv):
         if cmd == "textures" and len(args) == 2:
             return cmd_textures(*args, jobs)
         if cmd == "models" and len(args) == 2:
-            return cmd_models(*args, levels, jobs, share)
+            return cmd_models(*args, levels, jobs, share, shape_share)
         if cmd == "heap" and len(args) >= 3:
             sets = [(a.split("=", 1)[0], int(a.split("=", 1)[1], 0)) for a in args[2:]]
             return cmd_heap(args[0], args[1], sets)
