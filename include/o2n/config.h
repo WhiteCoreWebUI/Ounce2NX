@@ -615,12 +615,16 @@ typedef struct {
        same key as headroom_mib below, read once into both: a bad line sets
        headroom_bad_line (the boot refuses), not mem_bad_line. */
     uint32_t map_headroom_mib;
-    /* gpu_map_quick = off | on (default off): a GPU map of new lazy memory
-       at most a quarter of map_headroom_mib that fits above the 4 MiB floor
-       is made at once instead of after the service thread's pass and 100 ms
-       of waits for the headroom (o2n/gpumap.h). A bad value sets
+    /* gpu_map_quick = off | on | tight (default off): a GPU map of new lazy
+       memory at most a quarter of map_headroom_mib that fits above the 4 MiB
+       floor is made at once instead of after the service thread's pass and
+       100 ms of waits for the headroom (o2n/gpumap.h). tight: the floor is
+       512 KiB, and a map that still waits keeps only that much free from
+       the first wait on, mapping its block piece by piece as memory comes
+       back, instead of after 100 ms with 4 MiB kept. A bad value sets
        mem_bad_line. */
     bool map_quick;
+    bool map_quick_tight;
     /* gpu_map_first = off | on (default off): a GPU map of new lazy memory
        that must wait for memory holds the game's own maps of lazy memory
        back until it is made, at most half the time (o2n/gpumap.h). A bad

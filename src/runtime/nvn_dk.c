@@ -5023,6 +5023,7 @@ static uint64_t g_gpu_map_slow_ms; /* their waits in all */
 static uint64_t g_gpu_map_wait_n, g_gpu_map_wait_ticks;
 static uint32_t g_gpu_map_refused; /* GPU maps refused for want of room (not drawn) */
 static bool g_map_quick;           /* gpu_map_quick (o2n/gpumap.h) */
+static bool g_map_tight;           /* gpu_map_quick = tight: the 512 KiB floor */
 static uint32_t g_map_quick_n;     /* maps it made at once */
 static uint32_t g_map_quick_back;  /* of them refused by the kernel, then waited for */
 static bool g_map_first;           /* gpu_map_first (o2n/gpumap.h) */
@@ -5202,11 +5203,13 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
     /* gpu_map_quick: a block small next to the headroom that fits above the
        floor the waits below end at is mapped now, without the service
        thread's own pass and the 100 ms of waits (o2n/gpumap.h). */
+    /* The floor the waits end at: 4 MiB, or 512 KiB with gpu_map_quick = tight. */
+    const uint64_t floor = o2n_gpu_map_floor(g_map_tight, GPU_MAP_WAIT_KEEP);
     const bool quick = quick_ok && g_map_quick && used + need + keep > total &&
-                       o2n_gpu_map_now(used, total, need, keep, GPU_MAP_WAIT_KEEP);
+                       o2n_gpu_map_now(used, total, need, keep, floor);
     const uint64_t need_in = need, free_in = total > used ? total - used : 0;
     if (quick) {
-        keep = GPU_MAP_WAIT_KEEP;
+        keep = floor;
         __atomic_add_fetch(&g_map_quick_n, 1, __ATOMIC_RELAXED);
     }
     if (used + need + keep > total) {
@@ -5217,8 +5220,9 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
            for a whole pool, and a buffer it leaves without memory keeps the
            stand-in block's address for its life (and draws wrong for as
            long).
-           After GPU_MAP_WAIT_EARLY waits the headroom drops to
-           GPU_MAP_WAIT_KEEP and the block's memory is mapped piece by piece
+           After GPU_MAP_WAIT_EARLY waits (gpu_map_quick = tight: at once) the
+           headroom drops to the floor (GPU_MAP_WAIT_KEEP; tight:
+           O2N_GPU_MAP_TIGHT_FLOOR) and the block's memory is mapped piece by piece
            as passes free it: the game's loading threads can take each freed
            page before the whole block plus the headroom is free at once.
            These waits also stand for the fork's retries of a virtual pool's
@@ -5251,7 +5255,14 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
             hold1 = first_end - t0;
             holds++;
         }
-        o2n_reclaim_now(used + need + keep - total + (first_end ? 8ull << 20 : 32ull << 20), true);
+        /* gpu_map_quick = tight keeps only the floor from the first wait on:
+           the pass asks for what the block lacks above it, as with a hold. */
+        const uint64_t pass_keep = g_map_tight && !first_end && keep > floor ? floor : keep;
+        o2n_reclaim_now(used + need + pass_keep > total
+                            ? used + need + pass_keep - total +
+                                  (first_end || g_map_tight ? 8ull << 20 : 32ull << 20)
+                            : 8ull << 20,
+                        true);
         const uint64_t t_pass = armGetSystemTick();
         svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         const uint64_t piece = 1ull << g_o2n_commit.shift;
@@ -5263,7 +5274,8 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
            the waits come faster than 5 ms apart. GPU_MAP_WAIT_EARLY waits'
            time drops the headroom, O2N_COMMIT_OOM_TRIES waits' time ends it. */
         const uint64_t t1 = armGetSystemTick();
-        const uint64_t early_ns = GPU_MAP_WAIT_EARLY * O2N_COMMIT_OOM_WAIT_NS;
+        const uint64_t early_ns =
+            o2n_gpu_map_early_ns(g_map_tight, GPU_MAP_WAIT_EARLY * O2N_COMMIT_OOM_WAIT_NS);
         const uint64_t limit_ns = O2N_COMMIT_OOM_TRIES * O2N_COMMIT_OOM_WAIT_NS;
         for (uint64_t el = 0; el < limit_ns && need && used + need + keep > total;
              el = armTicksToNs(armGetSystemTick() - t1)) {
@@ -5274,7 +5286,7 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
                 held += first_end - first_t0;
                 first_close(first_t0, first_end);
                 first_end = 0;
-                keep = el >= early_ns && keep_in > GPU_MAP_WAIT_KEEP ? GPU_MAP_WAIT_KEEP : keep_in;
+                keep = el >= early_ns && keep_in > floor ? floor : keep_in;
             }
             if (g_map_first && !first_end) {
                 const bool force = o2n_gpu_first_force(el, limit_ns);
@@ -5288,8 +5300,8 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
                     continue;
                 }
             }
-            if (el >= early_ns && keep > GPU_MAP_WAIT_KEEP) {
-                keep = GPU_MAP_WAIT_KEEP;
+            if (el >= early_ns && keep > floor) {
+                keep = floor;
                 continue;
             }
             if ((el >= early_ns || first_end) && used + keep + piece <= total && at < end) {
@@ -5432,9 +5444,10 @@ static uint32_t gpu_commit_map(NvnPoolHost *h, uint32_t slot, uint64_t addr, uin
     return rc;
 }
 
-void o2n_nvn_set_map_quick(bool on)
+void o2n_nvn_set_map_quick(bool on, bool tight)
 {
     g_map_quick = on;
+    g_map_tight = on && tight;
 }
 
 /* A run of a virtual pool's pages (nvn_vpool.c run_map): the game's render
@@ -33159,6 +33172,8 @@ typedef struct {
                                     g_fp_top (0 where unreadable) */
     uint64_t urg, urg_wait; /* totals at its present: urgent reclaim passes, and of
                                them those for a waiting thread or a failed map */
+    uint64_t oomw; /* total at its present: waits for memory after a failed map
+                      (g_o2n_commit.oom_waits: game threads' faults, GPU maps) */
     uint64_t acq_n, acq_ticks; /* totals at its present: the game's waits for a window
                                   texture (gpu_present_wait = game), CPU ticks */
     uint64_t pp_n, pp_ticks;   /* totals at its present: presents that waited for a
@@ -36631,10 +36646,16 @@ static void fp_read(uint64_t r)
         if (shown) {
             O2N_INFO("%s", tl);
         }
+        /* The waits of a fault whose map found no memory (up to 5 ms each,
+           commit_asm.s oom_wait) show in no other count: run 235's long
+           frames with a quiet service thread and few card reads had
+           thousands of them between two status lines. */
         O2N_INFO("frame pacing: frame %lu: %lu urgent memory passes started in it (%lu for a "
-                 "thread waiting for memory or a failed map)",
+                 "thread waiting for memory or a failed map); %lu waits for memory after a "
+                 "failed map (game threads' faults and GPU maps, up to %lu ms each)",
                  (unsigned long)r, (unsigned long)(b->urg - a->urg),
-                 (unsigned long)(b->urg_wait - a->urg_wait));
+                 (unsigned long)(b->urg_wait - a->urg_wait), (unsigned long)(b->oomw - a->oomw),
+                 (unsigned long)(O2N_COMMIT_OOM_WAIT_NS / 1000000ull));
         if (g_serialize) {
             O2N_INFO("frame pacing: frame %lu: gpu_serialize waited %lu ms in %lu waits for "
                      "queues work went to since their last wait, %lu ms in %lu waits for idle "
@@ -36857,6 +36878,7 @@ static void fp_present(uint32_t qslot)
     f->pcpu = __atomic_load_n(&g_o2n_gfx.present_cpu, __ATOMIC_RELAXED);
     f->urg = o2n_reclaim_urgent_passes();
     f->urg_wait = o2n_reclaim_waited_passes();
+    f->oomw = __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_RELAXED);
     for (uint32_t i = 0; i < FP_FRAME_TOP; i++) {
         u64 t = 0;
         f->topc[i] = g_fp_top[i].h && R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount,

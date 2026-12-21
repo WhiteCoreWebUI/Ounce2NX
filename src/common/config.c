@@ -1728,8 +1728,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->mem_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_map_quick") == 0) {
-            int on = lookup(val, k_onoff, 2);
-            gi->map_quick = on == 1;
+            static const char *const k_mq[] = {"off", "on", "tight"};
+            int on = lookup(val, k_mq, 3);
+            gi->map_quick = on >= 1;
+            gi->map_quick_tight = on == 2;
             if (on < 0 && !gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

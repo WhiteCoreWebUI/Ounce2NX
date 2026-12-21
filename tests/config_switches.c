@@ -177,6 +177,20 @@ int main(int argc, char **argv)
                    "shader_code_small = smaller\n"); /* line 2 */
     CHECK(gi->shader_code_small && gi->mem_bad_line == 2);
     free(gi);
+    /* gpu_map_quick: off by default; on, and tight (on with the 512 KiB floor). */
+    gi = load(dir, "title_id = 0x0123456789abcdef\n");
+    CHECK(!gi->map_quick && !gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = on\n");
+    CHECK(gi->map_quick && !gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = tight\n");
+    CHECK(gi->map_quick && gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = tight\n"
+                   "gpu_map_quick = tighter\n"); /* line 2 */
+    CHECK(!gi->map_quick && !gi->map_quick_tight && gi->mem_bad_line == 2);
+    free(gi);
     gi = load(dir, "log_write_ms = 0\n"
                    "log_sync_ms = 120000\n");
     CHECK(!gi->log_write_ms && gi->log_sync_ms == 120000 && !gi->log_bad_line);
