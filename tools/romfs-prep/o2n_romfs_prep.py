@@ -94,6 +94,10 @@ def _model_one(rel):
             # a model the deeper cut leaves alone may still take a one-level cut
             new, st = fl.drop_safe(plain, 1, _M["share"])
         if new is None:
+            # an earlier run's cut of it (other rules then) must not go into the image
+            old = os.path.join(_M["out"], rel)
+            if os.path.exists(old):
+                os.remove(old)
             return rel, len(raw), len(raw), len(plain), len(plain), st.get("dropped", 0), st.get("why", ""), None
         comp, _f, _g = db.zs_like(raw, new, db.LEVEL)
         write_file(os.path.join(_M["out"], rel), comp)
