@@ -29,6 +29,8 @@ static s64 g_cache_room;      /* capacity of cache storage */
 static bool g_cache_exists, g_cache_create_fail;
 static u64 g_emummc_type;
 static u32 g_cache_creates, g_cache_commits, g_cache_6706_left;
+/* Cache files open for writing: a commit with one is refused (2002-6457). */
+static int g_cache_wopen;
 static bool g_no_session, g_no_clone, g_cache_write_fail, g_cache_commit_fail;
 static uint8_t g_data[0x20000];
 static uint32_t g_writes, g_reads, g_deletes, g_makes, g_prio;
@@ -129,6 +131,9 @@ Result fsFsCommit(FsFileSystem *fs)
     if (g_cache_commit_fail) {
         return 0x346402u;
     }
+    if (g_cache_wopen) {
+        return 0x327202u; /* 2002-6457 WriteModeFileNotClosed, as the console */
+    }
     g_cache_commits++;
     return 0;
 }
@@ -141,9 +146,17 @@ FsFileSystem *fsdevGetDeviceFileSystem(const char *name)
 Result fsFsOpenFile(FsFileSystem *fs, const char *path, u32 mode, FsFile *out)
 {
     const bool is_cache = fs->s.object_id == 20;
-    CHECK(!strcmp(path, is_cache ? O2N_PACKCARD_CACHE_PATH : O2N_PACKCARD_PATH) && mode == 3);
-    out->s = (Service){fs->s.session, is_cache ? 24u : 4u};
-    return (is_cache ? g_cache_size : g_size) < 0 ? 0x202 : 0;
+    CHECK(!strcmp(path, is_cache ? O2N_PACKCARD_CACHE_PATH : O2N_PACKCARD_PATH) &&
+          (mode == 3 || (is_cache && mode == 1)));
+    /* cache: 24 the writes' handle, 25 the reads' (read-only) */
+    out->s = (Service){fs->s.session, is_cache ? (mode == 1 ? 25u : 24u) : 4u};
+    if ((is_cache ? g_cache_size : g_size) < 0) {
+        return 0x202;
+    }
+    if (is_cache && mode == 3) {
+        g_cache_wopen++;
+    }
+    return 0;
 }
 Result fsFsCreateFile(FsFileSystem *fs, const char *path, s64 size, u32 option)
 {
@@ -183,12 +196,14 @@ Result fsFsDeleteFile(FsFileSystem *fs, const char *path)
 }
 Result fsFileGetSize(FsFile *f, s64 *out)
 {
-    *out = f->s.object_id == 24 ? g_cache_size : g_size;
+    *out = f->s.object_id == 24 || f->s.object_id == 25 ? g_cache_size : g_size;
     return 0;
 }
 Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 {
+    CHECK(f->s.object_id != 25); /* the reads' handle is read-only */
     const bool is_cache = f->s.object_id == 24;
+    CHECK(!is_cache || g_cache_wopen == 1);
     const s64 fsz = is_cache ? g_cache_size : g_size;
     CHECK(!option && off >= 0 && off + (s64)size <= fsz &&
           (g_prio == FsPriority_Low || g_prio == FsPriority_Normal));
@@ -213,7 +228,10 @@ Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 }
 void fsFileClose(FsFile *f)
 {
-    (void)f;
+    if (f->s.object_id == 24) {
+        CHECK(g_cache_wopen > 0);
+        g_cache_wopen--;
+    }
 }
 void fsSetPriority(FsPriority p)
 {
@@ -390,14 +408,15 @@ int main(void)
     g_cache_creates = 0;
     g_cache_create_fail = false;
     g_emummc_type = 0; /* SysNAND */
-    g_want_object = 24;
+    g_want_object = 25; /* reads on the read-only handle */
     o2n_packcard_set_storage(O2N_PACKCARD_STORAGE_AUTO);
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && g_cache_creates == 1 && g_makes == 1);
     CHECK(strstr(g_said, "cache:/memory-pack.bin (eMMC)") && strstr(g_said, "removed stale SD"));
     CHECK(g_moves == 1 && g_moved_to && ((FsFileSystem *)g_moved_to)->s.object_id == 2);
     CHECK(g_size == -1); /* stale SD file deleted */
     /* Writes on cache storage do not pause for SD readers. */
-    CHECK(g_cache_commits == 1); /* initial commit right after file open */
+    CHECK(g_cache_commits == 2); /* initial + self-test, write handle closed for each */
+    CHECK(g_cache_wopen == 1);   /* and open again after them */
     o2n_packcard_set_piece(32);
     g_o2n_cardq.readers = 1;
     g_writes = g_sleeps = 0;
@@ -455,10 +474,12 @@ int main(void)
     g_cache_exists = true;
     g_cache_size = 512ll << 20;
     g_cache_write_fail = true;
+    g_cache_wopen = 0; /* a new run: the first cache run's writes' handle went with it */
     g_want_object = 4; /* read happens on SD after cache self-test write fails */
     o2n_packcard_set_storage(O2N_PACKCARD_STORAGE_CACHE);
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && strstr(g_said, "self-test failed") &&
           strstr(g_said, "sdmc:/switch/ounce2nx/memory-pack.bin"));
+    CHECK(g_cache_wopen == 0); /* the fallback closed the cache's handles */
     g_cache_write_fail = false;
     o2n_packcard_set_storage(O2N_PACKCARD_STORAGE_SD);
     g_want_object = 4;

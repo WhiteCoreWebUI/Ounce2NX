@@ -31,6 +31,12 @@ static uint64_t g_cache_dirty;
 static Service g_proxy, g_reader; /* two sessions of one domain: writes, reads */
 static FsFileSystem g_fs, g_sd_log_fs;
 static FsFile g_file;
+/* On cache storage: the reads' handle, read-only and open for the whole run.
+   A commit is refused while a file is open for writing (2002-6457,
+   WriteModeFileNotClosed), so g_file closes for each commit and opens again;
+   the reads, from any thread and the exception entry, never see that. */
+static FsFile g_rfile;
+static bool g_wfile_open;
 
 void o2n_packcard_set(uint32_t mib)
 {
@@ -219,6 +225,8 @@ static bool self_test(uint32_t *rc, uint32_t *write_us, uint32_t *read_us)
     return ok;
 }
 
+static Result cache_commit(const char *why);
+
 /* Tries to host the pack store file in this title's per-application cache
    storage (SysNAND eMMC). Returns true and sets *size_out on success; returns
    false cleanly (closing all opened handles) to fall back to the SD card. */
@@ -281,20 +289,40 @@ static bool try_start_cache(uint64_t *size_out)
         serviceClose(&g_proxy);
         return false;
     }
-    /* Commit initial file creation/open so the full 128 MiB journal is free. */
-    rc = fsFsCommit(&g_fs);
+    g_wfile_open = true;
+    /* The reads' own handle, read-only: it stays open over the commits. */
+    rc = fsFsOpenFile(&g_fs, O2N_PACKCARD_CACHE_PATH, FsOpenMode_Read, &g_rfile);
+    if (R_FAILED(rc)) {
+        O2N_ERR("memory pack card: cache:%s has no read-only handle beside the writes' (0x%x, "
+                "2%03u-%04u); falling back to SD card",
+                O2N_PACKCARD_CACHE_PATH, rc, R_MODULE(rc), R_DESCRIPTION(rc));
+        fsFileClose(&g_file);
+        g_wfile_open = false;
+        serviceClose(&g_fs.s);
+        serviceClose(&g_proxy);
+        return false;
+    }
+    g_cache_disabled = false;
+    g_cache_dirty = 0;
+    /* Commit the file's making so the whole journal is free. */
+    rc = cache_commit("initial");
     if (R_FAILED(rc)) {
         O2N_ERR("memory pack card: cache:%s initial commit failed (0x%x, 2%03u-%04u); "
                 "falling back to SD card",
                 O2N_PACKCARD_CACHE_PATH, rc, R_MODULE(rc), R_DESCRIPTION(rc));
-        fsFileClose(&g_file);
+        if (g_wfile_open) {
+            fsFileClose(&g_file);
+            g_wfile_open = false;
+        }
+        fsFileClose(&g_rfile);
+        g_cache_disabled = false;
         serviceClose(&g_fs.s);
         serviceClose(&g_proxy);
         return false;
     }
     const bool two = R_SUCCEEDED(serviceClone(&g_proxy, &g_reader));
-    g_o2n_packcard = (O2nRomfsHandle){.session = two ? g_reader.session : g_file.s.session,
-                                      .object = g_file.s.object_id};
+    g_o2n_packcard = (O2nRomfsHandle){.session = two ? g_reader.session : g_rfile.s.session,
+                                      .object = g_rfile.s.object_id};
     g_on_cache = true;
     g_cache_ready = false;
     g_cache_disabled = false;
@@ -304,14 +332,28 @@ static bool try_start_cache(uint64_t *size_out)
     uint32_t bad = 0, write_us = 0, read_us = 0;
     const unsigned long ms =
         (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
-    if (!self_test(&bad, &write_us, &read_us)) {
+    bool ok = self_test(&bad, &write_us, &read_us);
+    if (ok) {
+        /* One commit as in play (writes' handle closed and opened again),
+           before any chunk of the game trusts it. */
+        const Result crc = cache_commit("self-test");
+        if (R_FAILED(crc) || g_cache_disabled) {
+            bad = crc ? crc : 1;
+            ok = false;
+        }
+    }
+    if (!ok) {
         O2N_ERR("memory pack card: cache:%s self-test failed (0x%x); falling back to SD card",
                 O2N_PACKCARD_CACHE_PATH, bad);
         g_on_cache = false;
         g_cache_ready = false;
         g_cache_disabled = false;
         g_o2n_packcard = (O2nRomfsHandle){0};
-        fsFileClose(&g_file);
+        if (g_wfile_open) {
+            fsFileClose(&g_file);
+            g_wfile_open = false;
+        }
+        fsFileClose(&g_rfile);
         serviceClose(&g_fs.s);
         if (two) {
             serviceClose(&g_reader);
@@ -486,15 +528,34 @@ static Result cache_commit(const char *why)
     const uint64_t dirty_mib = g_cache_dirty >> 20;
     const u64 t0 = armGetSystemTick();
     __atomic_store_n(&g_o2n_packcard_committing, 1u, __ATOMIC_RELEASE);
+    /* The writes' handle closes for the commit (2002-6457 else) and opens
+       again; one that does not open again ends the card's writes for the run
+       (what is there stays readable through g_rfile). */
+    if (g_wfile_open) {
+        fsFileClose(&g_file);
+        g_wfile_open = false;
+    }
     Result rc = fsFsCommit(&g_fs);
+    Result orc = fsFsOpenFile(&g_fs, O2N_PACKCARD_CACHE_PATH, FsOpenMode_Read | FsOpenMode_Write,
+                              &g_file);
+    g_wfile_open = R_SUCCEEDED(orc);
     __atomic_store_n(&g_o2n_packcard_committing, 0u, __ATOMIC_RELEASE);
     const u64 dt = armGetSystemTick() - t0;
+    if (!g_wfile_open) {
+        g_cache_disabled = true;
+        O2N_ERR("memory pack card: cache:%s did not open again after a commit (0x%x, 2%03u-%04u); "
+                "no more cache writes this run",
+                O2N_PACKCARD_CACHE_PATH, orc, R_MODULE(orc), R_DESCRIPTION(orc));
+        if (R_SUCCEEDED(rc)) {
+            rc = orc;
+        }
+    }
     g_io.commits++;
     g_io.commit_ticks += dt;
     if (dt > g_io.commit_max_ticks) {
         g_io.commit_max_ticks = dt;
     }
-    if (why[0] != 'q') {
+    if (why[0] == 'f' || why[0] == 'r') { /* forced, retry-6706 */
         g_io.commit_forced++;
     }
     if (R_SUCCEEDED(rc)) {
@@ -577,6 +638,10 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
         if (g_on_cache && g_cache_ready &&
             g_cache_dirty + n >= ((uint64_t)O2N_PACKCARD_CACHE_COMMIT_HARD_MIB << 20)) {
             (void)cache_commit("forced");
+            if (g_cache_disabled) {
+                rc = 0x346402u;
+                break;
+            }
         }
         const u64 t0 = armGetSystemTick();
         if (!g_on_cache) {
@@ -584,7 +649,7 @@ uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
         }
         rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
         if (g_on_cache && g_cache_ready && R_FAILED(rc) && is_journal_full(rc)) {
-            if (R_SUCCEEDED(cache_commit("retry-6706"))) {
+            if (R_SUCCEEDED(cache_commit("retry-6706")) && !g_cache_disabled) {
                 rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
             }
         }
