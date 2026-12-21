@@ -44,7 +44,8 @@ typedef struct {
     uint32_t ref;    /* store unit + 1, or 0 */
     uint16_t len;    /* compressed bytes, or RAW; with no blob 0 or REJECTED */
     uint8_t backn;   /* times it came back */
-    uint8_t packn;   /* times it was packed (crash notes) */
+    uint8_t packn : 7; /* times it was packed (crash notes), up to 127 */
+    uint8_t hot : 1;   /* it came back hot last time (o2n_pack_hot_back) */
     uint32_t until;  /* not packed again before this (seconds) */
     uint32_t seen_s; /* since when seen holds (seconds), 0 never read */
     uint64_t seen;   /* the hash an earlier read found; of its bytes while it is packed */
@@ -96,6 +97,12 @@ static struct {
     uint64_t card_runs, card_run_pages, card_run_ticks, card_hits, card_unread, card_run_skipped,
         warm_packs, card_backs, card_young_backs, young_packed_s;
     uint64_t raws, raw_now, raw_later; /* chunks that do not compress, kept whole */
+    /* Restores by how long the chunk had been packed (o2n_pack_gap_bucket),
+       of them from the card, of the game's own memory, and the first return
+       of their chunk; hot ones (o2n_pack_hot_back); the times the hot guard
+       kept a burst from a chunk (a chunk counts at each pass). */
+    uint64_t gap[O2N_PACK_GAP_BUCKETS], gap_card[O2N_PACK_GAP_BUCKETS],
+        gap_own[O2N_PACK_GAP_BUCKETS], gap_first[O2N_PACK_GAP_BUCKETS], hot_backs, guard_held;
     uint32_t card_write_rc, card_read_rc;
 } g_st;
 
@@ -641,7 +648,7 @@ static uint64_t g_young_backs;
 
 /* A chunk that came back while bursts run, or just after: packed too early, it
    says little about the chunk. It is not given up for good for that, and not
-   packed again for BURST_BACK_S times as often as it came back. (Reads do not
+   packed again for O2N_PACK_BURST_BACK_S times as often as it came back. (Reads do not
    change a chunk, so one the game reads all the time looks cold to a burst:
    without the pause it would be packed and fetched five times in ten
    seconds, and then be left out for the rest of the run.) And a burst, the
@@ -649,9 +656,15 @@ static uint64_t g_young_backs;
    good too once that time has passed; never one that came back inside a
    preemption-free section (LEFT_ALONE). */
 #define LEFT_ALONE 255u
-#define BURST_BACK_S 6u
 #define BURST_AFTER_S 60u
 static uint32_t g_burst_s; /* when a burst last packed (seconds), 0 never */
+/* The hot guard (o2n/packpolicy.h): a burst leaves chunks that came back hot. */
+static bool g_hot_guard = true;
+
+void o2n_pack_set_hot_guard(bool on)
+{
+    g_hot_guard = on;
+}
 
 void o2n_pack_set_burst(bool on)
 {
@@ -682,9 +695,18 @@ bool o2n_pack_candidate(uint64_t chunk)
         return false;
     }
     const uint32_t t = now_s(), n = w.s->backn;
-    return (n < BACKOFF_GIVE_UP && t >= w.s->until) ||
-           (g_pack_burst && n != LEFT_ALONE && w.s->len != REJECTED &&
-            (int32_t)(t - w.s->back_s) >= (int32_t)(BURST_BACK_S * n));
+    if (n < BACKOFF_GIVE_UP && t >= w.s->until) {
+        return true;
+    }
+    if (!g_pack_burst || n == LEFT_ALONE || w.s->len == REJECTED) {
+        return false;
+    }
+    const uint32_t since = (int32_t)(t - w.s->back_s) > 0 ? t - w.s->back_s : 0;
+    if (o2n_pack_burst_takes(since, n, w.s->hot, g_hot_guard)) {
+        return true;
+    }
+    g_st.guard_held += g_hot_guard && o2n_pack_burst_takes(since, n, w.s->hot, false);
+    return false;
 }
 
 O2nPackWhy o2n_pack_why(uint64_t chunk)
@@ -980,7 +1002,7 @@ bool o2n_pack_commit(uint64_t chunk, uint64_t hash)
     }
     g_st.packed_now++;
     g_st.packs++;
-    s->packn = (uint8_t)(s->packn < 255 ? s->packn + 1 : 255);
+    s->packn = s->packn < 127 ? s->packn + 1 : 127;
     s->packed_s = now_s() | 1;
     g_st.raw += CHUNK;
     g_st.comp += blob_bytes(s);
@@ -1699,11 +1721,21 @@ static uint32_t restore_chunk(uint64_t chunk, bool fault, bool quiet, bool entry
     } else {
         g_st.ranges++;
     }
-    const bool young =
-        s->packed_s && (int32_t)(now_s() - s->packed_s) < (int32_t)O2N_PACK_YOUNG_S;
+    const uint32_t packed_for =
+        s->packed_s && (int32_t)(now_s() - s->packed_s) > 0 ? now_s() - s->packed_s : 0;
+    const bool young = s->packed_s && packed_for < O2N_PACK_YOUNG_S;
     if (young) {
         g_young_backs++;
-        g_st.young_packed_s += (int32_t)(now_s() - s->packed_s) > 0 ? now_s() - s->packed_s : 0;
+        g_st.young_packed_s += packed_for;
+    }
+    s->hot = s->packed_s && o2n_pack_hot_back(packed_for);
+    g_st.hot_backs += s->hot;
+    if (s->packed_s) {
+        const uint32_t b = o2n_pack_gap_bucket(packed_for);
+        g_st.gap[b]++;
+        g_st.gap_card[b] += card;
+        g_st.gap_own[b] += w.own;
+        g_st.gap_first[b] += !s->backn;
     }
     g_st.card_backs += card;
     g_st.card_young_backs += card && young;
@@ -2060,6 +2092,7 @@ static uint32_t discard_one(uint64_t chunk)
         w.s->len = 0;
         w.s->seen_s = 0;
         w.s->back_s = now_s() | 1;
+        w.s->hot = 0; /* the game let its bytes go: no sign of use */
         bit_clr(w.bits, w.idx);
         g_st.packed_now--;
         if (w.own) {
@@ -2151,6 +2184,18 @@ void o2n_pack_frame_totals(O2nPackFrameTotals *t)
     t->card_young_backs = __atomic_load_n(&g_st.card_young_backs, __ATOMIC_RELAXED);
     t->young_packed_s = __atomic_load_n(&g_st.young_packed_s, __ATOMIC_RELAXED);
     t->warm_packs = __atomic_load_n(&g_st.warm_packs, __ATOMIC_RELAXED);
+}
+
+void o2n_pack_gap_totals(O2nPackGapTotals *t)
+{
+    for (uint32_t i = 0; i < O2N_PACK_GAP_BUCKETS; i++) {
+        t->gap[i] = __atomic_load_n(&g_st.gap[i], __ATOMIC_RELAXED);
+        t->card[i] = __atomic_load_n(&g_st.gap_card[i], __ATOMIC_RELAXED);
+        t->own[i] = __atomic_load_n(&g_st.gap_own[i], __ATOMIC_RELAXED);
+        t->first[i] = __atomic_load_n(&g_st.gap_first[i], __ATOMIC_RELAXED);
+    }
+    t->hot_backs = __atomic_load_n(&g_st.hot_backs, __ATOMIC_RELAXED);
+    t->guard_held = __atomic_load_n(&g_st.guard_held, __ATOMIC_RELAXED);
 }
 
 void o2n_pack_card_stats(O2nPackCardStats *t)
