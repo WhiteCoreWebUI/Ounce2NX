@@ -31,9 +31,12 @@ class Skip(Exception):
     pass
 
 
-def drop(data, K=1):
+def drop(data, K=1, share=0):
     """K: how many of the most detailed levels go (each shape: as many as it can, at most K, at
-    least one level kept); levels 0..k-1 become copies of level k."""
+    least one level kept); levels 0..k-1 become copies of level k. share: the level that takes
+    their place keeps at least this many percent of level 0's indices (0: any). Many shapes end
+    in a stand-in level of one triangle or a few (hedges, the market's trees, spruce branches:
+    [6453, 3]) for when they are far away; made level 0, the shape is gone up close too."""
     d = bytearray(data)
     st = {"shapes": 0, "dropped": 0, "skipped": {}, "before": len(d), "after": len(d)}
 
@@ -69,6 +72,7 @@ def drop(data, K=1):
     # Every mesh and vertex buffer of the file (all must be found to lay the pool out again).
     fvtx_users = {}
     shapes = []
+    shape_model = {}  # shape -> its model's index
     vbufs = {}
     for mi in range(nmodels):
         m = m0 + mi * 0x78
@@ -96,6 +100,7 @@ def drop(data, K=1):
             v = Q(s + 0x10)
             fvtx_users[v] = fvtx_users.get(v, 0) + 1
             shapes.append(s)
+            shape_model[s] = mi
     meshes = []  # (mesh addr, fvtx)
     for s in shapes:
         ma, nm, v = Q(s + 0x18), d[s + 0x5B], Q(s + 0x10)
@@ -111,51 +116,70 @@ def drop(data, K=1):
         f = {0: "B", 1: "H", 2: "I"}[fmt]
         return struct.unpack_from("<%d%s" % (cnt, f), d, P + ioff)
 
-    # Levels 0..k-1 made the same as level k, shape by shape.
+    # Levels 0..k-1 made the same as level k, one k for a whole model: the game picks one level
+    # for all of a model's shapes (a shape with fewer levels draws its last), and a model's levels
+    # are made of different shapes (a tree's near trunk is level 0 of one shape and almost nothing
+    # in the others; its far trunk level 1 of another, which is almost nothing at level 0; a
+    # billboard the same). A k picked shape by shape mixes them: trunks gone, a billboard over the
+    # near tree. A model with a shape that cannot take its k is left as it is.
     lev0_idx = []  # index ranges of the levels made over
     st["levels"] = {}
+
+    def fit(s, k):
+        """None if shape s can have its levels 0..k-1 made level k, else why not."""
+        ma, nm, v = Q(s + 0x18), d[s + 0x5B], Q(s + 0x10)
+        if Q(s + 0x28) or Q(s + 0x30):
+            return "key shapes"
+        if fvtx_users[v] != 1:
+            return "shared vertex buffer"
+        fvs = [U32(ma + j * 0x38 + 0x30) for j in range(nm)]
+        subs = [U16(ma + j * 0x38 + 0x34) for j in range(nm)]
+        if fvs[0] != 0 or vbufs[v][4]:
+            return "first vertices"
+        for j in range(1, nm):
+            ij = indices(ma + j * 0x38)
+            if ij and max(ij) + fvs[j] >= vbufs[v][3]:
+                return "indices not relative to the first vertex"
+        fvk = min(fvs[k:])
+        if fvk == 0 or any(fvs[j] >= fvk for j in range(k)):
+            return "first vertices"
+        if any((lambda ij: ij and max(ij) + fvs[j] >= fvk)(indices(ma + j * 0x38)) for j in range(k)):
+            return "level 0 reaches past its vertices"
+        if any(subs[k] > subs[j] for j in range(k)):
+            return "level 1 has more submeshes"
+        return None
+
+    by_model = {}
     for s in shapes:
         st["shapes"] += 1
-        ma, nm, v = Q(s + 0x18), d[s + 0x5B], Q(s + 0x10)
-        if nm < 2:
+        by_model.setdefault(shape_model[s], []).append(s)
+    plan = []  # (shape, k)
+    for mi, ms in sorted(by_model.items()):
+        multi = [s for s in ms if d[s + 0x5B] >= 2]
+        if not multi:
             skip("one level")
             continue
-        if Q(s + 0x28) or Q(s + 0x30):
-            skip("key shapes")
-            continue
-        if fvtx_users[v] != 1:
-            skip("shared vertex buffer")
-            continue
-        fvs = [U32(ma + k * 0x38 + 0x30) for k in range(nm)]
-        subs = [U16(ma + k * 0x38 + 0x34) for k in range(nm)]
-        if fvs[0] != 0 or vbufs[v][4]:
-            skip("first vertices")
-            continue
-        ok = True
-        for k in range(1, nm):
-            ik = indices(ma + k * 0x38)
-            if ik and max(ik) + fvs[k] >= vbufs[v][3]:
-                ok = False
-        if not ok:
-            skip("indices not relative to the first vertex")
-            continue
+        top = max(d[s + 0x5B] for s in multi) - 1
         why = None
-        for kk in range(min(K, nm - 1), 0, -1):
-            fvk = min(fvs[kk:])
-            if fvk == 0 or any(fvs[j] >= fvk for j in range(kk)):
-                why = "first vertices"
-                continue
-            if any((lambda ij: ij and max(ij) + fvs[j] >= fvk)(indices(ma + j * 0x38)) for j in range(kk)):
-                why = "level 0 reaches past its vertices"
-                continue
-            if any(subs[kk] > subs[j] for j in range(kk)):
-                why = "level 1 has more submeshes"
-                continue
-            break
+        for kk in range(min(K, top), 0, -1):
+            ks = [(s, min(kk, d[s + 0x5B] - 1)) for s in multi]
+            if share:
+                c0 = sum(U32(Q(s + 0x18) + 0x2C) for s in multi)
+                ck = sum(U32(Q(s + 0x18) + k * 0x38 + 0x2C) for s, k in ks)
+                if ck * 100 < share * c0:
+                    why = "levels under %d%% of level 0" % share
+                    continue
+            why = next((w for w in (fit(s, k) for s, k in ks) if w), None)
+            if why is None:
+                plan += ks
+                break
         else:
             skip(why)
-            continue
-        k = kk
+
+    for s, k in plan:
+        ma, nm, v = Q(s + 0x18), d[s + 0x5B], Q(s + 0x10)
+        fvs = [U32(ma + j * 0x38 + 0x30) for j in range(nm)]
+        subs = [U16(ma + j * 0x38 + 0x34) for j in range(nm)]
         # Bounding boxes: per mesh [submeshes..., whole], 24 bytes each; k copies of level k's
         # right before its own (the levels made over had at least as many).
         bb = Q(s + 0x38)
@@ -283,9 +307,9 @@ def drop(data, K=1):
     return bytes(out), st
 
 
-def drop_safe(data, K=1):
+def drop_safe(data, K=1, share=0):
     try:
-        return drop(data, K)
+        return drop(data, K, share)
     except (KeyError, struct.error, IndexError, ValueError, StopIteration) as e:
         return None, {"why": "not understood: %s" % e, "before": len(data), "after": len(data)}
 
