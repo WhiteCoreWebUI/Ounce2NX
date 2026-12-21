@@ -208,6 +208,15 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_card_layout = sequential\n");
     CHECK(gi->memory_pack_card_layout == 1 && gi->memory_warp_bad_line == 1);
     free(gi);
+    gi = load(dir, "memory_pack_card = 512\n");
+    CHECK(gi->texture_size_give_back && !gi->texture_size_give_back_bad_line);
+    free(gi);
+    gi = load(dir, "texture_size_give_back = off\n");
+    CHECK(!gi->texture_size_give_back && !gi->texture_size_give_back_bad_line);
+    free(gi);
+    gi = load(dir, "texture_size_give_back = later\n");
+    CHECK(gi->texture_size_give_back && gi->texture_size_give_back_bad_line == 1);
+    free(gi);
     gi = load(dir, "memory_pack_card_warm = maybe\n");
     CHECK(gi->memory_pack_card_warm && gi->memory_warp_bad_line == 1);
     free(gi);

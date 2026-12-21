@@ -1342,6 +1342,12 @@ typedef struct {
        texture_size_bad_line; the boot refuses. */
     uint32_t texture_size;
     uint32_t texture_size_bad_line;
+    /* o2n-local: texture_size_give_back = on | off (on): whether the memory of
+       the levels texture_size leaves out is given back. off keeps it (for a
+       test: textures the game places over those levels keep their data). An
+       invalid line sets texture_size_give_back_bad_line; the boot refuses. */
+    bool texture_size_give_back;
+    uint32_t texture_size_give_back_bad_line;
     /* ram_compression = on | off: the RAM compression setting's default for
        this game (off without the line; an invalid one counts as off and
        sets mem_bad_line). */

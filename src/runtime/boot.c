@@ -2230,6 +2230,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: nvn_discard_pool must be a pool slot, 1 to 7",
              O2N_GAME_INFO_NAME, gi->nvn_discard_bad_line);
     }
+    if (gi->texture_size_give_back_bad_line) {
+        FAIL("%s line %u: texture_size_give_back must be on or off", O2N_GAME_INFO_NAME,
+             gi->texture_size_give_back_bad_line);
+    }
     if (gi->texture_size_bad_line) {
         FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128",
              O2N_GAME_INFO_NAME, gi->texture_size_bad_line);
@@ -3856,10 +3860,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     o2n_nvn_set_max_anisotropy(aniso);
     o2n_nvn_set_texture_size(cfg->texture_size);
+    o2n_nvn_set_cut_give_back(gi->texture_size_give_back);
     if (cfg->texture_size) {
         O2N_INFO("settings: textures with mip levels are drawn at most %u pixels on a side "
-                 "(texture_size); the memory of their larger levels is given back",
-                 cfg->texture_size);
+                 "(texture_size); the memory of their larger levels is %s "
+                 "(texture_size_give_back %s)",
+                 cfg->texture_size, gi->texture_size_give_back ? "given back" : "kept",
+                 gi->texture_size_give_back ? "on" : "off");
     }
     if (aniso) {
         O2N_INFO("%s: samplers get at most %ux anisotropic filtering (gpu_max_anisotropy%s%s)",

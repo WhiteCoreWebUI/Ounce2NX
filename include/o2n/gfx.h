@@ -592,6 +592,8 @@ void o2n_nvn_channel_brief(char *out, size_t n);
 /* texture_size (o2n/config.h O2nConfig): the longest texture side drawn, 0
    for full detail. Boot, before the game runs. */
 void o2n_nvn_set_texture_size(uint32_t size);
+/* o2n-local: texture_size_give_back (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_cut_give_back(bool on);
 /* gpu_max_anisotropy (o2n/config.h): 0 for the game's own. Boot. */
 void o2n_nvn_set_max_anisotropy(uint32_t max);
 

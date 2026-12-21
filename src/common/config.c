@@ -1489,6 +1489,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->memory_pack_card_layout = 1; /* O2N_PACK_LAYOUT_LOG (o2n/pack.h) */
     gi->memory_pack_card_read = 0;   /* O2N_PACK_READ_BLOB */
     gi->memory_pack_card_warm = true;
+    gi->texture_size_give_back = true;
     gi->log_write_ms = O2N_LOG_WRITE_MS;
     gi->log_sync_ms = O2N_LOG_SYNC_MS;
     gi->shader_code_ahead = 2; /* O2N_CODE_AHEAD_ON (o2n/codeblk.h) */
@@ -2287,6 +2288,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                     (uint32_t)i2;
             } else if (!gi->memory_warp_bad_line) {
                 gi->memory_warp_bad_line = lineno;
+            }
+        } else if (strcmp(key, "texture_size_give_back") == 0) {
+            const int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->texture_size_give_back = on == 1;
+            } else if (!gi->texture_size_give_back_bad_line) {
+                gi->texture_size_give_back_bad_line = lineno;
             }
         } else if (strcmp(key, "memory_pack_card_warm") == 0) {
             const int on = lookup(val, k_onoff, 2);

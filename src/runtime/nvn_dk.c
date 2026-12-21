@@ -8284,6 +8284,14 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead,
 }
 #endif
 
+/* o2n-local: texture_size_give_back off keeps what the left-out levels hold. */
+static bool g_cut_give_back = true;
+
+void o2n_nvn_set_cut_give_back(bool on)
+{
+    g_cut_give_back = on;
+}
+
 /* A texture with levels left out has its image: what they held goes. */
 static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uint64_t lead)
 {
@@ -8292,6 +8300,9 @@ static void tex_cut_done(const NvnTexHost *h, NvnPoolHost *ph, uint64_t off, uin
     }
     __atomic_add_fetch(&g_cut_tex, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_cut_bytes, lead, __ATOMIC_RELAXED);
+    if (!g_cut_give_back) {
+        return;
+    }
 #if O2N_CUT_DELAY
     cut_drop(h->pool, ph, off, lead, h);
 #else
