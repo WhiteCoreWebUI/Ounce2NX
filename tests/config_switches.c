@@ -52,6 +52,8 @@ int main(int argc, char **argv)
     CHECK(!gi->data_invalidate && !gi->data_invalidate_bad_line);
     CHECK(!gi->mesh_batch && !gi->mesh_batch_ntasks && !gi->mesh_batch_bad_line);
     CHECK(!gi->mesh_batch_ind && !gi->mesh_batch_ind_bad_line);
+    CHECK(!gi->mesh_cond_ind && !gi->mesh_cond_ind_bad_line);
+    CHECK(!gi->mesh_empty && !gi->mesh_empty_bad_line);
     CHECK(!gi->mesh_hidden && !gi->mesh_hidden_n && !gi->mesh_hidden_bad_line);
     CHECK(!gi->tex_bind && !gi->tex_bind_bad_line);
     CHECK(!gi->mesh_light && !gi->mesh_light_bad_line);
@@ -73,6 +75,9 @@ int main(int argc, char **argv)
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
     CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
+    CHECK(gi->memory_pack_card_piece_kib == 512 && gi->shader_code_ahead == 2 &&
+          gi->shader_code_small && !gi->queue_scratch_kib && !gi->mem_bad_line);
+    CHECK(gi->log_write_ms == 2000 && gi->log_sync_ms == 5000 && !gi->log_bad_line);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
     free(gi);
 
@@ -144,6 +149,80 @@ int main(int argc, char **argv)
                    "memory_pack_card_below = 95\n"); /* line 2 */
     CHECK(!gi->memory_pack_card_below_mib && gi->memory_warp_bad_line == 2);
     free(gi);
+    gi = load(dir, "shader_code_ahead = off\n");
+    CHECK(!gi->shader_code_ahead && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "shader_code_ahead = on\n"
+                   "shader_code_ahead = maybe\n"); /* line 2 */
+    CHECK(gi->shader_code_ahead == 2 && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_queue_scratch_kib = 8\n");
+    CHECK(gi->queue_scratch_kib == 8 && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_queue_scratch_kib = 128\n"
+                   "gpu_queue_scratch_kib = 4\n"); /* line 2: below 8 */
+    CHECK(gi->queue_scratch_kib == 128 && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_queue_scratch_kib = 0\n"
+                   "gpu_queue_scratch_kib = 129\n"); /* line 2 */
+    CHECK(!gi->queue_scratch_kib && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "shader_code_ahead = half\n");
+    CHECK(gi->shader_code_ahead == 1 && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "shader_code_small = off\n");
+    CHECK(!gi->shader_code_small && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "shader_code_small = on\n"
+                   "shader_code_small = smaller\n"); /* line 2 */
+    CHECK(gi->shader_code_small && gi->mem_bad_line == 2);
+    free(gi);
+    gi = load(dir, "log_write_ms = 0\n"
+                   "log_sync_ms = 120000\n");
+    CHECK(!gi->log_write_ms && gi->log_sync_ms == 120000 && !gi->log_bad_line);
+    free(gi);
+    gi = load(dir, "log_write_ms = 30000\n"
+                   "log_sync_ms = 0\n"
+                   "log_write_ms = 30001\n" /* line 3: over the limit */
+                   "log_sync_ms = soon\n");
+    CHECK(gi->log_write_ms == 30000 && !gi->log_sync_ms && gi->log_bad_line == 3);
+    free(gi);
+    gi = load(dir, "memory_pack_card = 512\n");
+    CHECK(gi->memory_pack_card_layout == 1 && !gi->memory_pack_card_read &&
+          !gi->memory_pack_card_readahead && gi->memory_pack_card_warm);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = scatter\n"
+                   "memory_pack_card_read = page\n"
+                   "memory_pack_card_warm = off\n"
+                   "memory_pack_card_readahead = 15\n");
+    CHECK(!gi->memory_pack_card_layout && gi->memory_pack_card_read == 1 &&
+          gi->memory_pack_card_readahead == 15 && !gi->memory_pack_card_warm &&
+          !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = log\n"
+                   "memory_pack_card_readahead = 16\n" /* line 2: too many */
+                   "memory_pack_card_read = all\n");
+    CHECK(gi->memory_pack_card_layout == 1 && !gi->memory_pack_card_readahead &&
+          !gi->memory_pack_card_read && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack_card_layout = sequential\n");
+    CHECK(gi->memory_pack_card_layout == 1 && gi->memory_warp_bad_line == 1);
+    free(gi);
+    gi = load(dir, "memory_pack_card_warm = maybe\n");
+    CHECK(gi->memory_pack_card_warm && gi->memory_warp_bad_line == 1);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 0\n");
+    CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 2048\n"
+                   "memory_pack_card_piece_kib = 64\n");
+    CHECK(gi->memory_pack_card_piece_kib == 64 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_card_piece_kib = 256\n"
+                   "memory_pack_card_piece_kib = 100\n"     /* line 2: not a step of 64 */
+                   "memory_pack_card_piece_kib = 4096\n");
+    CHECK(gi->memory_pack_card_piece_kib == 256 && gi->memory_warp_bad_line == 2);
+    free(gi);
     {
         /* o2n/cardwhen.h */
         const uint64_t M = 1ull << 20;
@@ -170,6 +249,12 @@ int main(int argc, char **argv)
     }
     gi = load(dir, "memory_pack_burst = yes\n"); /* line 1 */
     CHECK(!gi->memory_pack_burst && gi->memory_warp_bad_line == 1);
+    free(gi);
+    gi = load(dir, "memory_pack_burst = urgent\n");
+    CHECK(gi->memory_pack_burst == 2 && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_burst = auto\n");
+    CHECK(gi->memory_pack_burst == 3 && !gi->memory_warp_bad_line);
     free(gi);
 
     gi = load(dir, "gpu_compute_wait = on\n");
@@ -249,6 +334,14 @@ int main(int argc, char **argv)
                    "gpu_cond_wait = wait\n"); /* line 2 */
     CHECK(gi->cond_wait == 1 && gi->cond_wait_bad_line == 2);
     free(gi);
+    gi = load(dir, "gpu_mesh_cond_ind = on\n"
+                   "gpu_mesh_cond_ind = sometimes\n"); /* line 2 */
+    CHECK(gi->mesh_cond_ind == O2N_MESH_BATCH_ON && gi->mesh_cond_ind_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_mesh_empty_skip = alternate\n"
+                   "gpu_mesh_empty_skip = never\n"); /* line 2 */
+    CHECK(gi->mesh_empty == O2N_MESH_BATCH_ALTERNATE && gi->mesh_empty_bad_line == 2);
+    free(gi);
 
     gi = load(dir, "title_id = 0x0123456789abcdef\n"
                    "gpu_trails = off\n"
@@ -265,6 +358,8 @@ int main(int argc, char **argv)
                    "gpu_data_invalidate = alternate\n"
                    "gpu_mesh_batch = alternate\n"
                    "gpu_mesh_batch_ind = on\n"
+                   "gpu_mesh_cond_ind = alternate\n"
+                   "gpu_mesh_empty_skip = on\n"
                    "gpu_mesh_batch_tasks = 1425c3bb047acd0b a5288d0a6c4971fd\n"
                    "gpu_mesh_batch_tasks = EFAA4FA6A80BA719\n"
                    "tex_bind_convert = on\n"
@@ -288,6 +383,8 @@ int main(int argc, char **argv)
     CHECK(gi->data_invalidate == O2N_DATA_INVALIDATE_ALTERNATE && !gi->data_invalidate_bad_line);
     CHECK(gi->mesh_batch == O2N_MESH_BATCH_ALTERNATE && !gi->mesh_batch_bad_line);
     CHECK(gi->mesh_batch_ind == O2N_MESH_BATCH_ON && !gi->mesh_batch_ind_bad_line);
+    CHECK(gi->mesh_cond_ind == O2N_MESH_BATCH_ALTERNATE && !gi->mesh_cond_ind_bad_line);
+    CHECK(gi->mesh_empty == O2N_MESH_BATCH_ON && !gi->mesh_empty_bad_line);
     CHECK(gi->mesh_hidden == O2N_MESH_HIDDEN_ON && !gi->mesh_hidden_bad_line);
     CHECK(gi->tex_bind && !gi->tex_bind_bad_line);
     CHECK(gi->mesh_light == O2N_MESH_LIGHT_ALTERNATE && !gi->mesh_light_bad_line);

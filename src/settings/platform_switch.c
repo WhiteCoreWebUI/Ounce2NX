@@ -94,3 +94,22 @@ uint32_t o2n_ui_icon_cache_clear(void)
     nsExit();
     return rc;
 }
+
+bool o2n_ui_console_language(char *out, size_t outsz)
+{
+    if (outsz) {
+        out[0] = 0;
+    }
+    if (outsz < 9 || R_FAILED(setInitialize())) {
+        return false;
+    }
+    u64 code = 0;
+    Result rc = setGetSystemLanguage(&code);
+    setExit();
+    if (R_FAILED(rc)) {
+        return false;
+    }
+    memcpy(out, &code, 8);
+    out[8] = 0;
+    return out[0] != 0;
+}

@@ -1,15 +1,26 @@
 /* The pack store's file on the SD card: see o2n/packcard.h. Everything here
-   runs on the boot thread or the supervisor (packcard_io.c has the read). */
+   runs on the boot thread or the supervisor (packcard_io.c has the read). The
+   store's writes go in pieces, with room for the card's reads between them
+   (o2n/cardq.h). */
 #include <switch.h>
 
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/boot.h"
+#include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/packcard.h"
 #include "o2n/romfs_io.h"
 
 #define LEAST_MIB 64u
+
+/* Pages that lie one after the other in the file but not in the store
+   (memory_pack_card_layout = log) are copied here and go in one fsFileWrite:
+   EVT219's writes of 64 to 110 KiB took some 17 ms each. Made at the start, a
+   piece's size at most. */
+#define GATHER_BYTES (512u << 10)
+static uint8_t *g_gather;
 
 extern O2nRomfsHandle g_o2n_packcard; /* packcard_io.c */
 
@@ -174,20 +185,145 @@ uint64_t o2n_packcard_start(void)
              "pages are written there while the game plays and unmapped when memory is short",
              path, mib, made ? "made" : "opened", ms,
              !own ? "the runtime's" : two ? "its own, one more for reads" : "its own");
+    if (!g_gather) {
+        g_gather = aligned_alloc(0x1000, GATHER_BYTES); /* none: a piece an entry */
+    }
+    /* The log's writes go on the store's write session too: the supervisor
+       writes both, and neither then holds a session the shader pack's or the
+       RomFS's reads wait for. */
+    if (own) {
+        (void)o2n_logfile_move(&g_fs);
+    }
     return (uint64_t)mib << 20;
 }
 
-static bool g_hurry;
+static bool g_hurry, g_urgent;
+static uint32_t g_piece = O2N_CARDQ_PIECE_KIB << 10;
 
 void o2n_packcard_hurry(bool on)
 {
     g_hurry = on;
 }
 
-uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size)
+void o2n_packcard_urgent(bool on)
 {
+    g_urgent = on;
+}
+
+void o2n_packcard_set_piece(uint32_t kib)
+{
+    g_piece = kib << 10;
+}
+
+uint32_t o2n_packcard_piece(void)
+{
+    return g_piece;
+}
+
+/* Before a piece after the first: waits while reads of the card are in flight,
+   within o2n/cardq.h's limits. The ns it waited. */
+static uint64_t make_room(uint64_t run_ns)
+{
+    O2nCardQ *q = &g_o2n_cardq;
+    const u64 t0 = armGetSystemTick();
+    uint64_t waited = 0, step;
+    uint32_t readers;
+    bool paused = false;
+    while ((step = o2n_cardq_pause(readers = __atomic_load_n(&q->readers, __ATOMIC_ACQUIRE),
+                                   g_urgent, waited, run_ns + waited))) {
+        svcSleepThread((s64)step);
+        paused = true;
+        waited = armTicksToNs(armGetSystemTick() - t0);
+    }
+    if (paused) {
+        __atomic_add_fetch(&q->pauses, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->pause_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->pause_cut, readers != 0, __ATOMIC_RELAXED);
+    }
+    return waited;
+}
+
+/* The store's writes so far, by fsFileWrite (supervisor only). */
+static O2nPackcardIoStats g_io;
+static uint64_t g_io_end = ~0ull; /* where the last one ended */
+
+void o2n_packcard_io_stats(O2nPackcardIoStats *t)
+{
+    *t = g_io;
+}
+
+static void count_io(uint64_t at, uint32_t n, u64 ticks)
+{
+    g_io.ios++;
+    g_io.bytes += n;
+    g_io.ticks += ticks;
+    g_io.max_ticks = ticks > g_io.max_ticks ? ticks : g_io.max_ticks;
+    if (at == g_io_end) {
+        g_io.seq_ios++;
+        g_io.seq_bytes += n;
+    }
+    g_io.small += n < (128u << 10);
+    g_io.mid += n >= (128u << 10) && n < (512u << 10);
+    g_io.big += n >= (512u << 10);
+    g_io_end = at + n;
+}
+
+uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t nv)
+{
+    O2nCardQ *q = &g_o2n_cardq;
     fsSetPriority(g_hurry ? FsPriority_Normal : FsPriority_Low);
-    Result rc = fsFileWrite(&g_file, (s64)off, from, size, FsWriteOption_None);
+    Result rc = 0;
+    uint64_t run_ns = 0;
+    bool first = true;
+    uint32_t k = 0, done = 0; /* the next byte: entry k, done bytes in */
+    while (k < nv && R_SUCCEEDED(rc)) {
+        if (!first) {
+            run_ns += make_room(run_ns);
+        }
+        first = false;
+        const uint64_t at = v[k].off + done;
+        uint32_t n = o2n_cardq_piece(v[k].size - done, g_piece);
+        const u8 *from = (const u8 *)v[k].from + done;
+        const uint32_t room = g_piece && g_piece < GATHER_BYTES ? g_piece : GATHER_BYTES;
+        if (g_gather && n < room && n == v[k].size - done && k + 1 < nv &&
+            v[k + 1].off == at + n) {
+            /* Entries that go on in the file: one piece of the gather buffer. */
+            uint32_t fill = 0;
+            while (k < nv && fill < room && v[k].off + done == at + fill) {
+                const uint32_t m = v[k].size - done < room - fill ? v[k].size - done : room - fill;
+                memcpy(g_gather + fill, (const u8 *)v[k].from + done, m);
+                fill += m;
+                done += m;
+                if (done == v[k].size) {
+                    k++;
+                    done = 0;
+                }
+            }
+            n = fill;
+            from = g_gather;
+        } else {
+            done += n;
+            if (done == v[k].size) {
+                k++;
+                done = 0;
+            }
+        }
+        const u64 t0 = armGetSystemTick();
+        __atomic_store_n(&q->writing, 1u, __ATOMIC_RELEASE);
+        rc = fsFileWrite(&g_file, (s64)at, from, n, FsWriteOption_None);
+        const u64 t1 = armGetSystemTick();
+        __atomic_store_n(&q->store_end, t1, __ATOMIC_RELAXED);
+        __atomic_store_n(&q->writing, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&q->pieces, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&q->piece_ticks, t1 - t0, __ATOMIC_RELAXED);
+        count_io(at, n, t1 - t0);
+    }
     fsSetPriority(FsPriority_Normal);
     return rc;
+}
+
+uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size)
+{
+    const O2nPackcardIo v = {off, from, size};
+    return o2n_packcard_writev(&v, 1);
 }

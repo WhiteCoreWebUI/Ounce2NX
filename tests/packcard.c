@@ -7,6 +7,7 @@
 #include <switch.h>
 #include <time.h>
 
+#include "o2n/cardq.h"
 #include "o2n/log.h"
 #include "o2n/packcard.h"
 #include "o2n/romfs_io.h"
@@ -27,6 +28,8 @@ static bool g_no_session, g_no_clone;
 static uint8_t g_data[0x20000];
 static uint32_t g_writes, g_reads, g_deletes, g_makes, g_prio;
 static char g_said[4096];
+static uint32_t g_sleeps, g_write_at_fail; /* g_write_at_fail: the write that fails, 0: none */
+static uint64_t g_write_off[64], g_write_size[64];
 
 void o2n_log(int level, const char *fmt, ...)
 {
@@ -111,8 +114,13 @@ Result fsFileWrite(FsFile *f, s64 off, const void *buf, u64 size, u32 option)
 {
     (void)f;
     CHECK(!option && off >= 0 && off + (s64)size <= g_size && g_prio == FsPriority_Low);
+    CHECK(g_o2n_cardq.writing == 1);
+    if (g_writes < 64) {
+        g_write_off[g_writes] = (uint64_t)off;
+        g_write_size[g_writes] = size;
+    }
     g_writes++;
-    if (g_how == WRITE_FAILS) {
+    if (g_how == WRITE_FAILS || g_writes == g_write_at_fail) {
         return 0x1234;
     }
     if (g_how != STALE) {
@@ -129,6 +137,12 @@ void fsSetPriority(FsPriority p)
 {
     g_prio = p;
 }
+void svcSleepThread(s64 ns)
+{
+    g_sleeps++;
+    struct timespec ts = {0, (long)ns};
+    nanosleep(&ts, NULL);
+}
 u64 armGetSystemTick(void)
 {
     struct timespec ts;
@@ -138,6 +152,16 @@ u64 armGetSystemTick(void)
 u64 armTicksToNs(u64 t)
 {
     return t * 625 / 12;
+}
+
+/* The log moves to the store's own session (src/runtime/logfile.c). */
+static int g_moves;
+static void *g_moved_to;
+bool o2n_logfile_move(void *fs)
+{
+    g_moves++;
+    g_moved_to = fs;
+    return true;
 }
 
 static uint32_t g_want_session;
@@ -165,6 +189,7 @@ static uint64_t start(int how, uint32_t mib, uint32_t session)
     g_how = how;
     g_writes = g_reads = g_deletes = g_makes = 0;
     g_said[0] = 0;
+    g_moves = 0;
     g_want_session = session;
     o2n_packcard_set(mib);
     const uint64_t n = o2n_packcard_start();
@@ -177,6 +202,7 @@ int main(void)
     g_room = 4096ll << 20;
     CHECK(start(GOOD, 0, 0) == 0 && !g_said[0] && !g_deletes); /* off: says and does nothing */
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && g_makes == 1 && g_writes == 1 && g_reads == 5);
+    CHECK(g_moves == 1 && g_moved_to && g_moved_to != &g_sdmc); /* its own session */
     CHECK(strstr(g_said, "came back right") && strstr(g_said, "made in"));
     CHECK(start(GOOD, 512, 9) == 512ull << 20 && !g_makes && strstr(g_said, "opened in"));
     CHECK(start(GOOD, 256, 9) == 256ull << 20 && g_makes == 1 && g_deletes == 1);
@@ -190,6 +216,7 @@ int main(void)
     CHECK(start(GOOD, 512, 5) == 512ull << 20);
     g_no_session = true;
     CHECK(start(GOOD, 512, 7) == 512ull << 20 && strstr(g_said, "the runtime's"));
+    CHECK(!g_moves); /* the log stays where it is */
     g_room = 200ll << 20;
     CHECK(start(GOOD, 1024, 7) == 128ull << 20);
     g_room = 10ll << 20;
@@ -197,6 +224,77 @@ int main(void)
     g_room = 4096ll << 20;
     CHECK(start(GOOD, 64, 7) == 64ull << 20);
     CHECK(start(GOOD, 0, 7) == 0 && g_deletes == 1 && strstr(g_said, "deleted"));
+    /* A store write in pieces (o2n/cardq.h): offsets and bytes in order, no
+       pause without readers, pauses within the limits with them, none when
+       urgent, and the first failed piece ends the write. */
+    CHECK(start(GOOD, 64, 7) == 64ull << 20);
+    static uint8_t run[0x20000];
+    for (uint32_t i = 0; i < sizeof(run); i++) {
+        run[i] = (uint8_t)(i * 7 + 3);
+    }
+    CHECK(o2n_packcard_piece() == O2N_CARDQ_PIECE_KIB << 10);
+    o2n_packcard_set_piece(32);
+    g_writes = g_sleeps = 0;
+    memset(&g_o2n_cardq, 0, sizeof(g_o2n_cardq));
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && !g_sleeps);
+    for (uint32_t i = 0; i < 4; i++) {
+        CHECK(g_write_off[i] == i * 0x8000u && g_write_size[i] == 0x8000u);
+    }
+    CHECK(!memcmp(g_data, run, sizeof(run)) && g_prio == FsPriority_Normal);
+    CHECK(g_o2n_cardq.pieces == 4 && !g_o2n_cardq.pauses && !g_o2n_cardq.writing);
+    CHECK(g_o2n_cardq.store_end && g_o2n_cardq.store_end <= armGetSystemTick());
+    g_o2n_cardq.readers = 1; /* a read that does not end */
+    g_writes = g_sleeps = 0;
+    const u64 t0 = armGetSystemTick();
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4);
+    const u64 ms = armTicksToNs(armGetSystemTick() - t0) / 1000000u;
+    CHECK(g_o2n_cardq.pauses == 3 && g_o2n_cardq.pause_cut == 3 && g_sleeps >= 3);
+    CHECK(ms >= O2N_CARDQ_RUN_PAUSE_NS / 1000000u && ms < 1000);
+    o2n_packcard_urgent(true);
+    g_writes = g_sleeps = 0;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && !g_sleeps);
+    o2n_packcard_urgent(false);
+    g_o2n_cardq.readers = 0;
+    g_writes = 0;
+    g_write_at_fail = 2;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0x1234 && g_writes == 2);
+    g_write_at_fail = 0;
+    o2n_packcard_set_piece(0); /* off: one write */
+    g_writes = 0;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 1);
+    /* Several writes as one (memory_pack_card_layout = log): entries that go on
+       in the file go in one piece of the gather buffer, whatever memory they
+       come from; a jump starts a new piece. */
+    static uint8_t page[4][0x8000];
+    for (uint32_t k = 0; k < 4; k++) {
+        memset(page[k], 0x40 + (int)k, sizeof(page[k]));
+    }
+    const O2nPackcardIo v[4] = {{0x0, page[2], 0x8000},
+                                {0x8000, page[0], 0x8000},
+                                {0x10000, page[3], 0x4000},
+                                {0x18000, page[1], 0x4000}};
+    O2nPackcardIoStats io0, io1;
+    o2n_packcard_io_stats(&io0);
+    o2n_packcard_set_piece(128);
+    g_writes = 0;
+    memset(g_data, 0, sizeof(g_data));
+    CHECK(o2n_packcard_writev(v, 4) == 0 && g_writes == 2);
+    CHECK(g_write_off[0] == 0 && g_write_size[0] == 0x14000 && g_write_off[1] == 0x18000 &&
+          g_write_size[1] == 0x4000);
+    for (uint32_t k = 0; k < 4; k++) {
+        CHECK(!memcmp(g_data + v[k].off, v[k].from, v[k].size));
+    }
+    CHECK(g_data[0x14000] == 0); /* nothing between */
+    o2n_packcard_io_stats(&io1);
+    CHECK(io1.ios == io0.ios + 2 && io1.bytes == io0.bytes + 0x18000 && io1.small == io0.small + 2);
+    /* With pieces off too; then a write where the one before ended counts so. */
+    o2n_packcard_set_piece(0);
+    g_writes = 0;
+    CHECK(o2n_packcard_writev(v, 4) == 0 && g_writes == 2 && g_write_size[0] == 0x14000);
+    const O2nPackcardIo next = {0x1c000, page[0], 0x4000};
+    CHECK(o2n_packcard_writev(&next, 1) == 0 && g_writes == 3);
+    o2n_packcard_io_stats(&io0);
+    CHECK(io0.seq_ios == io1.seq_ios + 1 && io0.seq_bytes == io1.seq_bytes + 0x4000);
     printf("packcard: ok\n");
     return 0;
 }

@@ -2672,6 +2672,402 @@ shader prefetch had read 3244 shaders ahead and dropped 2666 of them unused: it 
 
 **Result.** Not tested yet.
 
+### EVT206 (12-19)
+
+**Before.** EVT205 (fork main a08416e: upstream v0.1.6.1, WhiteCoreWebUI's earlier fixes, the
+Volumetric fog, Tree leaves, 30 FPS logic and Texture memory rows) stopped at boot when the card
+had only the RomFS image (`romfs.o2n-image`, no `romfs` folder), and drew no plants when the card's
+shader packs were a third-party package's, which lacks this fork's mesh shaders. The first is fixed
+in the runtime (da565fd); the second needs this fork's `shaders.fix.pack`.
+
+**Change.** WhiteCoreWebUI's fork PRs #15 to #20, each tested on a Switch 1 by him:
+
+- #15: render targets with an empty colour slot in the middle keep their later slots (Hi-Z max
+  depth pass; the fog's square cutouts in Kokiri go away).
+- #16: on a scene load that drains the memory reserve, GPU blocks wait for memory to be reclaimed
+  instead of failing (deko3d 0x767).
+- #18: the memory packer's slots for the game's own memory come in 32 KiB pieces, so they still fit
+  in a fragmented runtime heap late in a session.
+- #19: texture mip levels cut by `texture_size` give back their 4 KiB pages too.
+- #17 and #20 are shader build options (`--fast`/`--flat-raw` for vertex, pixel and compute
+  shaders; one light probe instead of eight in 772 vertex shaders). They take effect only in a
+  rebuilt `shaders.fix.pack`.
+
+**Result.** Not tested yet.
+
+### EVT207 (12-19)
+
+**Before.** EVT206 on battery with `texture_size = full` ran much better, but many textures were
+still wrong. Its log: 8121 Switch 2 tiled CPU textures noted, 4095 waiting and 3126 pushed out of
+the runtime's list of 4096 (`dropped (list full)`); at `texture_size = 512`, 1105 pushed out; at
+128 (EVT203), none. A texture pushed out is not converted when the game writes it again.
+
+**Change.** The list holds 16384 textures (`RAW_MAX` in nvn.c; 2 MiB of runtime memory).
+
+**Result.** Not tested yet.
+
+### Resolution floor and Fog density rows (12-19, no run yet)
+
+**Before.** The runtime's scene size lines of EVT206 and EVT207 (handheld, on battery) gave
+427x240 in nearly every frame, 720x405 in a few at the start: the game's dynamic resolution sat at
+its floor. The runtime's own render size and dynamic resolution do nothing for Zelda, whose
+profile has no `scene_size` sites. BakedMountain92 asked for fog density presets in fork issue
+#11 (the fog too heavy in handheld; the row had only On and Off).
+
+**What the game does.** Its dynamic resolution is RomFS data read by a controller in main. In
+`System/GameGraphics/ModelSceneExtensionParam/Default` (Pack/Bootup), `DynamicResolutionParam`
+has two palettes of levels (ResolutionReduceScale by Priority), chosen by `ResolutionParam`'s
+ResolutionLevelPaletteType: 0.75, 0.71112, 0.66667, 0.62223, 0.58334, 0.53334, 0.5 and 0.4445
+for the 1920x1080 base (LoadThreshold 108, ReduceCounterMax 3, IncreaseCounterMax 30), on down
+to 0.37223 and 0.33334 for 2560x1440 (95, 2, 30). The share applies to the 3D's largest size
+(960x540 since EVT198): 720x405 to 427x240, as logged. main+0x31c3b30 loads the palette into a
+list of at most 16 levels when the mode changes and at start; each frame main+0x8065e0 estimates
+the GPU cost of each level and picks the largest share that fits under the budget, else the last
+level. On a Switch 1 that is always the last. Scene sites would not fit: the runtime's dynamic
+resolution needs a live scene size, a floor built in code or a frame budget in code, and Zelda
+has its floor and budget in data. So the row is plain patches on the controller.
+
+The fog's two layers are filled each frame by main+0x3ba300 from the environment's blended
+parameters (getter main+0x3ba5b0, ids from the game's list: 32 VolumeFog_NearDensity, 35
+VolumeFog_FarDensity, 123 VolumeFog_DensityScale). The palettes set them, VFDensityScale1/2 from
+0.1 to 2.0 in some places. Where the GPU reads them was not traced.
+
+**Change.** Two rows, game's choice by default:
+
+- Resolution floor (`patches/55-resolution-floor.ini`): the controller loads only the first 6, 3
+  or 1 levels (the list's capacity at main+0x31c3cc0 set by a mov): floor 512x288, 640x360, or a
+  fixed 720x405. A fixed 960x540 also loads 1.0 as that one level's share (main+0x31c3cb0), the
+  size the game uses with its dynamic resolution off.
+- Fog density (`asm/88-fog-density.s`, cave+0x120..0x160): the near and far density of both
+  layers times 0.75, 0.5 or 0.25 as main+0x3ba300 stores them (main+0x3ba448 and +0x3ba484).
+
+**Questions for a run.** Does the scene size line follow the floor (512x288, 640x360, 720x405,
+960x540), and what does it cost in ms a frame? Does the haze thin out with Fog density, with no
+change of colour or light, and does the fog area of a dungeon (VolumeFogAreaParam) thin out too?
+
+**Result.** Not tested yet.
+
+### EVT210's long frames (12-19, no run yet)
+
+**Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the
+game's 2400 MiB, felt full of stops. Its frame pacing windows: 144 frames of 100-200 ms and 60 of
+200 ms or more in 2404 frames (EVT208, `texture_size = 512` and 1024 MiB: 94 and 43 in 6358). The
+long-frame lines (16 a window at most) give 102 frames of 100 ms or more, 24.9 s in all:
+
+| Led by | Frames | Frame time | What the time was |
+|---|---|---|---|
+| pool range | 31 | 10.5 s | making GPU blocks: 6.9 s of 6.9 |
+| texture init | 30 | 6.0 s | making GPU blocks: 3.9 s of 3.7 |
+| submit | 26 | 3.9 s | 2.3 s of submits, 0.7 s of it blocks and 0.4 shader loads |
+| a quiet service thread | 15 | 4.5 s | not in the counters (below) |
+
+- Making a GPU block is mostly waiting. Free memory sat under the 128 MiB kept for the game (118
+  MiB at the median of the reclaim lines; EVT208 219), so a new block first ran the graphics
+  thread's own reclaim pass (about 30 ms) and then 100 ms of waits, and then took the memory
+  anyway with 4 MiB kept. 205 such maps were logged (23.7 s); the median needed 64 KiB with 114
+  MiB free, and the waits gave back some 3 MiB a map. The graphics thread is held meanwhile, so
+  the game's threads wait for it: 26.2 s of service-call waits in those frames.
+- The quiet frames (frame 1576: 1127 ms, service thread 18 ms, no block, fault or reclaim pause)
+  fall in stretches where the game read packed memory back from the card: 1.1 to 3.1 s of card
+  reads in the status interval around each, against 1.6 s at the median. The whole run read 197
+  MiB back in 8877 reads, 36.9 s, on the game's own threads, and wrote 658 MiB (44.9 s): with
+  less than 160 MiB free the card is written in play too (`memory_pack_card_below`). The three
+  log writes of 1.0 to 2.6 s fell in those stretches. The counters did not cover card reads per
+  frame, so this is the likely cause, not a measured one.
+- Card traffic follows the free memory, which follows the settings. Card reads per 1000 frames:
+  EVT208 (512, 1024 MiB) 4.4 s, EVT208c (full, 1024 MiB) 9.9 s, EVT209 (full, game's) 10.1 s,
+  EVT210 15.4 s. EVT208 and EVT208c ran the same build, the texture size the only change: 21.6
+  and 44.0 frames of 100 ms or more per 1000.
+
+**Change.**
+
+- `gpu_map_quick = on` (off since EVT184, where it gave nothing to frames that waited for the GPU):
+  a block of at most 32 MiB that leaves 4 MiB free is made at once. 200 of EVT210's 205 slow maps
+  were such.
+- The long-frame lines get one more: packed chunks restored, card reads (count, time, the
+  longest), card writes, GPU maps that waited for the headroom, and the supervisor's log writes
+  and reclaim passes. The window summary gets the same per frame.
+- While a thread waits for memory, the supervisor writes the log every 0.5 s instead of every 5
+  ms round; a log write of 0.5 s or more gets a line that splits writes from the fsync.
+
+**Questions for a run.** Do the "making N GPU blocks took" times of long frames fall to a few
+ms, and the end line "small GPU maps made at once (gpu_map_quick)" count most maps? Does the
+memory still hold through a warp (no "no room to map" error, no crash for want of memory)? In the
+quiet long frames, does the new "waits no service call shows" line give card reads that fill the
+frame? For comparison, the same route with `texture_size = 512` or Texture memory 1024 MiB.
+
+**Result.** Not tested yet.
+
+### Burst packing by what it costs (12-19, no run yet)
+
+**Before.** EVT210c (gpu_map_quick on, Texture memory 1024) sat near 101 MiB free at the median,
+and the game budget keeps it there, so the fixed edge of 96 MiB started a burst again and again:
+204 burst stages packed 1985 MiB in 46 s, 200 of them for low free memory alone and one for a
+fast fall. 24305 of 42888 packed chunks came back by touch, 9138 card reads took 56.8 s on the
+threads that touched them, and the replay of a submit took 900 to 1326 ns a record in those
+windows against 370 in a window without bursts.
+
+**Change.** `memory_pack_burst = auto`, the profile's default now (`on`, `urgent` and `off` stay).
+A failed map, a fast fall and the minute after a failed map get the full burst, as with `on`. For
+less than 96 MiB free alone the runtime looks at the last windows of 10 s: while 40% or more of
+the chunks packed come back within 30 s, or card reads take 15% of the time, there is no burst
+and the steady packing waits 10 s, not 5, for a chunk to be cold; two calm windows (under 20% and
+5%) end that. Otherwise the burst is gentle: the usual ages and back-offs, up to 160 MiB free,
+at the background passes' low priority down to 64 MiB free. The card's copies go by
+`memory_pack_card_below` there, not by the scene-load limits (384 MiB). The rules are in
+`o2n/packpolicy.h`, tested on the host. Also: sdftp.py copied `memory_pack_burst` only as on or
+off, and refused `urgent`.
+
+**Questions for a run.** Read the `memory packing policy:` lines (every 10 s with activity):
+calm or thrash, churn, card reads and their ms, burst ticks by kind (failed maps, fast falls,
+full, gentle with MiB, held back). Against EVT210c: fewer card reads and restores in the frame
+pacing windows, fewer hitch frames, replay ns a record nearer 370; and no more failed maps
+(`memory: a map found no memory` lines, OOM waits) or longer warps than before. The end-of-run
+`burst ticks by cause` line has the totals.
+
+**Result.** Not tested yet.
+
+### Memory census and shader code blocks at 0 MiB free (12-20, no run yet)
+
+**Before.** EVT218 (battery, Temple of Time, Hyrule Field, Lon Lon Ranch, Texture memory 1024,
+texture_size 512) sat at 0-4 MiB free from frame ~6680 on and ended in a failed
+MapPhysicalMemory. At frame ~6984: process 3284 of 3285 MiB; lazy heap 2112 MiB mapped (1861 in
+pools: 129 858, 2012 213, 2066 78, 13 77; 256 outside pools), 365 MiB of it packed; the game's
+own memory 579 MiB in memory (252 in pools), 524 MiB packed; GPU arena 192 MiB (184 in use);
+runtime heap 78 of 80 MiB; pack store 57 MiB. Pool 129 ended at 1056 MiB mapped, 1054 MiB of it
+under GPU window blocks, which neither packing nor give-backs can take. texture_size had left
+out 329 MiB of larger levels in all and given back 15. Shader code blocks 8 and 9 were made in
+loads in 2004 and 2969 ms: a burst of 196 loads in one frame filled block 7 before a present saw
+it half full, and the load's own block waited for reclaim passes.
+
+**Change.**
+
+- `shader_code_ahead = on` (new default) keeps one code block made ahead at all times; `half` is
+  EVT217's rule. `shader_code_small = on` (new): a load with none made ahead takes a block from
+  the GPU arena's room without waiting, a whole one or a smaller one down to 256 KiB, before the
+  way that waits (o2n/codeblk.h, tested on the host).
+- Census lines (counts only): `memory: GPU window blocks at present N` (window MiB that no live
+  texture and no buffer uses, and how much of it is mapped), the `texture_size` line's MiB of live
+  textures' left-out levels kept mapped under windows, and `memory: GPU arena` (code blocks,
+  mesh and command rings, how code blocks were made).
+- `gpu_queue_scratch_kib` (default 0, unchanged): caps the first queue's 16 MiB of scratch; the
+  shader lines now give the most scratch any loaded graphics and compute shader needed.
+
+**Questions for a run.** Any `shader code block ... made in a load in` over a few ms? Does
+`memory: GPU window blocks` show tens of MiB without a live texture in pool 129 (then reaping
+windows is worth building)? How many MiB of left-out levels stay under windows? What do
+`graphics scratch at most` and `compute` reach after a long run (below 0x2000 both:
+`gpu_queue_scratch_kib = 8` saves 14 MiB)?
+
+**Result.** Not tested yet.
+
+### EVT220 (12-20)
+
+**Change.** The pack store's card file is a log: writes take the slots at a write head, one after
+the other, in runs of up to 512 KiB (2 MiB while a scene loads), gathered from anywhere in the
+store; chunks packed together sit together; a blob over two pages whose copies follow each other
+is one read; chunks that came back within 30 s of packing go to warm pages, written and dropped
+last (memory_pack_card_layout = log, memory_pack_card_warm = on). New "memory pack churn:" line.
+
+EVT219 (3317 frames): 650 of 726 MiB of store writes were made while scenes loaded, none ahead of
+need; late writes of 64-110 KiB at scattered offsets ran at 3.6-9 MiB/s against 23-32 MiB/s for
+2 MiB writes. EVT219 long run (8232 frames, a fight in Hyrule Field at f7000-7983): 0-5 MiB free,
+167 chunks a second came back within 30 s of packing, 64 card reads a second.
+
+**Result.** Console, battery (3147 frames, a fight in Hyrule Field): 29.6 frames of 100 ms or
+more per 1000 (EVT219: 26.5 short run, 58.5 long run), 8.6 of 250 ms, 1.9 of 1000 ms. The player
+found fights better. The worst frame, 8770 ms at f2286, was a scene load (texture init 5454 ms,
+636 shader loads, 1241 packed chunks restored, 399 card reads in 932 ms). The store wrote 2 MiB
+in 16 writes of 64 pieces per 5 s; reads behind a store piece 17-39 ms at most. The churn line
+put 63-120 MiB of the working set out of memory around that load, then 13-44 MiB.
+
+### EVT219 (12-20)
+
+**Change.** The log goes out in batches (a write every 2 s, an fsync every 5 s) on the pack
+store's own fs session; core-mask lines rate-limited; an "SD card:" status line every 5 s.
+
+EVT217 (Texture memory 768, battery): of 21 frames with 400 ms or more of SD reads, 14 began
+behind a pack store write and the other 7 all fell inside a log write (the log was written and
+fsynced every 100 ms); one log write of 104 KiB took 5151 ms. EVT218 (2625 frames): no shader code
+block made in a load took more than 3 ms (EVT217: 2004 and 2969 ms).
+
+**Result.** Console, battery, Texture memory 768, Hyrule Field and Lon Lon Ranch (3317 frames):
+frames of 100 ms or more 26.5 per 1000 (EVT218: 36.9, EVT217: 39.0), 6 of 1 s or more, worst 2669 ms.
+The log wrote 407 KiB in 5 writes and 1 fsync per 5 s; no slow read fell behind a log write. The
+1 s frames left were all at the arrival in Hyrule Field (f1970-1983: 440 and 377 new shaders, and
+up to 605 packed-memory reads a frame) but one (f2683, 18 packed reads in 1244 ms). The pack store
+wrote 721 MiB, all with memory short; 213 MiB were read back.
+
+### EVT218 (12-20)
+
+**Change.** Shader code blocks without the wait (one block always made ahead; a load with none
+ready takes a smaller one from the GPU arena's room); window, arena and left-out-level census
+lines; gpu_queue_scratch_kib (off by default); grass shadows default to Off.
+
+EVT217 on the console (Temple of Time, Hyrule Field, Lon Lon Ranch, battery): free memory at 0-4
+MiB from the field on; shader code blocks 8 and 9 were made in loads in 2004 and 2969 ms; frames
+of 1 s or more: 21 in 8005 frames. Pool 129 (Texture memory 1024: 1056 MiB) was filled to the top
+and 1054 MiB of it lay under 2 MiB window blocks (EVT215), so none of it could be packed or given
+back (EVT210c, one block per texture: 73 MiB given back).
+
+**Result.** Not tested yet.
+
+### EVT217 (12-20)
+
+**Change.** Shader lists written by the supervisor instead of the graphics service thread;
+pack-store writes in 512 KiB pieces that wait for card reads in flight
+(memory_pack_card_piece_kib); the next shader code block made ahead at a present
+(shader_code_ahead); new shader loads timed by phase, and card reads behind store writes counted.
+
+**Result.** Not tested yet.
+
+### Fix pack 209a-hoist on EVT216 (12-20)
+
+**Change.** The card's fixpack209a with 32 mesh shaders rebuilt with `--hoist` (o2n_hoist.py):
+same registers, spill bytes a thread 17,920 -> 10,400 in all; the grass 3fa631a8 688 -> 112.
+13 of the 45 shaders hoist kept came out worse than the card's with today's toolchain and were
+left as they were (toolchain drift since fixpack209a; look into it before a whole-pack rebuild).
+
+**Result.** On battery, Temple of Time then Hyrule Field, 4163 frames: the grass ran at 6.9-7.5 us
+a workgroup against 8.2-9.1 in EVT216's run (averages 7.13 against 8.47, -16%), about 1.5 ms a
+frame at ~1150 workgroups. No visual change reported. Hitches were dominated by the scene
+arrivals (502 shader loads in 1319 ms with only 66 ms reading; 269 in 1142 ms), so this short run
+does not compare with EVT216's long one on that count.
+
+### EVT216 (12-20)
+
+**Change.** EVT215's texture blocks plus the first mesh pass: gpu_mesh_cond_ind = alternate
+(indirect mesh draws without a task follow the game's condition), gpu_mesh_batch_ind = alternate,
+gpu_mesh_empty_skip = on, and mesh cost lines a frame and by shader. If a mesh draw faults, set
+gpu_mesh_batch_ind back to off first.
+
+**Result.** Into the Spirit Temple and around it, 10868 frames on battery: no crash, no hang.
+nvdrv's free memory held at about 10.4 MiB (lowest 10383 KiB), 0 refusals; texture blocks of
+their own 9 live of 139 made, 130 gone with their textures. Frames of 100 ms or more: 16.7 per
+1000 frames (EVT210c 39.0, 210d 31.9); 48 of 250 ms or more, 8 of 1 s or more (worst 2610 ms).
+The worst ones are SD card reads: single packed-chunk reads of 650-1080 ms and 2 shader loads
+of 484 ms, while card writes ran, and 565-576 shader loads at a scene arrival. Mesh switches:
+gpu_mesh_batch_ind on cost more in 2 of 3 paired summaries (32.3 vs 30.7, 31.0 vs 24.2, 16.3 vs
+20.2 ms of mesh GPU time a frame; batched indirect draws ran ~7x the workgroups, their worst-case
+room), so it is off now; gpu_mesh_cond_ind held back 330 and 2401 draws in two summaries, no
+fault, so it is on. The grass 3fa631a8 (128 registers, 688 local bytes) took 6.3 ms a frame in
+Hyrule Field.
+
+### EVT215 (12-19)
+
+**Change.** Only textures with levels left out get a block of their own; the rest share their
+2 MiB window's block. Blocks are freed in uncached pools too. Refusal floors by purpose: textures
+below 4.5 MiB free, pools and buffers below 3 MiB, a queue's ring and spill slices only at the
+1 MiB stop.
+
+**Result.** Not tested yet.
+
+### EVT214 (12-19)
+
+**Change.** Texture blocks of their own (texture_size) go with their textures, and new nvmap
+handles and GPU mappings are refused before nvdrv's 24 MiB runs out (o2n/nvroom.h);
+`memory_pack_burst = on` again.
+
+**Result.** The console stayed up, but the game hung on a black screen after the Spirit Temple's
+loading screen. No texture block was ever freed (5421 live of 5421 made: the release skipped
+uncached pools, and every pool is uncached under gpu_cached_pools uncached), so nvdrv's memory
+fell to the 3 MiB floor; 2029 refusals, among them (inferred) a spill slice of queue 2's command
+ring, and the graphics service then waited on the GPU for good (the EVT148 deadlock). Runs since
+EVT206 with texture_size 512 or 1024 bottomed out at 0.4-8 MiB free, full at 10.8-14 MiB.
+
+### EVT213 (12-19)
+
+**Change.** `memory_pack_burst = auto` is the default: bursts by what packing costs (see "Burst
+packing by what it costs" below); Texture memory loses its 512 MiB choice (GPU errors, no gain,
+fork issue #11).
+
+**Result.** The console crashed entering the Spirit Temple (child, after an ocarina warp to the
+Colossus): the scene went black with white placeholders, then Atmosphère's fatal screen (0x34,
+std::abort). nvdrv's memory for the process (24 MiB, GetStatus) fell from 24503 KiB at boot to
+85 KiB: one nvmap handle per texture block of its own in pool 129, kept until the pool went, and
+the temple's ~2000 more pools on top; the first 0x235c (SharedMemoryTooSmall, nvdrv 0x1000) then
+7373 failed deko3d blocks. EVT210c had been at 4308 KiB, close already. `o2n_nv_out_of_memory`
+waited for an error word nvdrv never set. Auto packing: in a thrash nearly the whole run (churn
+30-70%, card reads up to 52% of a window), no gain.
+
+### EVT212 (12-19)
+
+**Change.** `memory_pack_burst = urgent` (not the profile's default) and burst ticks counted by
+cause; frame pacing tells restores on the graphics service thread; rows for the costly model
+d1cb997b and the rain mesh acf47e25.
+
+EVT211 on the console (battery): both alias self-tests passed (2D array and 3D); texture 588 is
+a 3D BC4 texture and its 128 slice targets are now drawn through the alias, but Lon Lon Ranch's
+fence and the ivy stems still show as plain sky (the fence's posts with the sky's gradient), so
+588 was not their cause. Model meshlets: Vertex shaders crashed at boot (data abort at o2n+0x36ed0,
+lr main+0xa618, far 0x10, before any mesh draw).
+
+**Result.** Not tested yet.
+
+### EVT211 (12-19)
+
+**Change.**
+
+- The BC alias also takes layers of 2D arrays and cube maps, and slices of 3D textures. EVT210
+  refused texture 588 128 times as "not a 2D image of one sample": by its pool (0x20000 bytes) it
+  is most likely a 64x64x64 BC4 volume the game encodes slice by slice. Boot self-tests for a BC4
+  array and a BC4 3D texture.
+- Frame pacing lines name the waits no service call shows (packed memory restored, card reads,
+  GPU maps waiting for the headroom, supervisor log writes); the supervisor writes the log at most
+  every 0.5 s while a thread waits for memory; `gpu_map_quick = on` again.
+- Foliage test rows: Grass shadows, Grass, Tall grass and ivy, Distant trees, Plants, Leaf shadows.
+
+EVT210 on the console: the alias self-test passed; the language row worked (pt-BR); Resolution
+floor 640x360 held the scene at 640x360; Hyrule Field's ridged ground was gone in a run with
+Texture memory 1024 (cause not pinned down); Death Mountain showed as a flat sky-coloured
+silhouette and Lon Lon Ranch's fence and the ivy stems as flat cyan. With gpu_map_quick the map
+waits went (110 maps at once) but the hitch count stayed: submit bursts of 120+ submits a frame
+and memory packing (1985 MiB packed in bursts) remain.
+
+**Result.** Not tested yet.
+
+### EVT210 (12-19)
+
+**Change.**
+
+- Render targets, clears and copies through an uncompressed view of a block-compressed texture
+  (the game encodes a 64x64 BC4, texture 588, by drawing 16x16 RGBA16_Uint over it) are drawn
+  through an alias of that level instead of being skipped, after a boot self-test. Whether that
+  texture is the terrain's, and whether Hyrule Field's ridged ground goes, is for this run.
+- Language row in the settings app (`language` in settings.ini, over game.ini's).
+- EVT209's charging profiles worked on the console: `handheld_charging_official at boot` with the
+  official charger (psm opens in the game process).
+
+**Result.** Not tested yet.
+
+### EVT209 (12-19)
+
+**Change.** Charging profiles as sys-clk has them: `[handheld_charging]`, `[handheld_charging_usb]`
+and `[handheld_charging_official]` in settings.ini, with sys-clk's fallback (usb or official, then
+charging, then handheld). The runtime reads the charger through psm at boot and at most once a
+second after; the settings app offers the new profiles. The card's shader fix pack has the four
+foliage mesh shaders the meshsw build had left out (a203347bb7bdbd03, 3a6340a04bf09797,
+28f82c129deea140, 58d06e7230b59741): no mesh draw is skipped now, but a white strip shows on Hyrule
+Field; the field's ridged ground is older and not from the texture cut (texture_size full too).
+
+**Result.** Not tested yet.
+
+### EVT208 (12-19)
+
+**Change.**
+
+- Settings per mode: settings.ini takes `[handheld]` and `[docked]` sections over the base
+  settings, and the settings app edits them ("Settings per mode"). The runtime follows the
+  console's real mode: here the Volumetric fog and Tree leaves rows and the fps limit switch live
+  on a dock change; Texture memory, texture size and the other patch rows at the next start in
+  that mode.
+- The ocarina's microphone modes no longer crash (c98ad19), and the Resolution floor and Fog
+  density rows (4f29aa2).
+- The shader fix pack on the card has WhiteCoreWebUI's fork PRs #17 (`--fast`), #20 (one light
+  probe in 772 vertex shaders) and #21 (zero-output pixel shaders: the sky's neon bands).
+
+**Result.** Not tested yet.
+
 ## Where this stands (12-16)
 
 The research ideas of this fork are done for now. Kakariko on battery takes 60 ms or more a frame

@@ -255,9 +255,29 @@ the home screen.
 (how sharp textures are, lower leaves more memory free) and the sizes of
 its shadow maps.
 
+**Settings per mode**, at the top of **Graphics**, gives handheld,
+charging and docked their own settings, as sys-clk's profiles do. With it
+on, **Settings for** picks **Handheld**, **Handheld (charging)**,
+**Handheld (USB charger)**, **Handheld (official charger)** or **Docked**,
+and the FPS limit, resolution, upscaling, texture size and game option rows
+show and change that profile's settings. Its note says what a profile
+without settings of its own uses instead. The game switches when the
+console is docked or a charger goes in or out; a row whose choice cannot
+switch while the game runs says "Applies at the next start in handheld
+mode" (or on a USB charger, and so on). The other rows hold for every
+profile. Turning it off drops all of them
+([Settings per mode](#settings-per-mode-handheld-charging-and-docked)).
+
 **Console** has **Console mode**, the mode the game is told: **Handheld**
 (the default), **Docked** or **Auto** (the console's own). With Handheld, a
 docked console shows the game as in handheld mode, scaled to the TV.
+**Language** picks the language the game is told: **Game's default** or
+one of the system's languages, such as **English (US) - en-US** or
+**Portuguese (Brazil) - pt-BR**. Game's default is the language the game's
+profile sets (`language` in its `game.ini`), else the console's own. The
+note under the row says which language is in effect and where it comes
+from (game.ini or the console). It holds for every mode and applies at the
+next start.
 **Performance profile** picks the clocks in handheld mode, shown by the
 system's name and number, such as
 **Cpu1020MhzGpu460MhzEmc1600Mhz (0x92220007)**.
@@ -297,12 +317,119 @@ The settings are saved per game in
 | `fourth_core` | `off`, `service`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `on` also for game threads that ask for it |
 | `ram_compression` | `off`, `on` | when memory runs short, pack away memory the game is not using |
 | `console_mode` | `handheld`, `docked`, `auto` | the mode the game is told (default `handheld`) |
+| `language` | `game` or a language code: `ja`, `en-US`, `fr`, `de`, `it`, `es`, `zh-CN`, `ko`, `nl`, `pt`, `ru`, `zh-TW`, `en-GB`, `fr-CA`, `es-419`, `zh-Hans`, `zh-Hant`, `pt-BR` | the language the game is told, over `game.ini`'s `language`; `game` or no line: `game.ini`'s, else the console's. A bad value is logged and ignored |
 | `performance_profile` | `0x92220007`, `0x92220008`, `0x00020004`, `0x00010000` | the clocks in handheld mode (default `0x92220007`) |
 | `option` | `<name> on` or `<name> off` | one of the game's options |
 | `overlay` | `off`, `on` | a status strip at the bottom of the screen |
 | `video_capture` | `off`, `on` | allow video recording (sets 96 MiB aside) |
 | `log_level` | `off`, `error`, `info`, `debug`, `trace` | how much goes into the log (default `info`) |
 | `diagnostics` | `off`, `on` | rendering dumps; slow, leave off to play |
+
+### Settings per mode (handheld, charging and docked)
+
+After the settings above, `settings.ini` can have sections named after
+sys-clk's profiles: `[handheld]`, `[handheld_charging]`,
+`[handheld_charging_usb]`, `[handheld_charging_official]` and `[docked]`.
+Their lines override the settings above while the console is in that
+profile: lighter settings in handheld, more on a charger, everything on
+when docked. Every line after a section header belongs to that section, so
+the sections come last. The settings app writes them (**Settings per
+mode**) with only what differs from what the profile falls back to, and
+keeps them when it saves the file.
+
+The console's profile is picked as sys-clk does: docked in the dock;
+otherwise by the charger the system reports: the official charger (enough
+power) is `handheld_charging_official`, a lower-power USB-PD charger is
+`handheld_charging_usb`, no charger (or one the console cannot use) is
+`handheld`. Docked is the console's real mode, whatever `console_mode`
+tells the game. A setting a profile's section does not have falls back, as
+in sys-clk: `handheld_charging_usb` and `handheld_charging_official` to
+`handheld_charging`, that to `handheld`, and `handheld` and `docked` to
+the settings above. So `[handheld_charging]` holds for both chargers, and
+`[handheld]` also holds while charging unless a charging section changes
+it.
+
+A section takes `fps_limit`, `render`, `dynamic`, `dynamic_floor`,
+`upscaling`, `texture_size` and `option` lines, with the same values as
+above (`language` holds for every profile, so it stays above the
+sections). Any other line in a section, a value it does not take, or a section
+with another name is written to the log and skipped; the game still starts.
+An `option` line for one choice of a group (`fog:off`) replaces the choices
+below it for the whole group in that profile.
+
+The game starts with the settings of the profile the console is in. When
+the profile changes while the game runs, Ounce2NX switches what it can at
+once, between two frames. It sees a dock change when the game asks the
+system for the mode again, as games do after it, and a charger change
+within about a second (it asks the system once a second, off the graphics
+path). If it cannot ask about the charger, the log says so once and only
+handheld and docked apply. What switches at once:
+
+- options whose only effect is leaving shaders out (`gpu_skip`), such as
+  Zelda's fog and tree leaves;
+- `fps_limit`, in games without a present gate, frame steps or
+  resolution sites;
+- the upscaler, between none and the one the game started with;
+- `render`, `dynamic_floor` and `dynamic` in games whose resolution
+  Ounce2NX moves itself (live resolution sites), when nothing else about
+  the picture changes (`dynamic` only if the game started with it on).
+
+The rest (options that change the game's code, such as Zelda's texture
+memory, `texture_size`, resolution sizes written into the game at start)
+takes effect at the next start in that profile. The log has one line for
+each switch, naming the profile and the charger, with what changed and what
+waits for the next start:
+
+```text
+mode profile: docked (console docked, official charger (enough power)): [docked] over the base settings; live: gpu_skip 20 shader(s) (was 37), option fog:game, option leaves:game, fps_limit 60; at the next start in this profile: texture_size full
+```
+
+Zelda (options only), handheld lighter, leaves back on a charger, docked
+everything on:
+
+```ini
+render = 960x540
+fps_limit = 30
+option = fog:game on
+option = fog:off off
+option = leaves:game on
+option = leaves:off off
+
+[handheld]
+option = fog:off on
+option = leaves:off on
+texture_size = 512
+
+[handheld_charging]
+option = leaves:off off
+
+[docked]
+fps_limit = 60
+```
+
+On the official charger this gives fog off and leaves on (from
+`[handheld_charging]`), and 512 textures (from `[handheld]`, for the next
+start).
+
+Pokopia (resolution sites), a smaller picture and a lower floor in
+handheld:
+
+```ini
+render = 1280x720
+dynamic = on
+dynamic_floor = 640x360
+
+[handheld]
+render = 960x540
+dynamic_floor = 512x288
+```
+
+Pokopia writes its sizes into the game's code at start, so a dock change
+switches them at the next start; the log says so.
+
+An older Ounce2NX ignores the section headers and reads their lines as
+normal settings (the last one wins), so update the runtime and the settings
+app together.
 
 ## Logs
 

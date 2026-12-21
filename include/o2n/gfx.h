@@ -181,6 +181,13 @@ unsigned o2n_nvn_implemented(void);
 void o2n_nvn_set_game_dir(const char *dir);
 /* That folder ("" before boot set it). */
 const char *o2n_nvn_game_dir(void);
+/* The supervisor, after the log: writes the lines the graphics service thread
+   listed for the shader files (shaders-loaded.txt, shaders-warm.txt and the
+   rest; o2n/linering.h). all: every list with lines (the log was written just
+   now, or a stop); else only those whose ring is a quarter full or more. */
+void o2n_nvn_lists_write(bool all);
+/* What the supervisor wrote of those lists so far: bytes, writes, ticks. */
+void o2n_nvn_lists_stats(uint64_t *bytes, uint64_t *writes, uint64_t *ticks);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
@@ -304,6 +311,10 @@ void o2n_nvn_scene_gpu_time(uint64_t *reg);
 uint64_t o2n_nvn_live_addr(void);
 void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint32_t sw,
                         uint32_t sh, bool dynamic);
+/* While the game runs (the per-mode profiles, one thread at a time): a new
+   render size and floor for the live scene size, taken by the presenting
+   game thread at its next present (the steps stay the setup's). */
+void o2n_nvn_live_retarget(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, bool dynamic);
 
 /* nvn_discard_pool (o2n/config.h): the pool slot whose textures that are not
    render targets are discarded, 0 for none. Boot, before the game. */
@@ -326,6 +337,12 @@ void o2n_nvn_set_mesh_batch(uint32_t mode, const uint64_t *tasks, uint32_t n);
 /* gpu_mesh_batch_ind (o2n/config.h, O2N_MESH_BATCH_*). Boot,
    before the game. */
 void o2n_nvn_set_mesh_batch_ind(uint32_t mode);
+/* gpu_mesh_cond_ind (o2n/config.h, O2N_MESH_BATCH_*). Boot, before the
+   game. */
+void o2n_nvn_set_mesh_cond_ind(uint32_t mode);
+/* gpu_mesh_empty_skip (o2n/config.h, O2N_MESH_BATCH_*). Boot, before the
+   game. */
+void o2n_nvn_set_mesh_empty_skip(uint32_t mode);
 
 /* tex_bind_convert (o2n/config.h). Boot, before the game. */
 void o2n_nvn_raw_on(bool on);
@@ -451,6 +468,12 @@ uint32_t o2n_nvn_map_first_forced(void);
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
+/* shader_code_ahead (o2n/config.h, o2n/codeblk.h O2N_CODE_AHEAD_*) and
+   shader_code_small. Boot. */
+void o2n_nvn_set_code_ahead(uint32_t mode, bool small);
+/* gpu_queue_scratch_kib (o2n/config.h): 0, or the most KiB of scratch per
+   warp the first queue gets. Boot, before the game makes a device. */
+void o2n_nvn_set_queue_scratch(uint32_t kib);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);
@@ -467,7 +490,10 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);
 /* gpu_skip: draws and compute dispatches that use one of these shaders are
-   left out (a diagnostic). Boot, before the first draw. */
+   left out (a diagnostic, or an option's effect). Boot, before the first
+   draw, or the graphics service thread between frames (the per-mode
+   profiles, src/runtime/modeprof.c): the replay that reads the list runs
+   on that thread. */
 #define O2N_SKIP_MAX 64u
 /* Waits up to ms while the replay thread writes a GPU fault report, so a
    game that stops on the failed GPU work does not cut it off. */
@@ -593,6 +619,10 @@ uint32_t o2n_nvn_window_flush(void *ctx);
 void o2n_nvn_idle(void);
 /* The graphics service thread's handle (0 before it starts). */
 uint32_t o2n_gfx_service_handle(void);
+/* The graphics service thread's TLS address (0 before it starts): a restore of
+   packed memory tells by it that it runs there (defined in pack.c; no SVC
+   needed). */
+extern uint64_t g_o2n_gfx_service_tls;
 
 /* The GPU driver's memory for this process (gfx_service.c): the transfer
    memory nvdrv got at its Initialize. nvdrv's GetStatus (command 6) answers
@@ -610,6 +640,15 @@ void o2n_nv_status_text(char *buf, size_t cap);
    carrying on makes the GPU driver's own process stop, which takes the
    whole system down. */
 bool o2n_nv_out_of_memory(const char *what);
+/* True while the GPU driver's memory for this process was short at the
+   last GetStatus (o2n/nvroom.h O2N_NV_LOW_BYTES or less free): make fewer
+   nvmap handles (textures share their window's block). Any thread. */
+bool o2n_nv_room_low(void);
+/* What the calling thread's next nvmap handles and GPU mappings are for
+   (o2n/nvroom.h O2N_NV_FOR_*: a texture's are refused first, the graphics
+   service's own last); returns what it was, for the caller to set back.
+   One thread at a time (the graphics service). */
+int o2n_nv_for(int what);
 /* True while a caller holds the service mailbox, queued NVN work has not
    all run (a request now would wait for it), or the service is stuck; *op
    is the last operation posted. Any thread. */

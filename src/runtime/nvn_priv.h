@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/bcalias.h"
 #include "o2n/gfx.h"
 #include "o2n/gmem.h"
 #include "o2n/gsfold.h"
@@ -448,7 +449,22 @@ typedef struct NvnRange {
     uint32_t share;
     bool share_uc;
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
-    struct NvnRange *next;
+    /* A texture's own block (fine): the live textures whose image is in it
+       (NvnTexHost frange). At 0 it goes, some presents later (nvn_dk.c
+       fine_unref, fine_reap): each block is an nvmap handle and GPU
+       mappings, out of the GPU driver's memory for the process
+       (gfx_service.c). pinned: a buffer or game address was given in it, so
+       it stays with its pool; dying: queued to go (lookups pass over it
+       until a texture over it brings it back); ticket: its latest queue
+       entry's, so an older entry from before it came back passes over it;
+       stuck: it could not go (nvn_dk.c fine_free) and stays with its pool. */
+    uint32_t texrefs, ticket;
+    bool pinned, dying, stuck;
+    /* A window block's (not fine): texrefs counts the live textures whose
+       image is in it too, and pinned is set once a buffer or game address
+       was given in it; only the memory census reads them (nvn_dk.c
+       win_census). */
+    struct NvnRange *next, *prev;
 } NvnRange;
 
 typedef struct {
@@ -673,6 +689,15 @@ typedef struct {
     /* Finalized by the game; img stays for commands it recorded before
        (o2n/texkeep.h, nvn_dk.c NC_TEX_FINI). */
     uint8_t fini;
+    /* The block its image is in (NvnRange texrefs: its own, or a window
+       block shared with the textures around it), and its pool's range
+       generation then (nvn_dk.c g_range_gen): a pool that went since has
+       freed it. NULL: none. wlead: the bytes of its levels left out
+       (texture_size) that a window block keeps mapped (nvn_dk.c
+       g_cut_held). */
+    struct NvnRange *frange;
+    uint32_t frange_gen;
+    uint32_t wlead;
     DkImage img;
     uint64_t gpu, bytes; /* the storage's GPU address and size (GPU fault reports) */
     uint64_t ibytes;     /* img's size: bytes less the levels left out (cut) */
@@ -754,6 +779,13 @@ typedef struct {
     DkShader shader;
     uint32_t dk_stage;
     uint32_t scratch; /* per_warp_scratch_sz of the module */
+    /* From the module's program header (deko3d's dksh.h), for the mesh cost
+       lines (nvn_dk.c ms_note): registers a thread, local memory bytes a
+       thread (register spills), and for compute shaders threads and shared
+       memory bytes a workgroup; the code's bytes. */
+    uint8_t gprs;
+    uint16_t local_mem, threads;
+    uint32_t shared_mem, code_size;
     uint64_t key;
     uint8_t ncbuf, ntex, nimg, nsbuf, nc2tex;
     NvnBind cbuf[16], tex[NVN_SH_MAX_BIND], img[8], sbuf[16];
@@ -770,8 +802,10 @@ typedef struct {
        listed, else 2 + its position in the list. */
     uint16_t bisect;
     /* gpu_skip (nvn_dk.c skip_shader): 0 not looked up yet, 1 not listed,
-       2 listed. */
+       2 listed; the answer holds while skip_gen is the list's generation
+       (the per-mode profiles change the list while the game runs). */
     uint8_t skip;
+    uint16_t skip_gen;
     /* In the table of loaded shaders (nvn_dk.c sh_keep): programs with its
        key share it, and it is freed at a device reset only. */
     uint8_t kept;
@@ -1358,6 +1392,19 @@ extern uint32_t g_nvn_ts_want, g_nvn_ts_done;
 /* The CPU address and value of the GPU semaphore a queue fence waits for
    (third_party/deko3d/o2n_dk_fence.cpp); false for other fences. */
 bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t *value);
+/* An uncompressed alias of level `level`, layer `layer` of block-compressed
+   image base in DkImageFormat format, whose texel must be base's block
+   (third_party/deko3d/o2n_dk_alias.cpp, include/o2n/bcalias.h): NULL when
+   made into *out (what it covers in *info), else why not. Checked against
+   deko3d's own layout of the level. */
+const char *o2n_dk_image_alias(DkImage *out, const DkImage *base, DkDevice dev, uint32_t level,
+                               uint32_t layer, uint32_t format, O2nBcaAlias *info);
+/* The boot self-test of such aliases (nvn_selftest.c bca_test): 0 not run,
+   1 passed, 2 failed, 3 running. Only 1 and 3 let render target, clear and
+   copy views of block-compressed textures through an alias (nvn_dk.c
+   target_view); else they are skipped as before. g_nvn_bca_test3: the same
+   for views of 3D textures (their own test, run after the first passed). */
+extern uint8_t g_nvn_bca_test, g_nvn_bca_test3;
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual
@@ -1370,6 +1417,9 @@ bool o2n_dk_fence_semaphore(const DkFence *f, volatile uint32_t **sem, uint32_t 
 extern O2nSpanSet g_nvn_gpu_spans;
 void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off);
 void o2n_nvn_gpu_span_drop(uint32_t slot);
+/* One block's span of pool slot (a texture block that went, nvn_dk.c
+   fine_free). */
+void o2n_nvn_gpu_span_remove(uint32_t slot, uint64_t gpu, uint64_t size);
 /* Buffer addresses in 2 MiB the game's pool memory shares (game threads add
    up; the frame pacing report reads them): looked up, found by the index's
    binary search or by the walk over every pool, and the ticks they took. */
@@ -1484,6 +1534,9 @@ struct NvnXImg;
 struct NvnXImg *o2n_nvn_ximg_create(uint32_t slot, DkMemBlock mb, uint8_t *cpu, uint64_t size,
                                     uint32_t flags);
 void o2n_nvn_ximg_destroy(struct NvnXImg *x);
+/* Block mb's destroy leaves its memory's CPU attribute as it is (nvn_vpool.c);
+   false if its nvmap object could not be checked. */
+bool o2n_nvn_block_keep_attr(DkMemBlock mb, const void *cpu, uint64_t size);
 const char *o2n_nvn_ximg_find(const struct NvnXImg *x, uint64_t addr, uint64_t *off, bool near);
 /* Logs the page kind changes in depth mappings over GPU address addr's
    page, newest first (the GPU fault report). */

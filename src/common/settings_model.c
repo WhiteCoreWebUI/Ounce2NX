@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "o2n/modeplan.h"
 #include "o2n/pgate.h"
 #include "o2n/upscale.h"
 #include "o2n/util.h"
@@ -481,23 +482,34 @@ const char *o2n_fps_note(const O2nGameInfo *gi, const O2nConfig *cfg)
     return cfg->fps_limit ? "Dynamic resolution aims for this" : "Dynamic resolution needs a limit";
 }
 
-void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+/* Keeps the choices in a table (the base's or a section's) for options gi
+   declares, outside the upscale group. */
+static void prune_table(char (*names)[O2N_OPTION_NAME_MAX], bool *ons, uint32_t *count,
+                        const O2nGameInfo *gi)
 {
     uint32_t keep = 0;
-    for (uint32_t i = 0; i < cfg->option_count; i++) {
+    for (uint32_t i = 0; i < *count; i++) {
         bool known = false;
         for (uint32_t k = 0; k < gi->option_count; k++) {
-            known |= strcmp(cfg->option_name[i], gi->option[k].name) == 0 &&
-                     !in_upscale_group(gi, k);
+            known |= strcmp(names[i], gi->option[k].name) == 0 && !in_upscale_group(gi, k);
         }
         if (known) {
             if (keep != i) {
-                memmove(cfg->option_name[keep], cfg->option_name[i], O2N_OPTION_NAME_MAX);
+                memmove(names[keep], names[i], O2N_OPTION_NAME_MAX);
             }
-            cfg->option_on[keep++] = cfg->option_on[i];
+            ons[keep++] = ons[i];
         }
     }
-    cfg->option_count = keep;
+    *count = keep;
+}
+
+void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
+{
+    prune_table(cfg->option_name, cfg->option_on, &cfg->option_count, gi);
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        prune_table(cfg->mode[m].option_name, cfg->mode[m].option_on, &cfg->mode[m].option_count,
+                    gi);
+    }
 }
 
 /* A game whose frames are shown for whole refreshes each: with a present
@@ -617,4 +629,297 @@ void o2n_texture_note(const O2nConfig *cfg, char *out, size_t outsz)
     o2n_strlcpy(out,
                 cfg->texture_size ? "Less memory, blurrier textures" : "",
                 outsz);
+}
+
+/* --- settings per mode (the profile sections, o2n/config.h O2N_MODE_*) ------ */
+
+bool o2n_per_mode_on(const O2nConfig *cfg)
+{
+    for (uint32_t m = 0; m < O2N_MODE_COUNT; m++) {
+        if (o2n_config_mode_has(cfg, m)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void o2n_per_mode_clear(O2nConfig *cfg)
+{
+    memset(cfg->mode, 0, sizeof(cfg->mode));
+}
+
+void o2n_mode_view(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, O2nConfig *view)
+{
+    o2n_config_for_mode(cfg, mode, view);
+    if (gi) {
+        o2n_config_game_defaults(view, gi);
+    }
+}
+
+bool o2n_mode_view_store(const O2nGameInfo *gi, O2nConfig *cfg, uint32_t mode,
+                         const O2nConfig *view)
+{
+    return o2n_config_mode_store(cfg, gi, mode, view);
+}
+
+/* The profiles the console can be in (sys-clk's Board::GetProfile). */
+static const uint32_t k_real_profiles[4] = {O2N_MODE_HANDHELD, O2N_MODE_CHARGING_USB,
+                                            O2N_MODE_CHARGING_OFFICIAL, O2N_MODE_DOCKED};
+
+/* Whether mode's section is in profile p's chain. */
+static bool in_chain(uint32_t p, uint32_t mode)
+{
+    for (int m = (int)p; m >= 0; m = o2n_mode_parent((uint32_t)m)) {
+        if ((uint32_t)m == mode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether key stays as profile from had it when the console changes from
+   it to profile to (o2n_mode_live_plan). */
+static bool key_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t from_p,
+                      uint32_t to_p, uint32_t key)
+{
+    static O2nConfig from, want, live;
+    char later[8];
+    o2n_mode_view(gi, cfg, from_p, &from);
+    o2n_mode_view(gi, cfg, to_p, &want);
+    o2n_mode_live_plan(gi, &from, &want, &live, later, sizeof(later));
+    switch (key) {
+    case O2N_MODE_SET_FPS:
+        return live.fps_limit != want.fps_limit;
+    case O2N_MODE_SET_RENDER:
+        return live.render_w != want.render_w || live.render_h != want.render_h;
+    case O2N_MODE_SET_DYNAMIC:
+        return live.dynamic != want.dynamic;
+    case O2N_MODE_SET_FLOOR:
+        return live.floor_w != want.floor_w || live.floor_h != want.floor_h;
+    case O2N_MODE_SET_UPSCALING:
+        return strcmp(live.upscaling, want.upscaling) != 0;
+    default:
+        return false;
+    }
+}
+
+bool o2n_mode_row_waits(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t mode, uint32_t key)
+{
+    if (key == O2N_MODE_SET_TEXTURE) {
+        return true;
+    }
+    if (!gi || mode >= O2N_MODE_COUNT) {
+        return false;
+    }
+    if (key == O2N_MODE_SET_FPS && !o2n_mode_fps_live(gi)) {
+        return true;
+    }
+    /* Each profile that takes this section's settings, reached from each
+       other profile the console can be in. */
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!in_chain(k_real_profiles[i], mode)) {
+            continue;
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            if (j != i && key_waits(gi, cfg, k_real_profiles[j], k_real_profiles[i], key)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool o2n_mode_option_row_waits(const O2nGameInfo *gi, const O2nOptionRow *row)
+{
+    return !o2n_option_live(gi, row->group && row->none_member >= 0 ? (uint32_t)row->none_member
+                                                                     : row->member[0]);
+}
+
+const char *o2n_mode_waits_note(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Applies at the next start in docked mode";
+    case O2N_MODE_CHARGING:
+        return "Applies at the next start while charging";
+    case O2N_MODE_CHARGING_USB:
+        return "Applies at the next start on a USB charger";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Applies at the next start on the official charger";
+    default:
+        return "Applies at the next start in handheld mode";
+    }
+}
+
+/* The "Settings for" choices, in the app's order. */
+static const uint32_t k_mode_choices[O2N_MODE_COUNT] = {
+    O2N_MODE_HANDHELD, O2N_MODE_CHARGING, O2N_MODE_CHARGING_USB, O2N_MODE_CHARGING_OFFICIAL,
+    O2N_MODE_DOCKED,
+};
+
+uint32_t o2n_mode_choice_count(void)
+{
+    return O2N_MODE_COUNT;
+}
+
+uint32_t o2n_mode_choice(uint32_t index)
+{
+    return index < O2N_MODE_COUNT ? k_mode_choices[index] : O2N_MODE_HANDHELD;
+}
+
+uint32_t o2n_mode_choice_index(uint32_t mode)
+{
+    for (uint32_t i = 0; i < O2N_MODE_COUNT; i++) {
+        if (k_mode_choices[i] == mode) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+const char *o2n_mode_label(uint32_t mode)
+{
+    switch (mode) {
+    case O2N_MODE_DOCKED:
+        return "Docked";
+    case O2N_MODE_CHARGING:
+        return "Handheld (charging)";
+    case O2N_MODE_CHARGING_USB:
+        return "Handheld (USB charger)";
+    case O2N_MODE_CHARGING_OFFICIAL:
+        return "Handheld (official charger)";
+    default:
+        return "Handheld";
+    }
+}
+
+void o2n_mode_fallback_note(const O2nConfig *cfg, uint32_t mode, char *out, size_t outsz)
+{
+    int f = o2n_mode_fallback(cfg, mode);
+    const char *to = f >= 0 ? o2n_mode_label((uint32_t)f) : "the shared settings";
+    if (!o2n_config_mode_has(cfg, mode)) {
+        o2n_snprintf(out, outsz, "No settings of its own: uses %s", to);
+    } else {
+        o2n_snprintf(out, outsz, "Rows it does not change follow %s", to);
+    }
+}
+
+/* --- the Language row (O2nConfig language) ---------------------------------- */
+
+/* The system's languages, in nn's language code order (nn::settings
+   LanguageCode, the system's Language enum), with readable names. */
+static const struct {
+    const char *code, *name;
+} k_languages[O2N_LANGUAGE_COUNT] = {
+    {"ja", "Japanese"},
+    {"en-US", "English (US)"},
+    {"fr", "French"},
+    {"de", "German"},
+    {"it", "Italian"},
+    {"es", "Spanish"},
+    {"zh-CN", "Chinese"},
+    {"ko", "Korean"},
+    {"nl", "Dutch"},
+    {"pt", "Portuguese"},
+    {"ru", "Russian"},
+    {"zh-TW", "Taiwanese"},
+    {"en-GB", "English (UK)"},
+    {"fr-CA", "French (Canada)"},
+    {"es-419", "Spanish (Latin America)"},
+    {"zh-Hans", "Chinese (Simplified)"},
+    {"zh-Hant", "Chinese (Traditional)"},
+    {"pt-BR", "Portuguese (Brazil)"},
+};
+
+const char *o2n_language_code(uint32_t index)
+{
+    return index < O2N_LANGUAGE_COUNT ? k_languages[index].code : "";
+}
+
+/* The index of code in k_languages, or -1. */
+static int language_index(const char *code)
+{
+    for (uint32_t i = 0; i < O2N_LANGUAGE_COUNT; i++) {
+        if (strcmp(code, k_languages[i].code) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+const char *o2n_language_name(const char *code)
+{
+    int i = code ? language_index(code) : -1;
+    return i >= 0 ? k_languages[i].name : NULL;
+}
+
+uint32_t o2n_language_choices(const O2nConfig *cfg)
+{
+    bool own = cfg->language[0] && language_index(cfg->language) < 0;
+    return 1 + O2N_LANGUAGE_COUNT + (own ? 1 : 0);
+}
+
+uint32_t o2n_language_choice(const O2nConfig *cfg)
+{
+    if (!cfg->language[0]) {
+        return 0;
+    }
+    int i = language_index(cfg->language);
+    return i >= 0 ? (uint32_t)i + 1 : 1 + O2N_LANGUAGE_COUNT;
+}
+
+void o2n_language_set(O2nConfig *cfg, uint32_t choice)
+{
+    if (choice == 0) {
+        cfg->language[0] = 0;
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_strlcpy(cfg->language, k_languages[choice - 1].code, sizeof(cfg->language));
+    }
+    /* Past the list: the code set by hand stays. */
+}
+
+void o2n_language_value(const O2nConfig *cfg, uint32_t choice, char *out, size_t outsz)
+{
+    if (choice == 0) {
+        o2n_strlcpy(out, "Game's default", outsz);
+    } else if (choice <= O2N_LANGUAGE_COUNT) {
+        o2n_snprintf(out, outsz, "%s - %s", k_languages[choice - 1].name,
+                     k_languages[choice - 1].code);
+    } else {
+        o2n_strlcpy(out, cfg->language, outsz);
+    }
+}
+
+/* A code's readable name, else the code itself. */
+static const char *language_text(const char *code)
+{
+    const char *n = o2n_language_name(code);
+    return n ? n : code;
+}
+
+void o2n_language_note(const O2nGameInfo *gi, const O2nConfig *cfg, const char *console,
+                       char *out, size_t outsz)
+{
+    static const char k_later[] = "Applies at the next start";
+    bool known = console && o2n_language_valid(console);
+    const char *ini = gi && gi->language[0] ? gi->language : NULL;
+    if (cfg->language[0]) {
+        const char *now = language_text(cfg->language);
+        if (ini) {
+            o2n_snprintf(out, outsz, "%s, over %s's %s. %s", now, O2N_GAME_INFO_NAME,
+                         language_text(ini), k_later);
+        } else if (known) {
+            o2n_snprintf(out, outsz, "%s, over the console's %s. %s", now,
+                         language_text(console), k_later);
+        } else {
+            o2n_snprintf(out, outsz, "%s, over the console's language. %s", now, k_later);
+        }
+    } else if (ini) {
+        o2n_snprintf(out, outsz, "%s, from %s. %s", language_text(ini), O2N_GAME_INFO_NAME,
+                     k_later);
+    } else if (known) {
+        o2n_snprintf(out, outsz, "%s, from the console. %s", language_text(console), k_later);
+    } else {
+        o2n_snprintf(out, outsz, "The console's language. %s", k_later);
+    }
 }

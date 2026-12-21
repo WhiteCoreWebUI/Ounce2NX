@@ -12,6 +12,9 @@
 #include <unistd.h>
 
 #include "o2n/arena.h"
+#include "o2n/cardq.h"
+#include "o2n/modeplan.h"
+#include "o2n/modeprof.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/diagfile.h"
@@ -36,6 +39,7 @@
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/log.h"
+#include "o2n/logflush.h"
 #include "o2n/movie.h"
 #include "o2n/vdec.h"
 #include "o2n/npdm.h"
@@ -861,8 +865,8 @@ static void log_header(const O2nConfig *cfg, const char *game)
     O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
              "overlay %s, video_capture %s, render %ux%u, upscaling %s, dynamic %s, "
              "dynamic_floor %ux%u, texture_size %u, docked_output %u, fps_limit %u, "
-             "fourth_core %s, console_mode %s, performance_profile 0x%08x, diagnostics %s, "
-             "draw_timing %s, draw_dump_sticks %s",
+             "fourth_core %s, console_mode %s, language %s, performance_profile 0x%08x, "
+             "diagnostics %s, draw_timing %s, draw_dump_sticks %s",
              o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
              o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
              cfg->overlay == O2N_OVERLAY_MINI ? "mini" : cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
@@ -875,7 +879,7 @@ static void log_header(const O2nConfig *cfg, const char *game)
              cfg->console_mode == O2N_CONSOLE_HANDHELD ? "handheld"
              : cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked"
                                                        : "auto",
-             cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
+             cfg->language[0] ? cfg->language : "game", cfg->perf_profile, cfg->diagnostics ? "on" : "off", cfg->draw_timing ? "on" : "off",
              cfg->draw_dump_sticks ? "on" : "off");
     O2N_INFO("launcher image o2n at 0x%lx..0x%lx, heap base 0x%lx",
              (unsigned long)g_o2n_self_start, (unsigned long)g_o2n_self_end,
@@ -888,9 +892,18 @@ static void log_header(const O2nConfig *cfg, const char *game)
    for half a minute while the intro played, memory reclaim included). */
 #define SUP_SLOW_NS 1000000000ULL
 static uint32_t g_sup_slow_told;
+uint64_t g_o2n_sup_log_ticks, g_o2n_sup_reclaim_ticks;
+static u64 g_sup_step_t0; /* the tick the step in g_sup_step began at */
+
 static void sup_step_done(const char *what, u64 t0)
 {
-    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    const u64 took = armGetSystemTick() - t0;
+    if (strcmp(what, "log write") == 0) {
+        __atomic_add_fetch(&g_o2n_sup_log_ticks, took, __ATOMIC_RELAXED);
+    } else if (strcmp(what, "memory reclaim") == 0) {
+        __atomic_add_fetch(&g_o2n_sup_reclaim_ticks, took, __ATOMIC_RELAXED);
+    }
+    uint64_t ns = armTicksToNs(took);
     if (ns >= SUP_SLOW_NS && g_sup_slow_told < 64) {
         g_sup_slow_told++;
         O2N_INFO("supervisor: %s took %lu ms (frame %u)", what, (unsigned long)(ns / 1000000ULL),
@@ -899,11 +912,20 @@ static void sup_step_done(const char *what, u64 t0)
 }
 static const char *volatile g_sup_step = "start";
 static uint64_t g_sup_beat;
+
+/* For the frame pacing lines (graphics service thread): the two may be one
+   step apart. */
+const char *o2n_sup_step_now(uint64_t *since)
+{
+    *since = __atomic_load_n(&g_sup_step_t0, __ATOMIC_RELAXED);
+    return g_sup_step;
+}
 #define SUP_STEP(what, call)                                                                   \
     do {                                                                                       \
+        u64 sup_t0_ = armGetSystemTick();                                                      \
+        __atomic_store_n(&g_sup_step_t0, sup_t0_, __ATOMIC_RELAXED);                           \
         g_sup_step = what;                                                                     \
         g_o2n_step = what; /* the run watchdog's heartbeat */                                  \
-        u64 sup_t0_ = armGetSystemTick();                                                      \
         call;                                                                                  \
         sup_step_done(what, sup_t0_);                                                          \
     } while (0)
@@ -1183,6 +1205,102 @@ static void sup_census(void)
     o2n_nvn_s2_report();
     extern void o2n_nvn_clocks_log(void);
     o2n_nvn_clocks_log();
+}
+
+/* The SD card's traffic, every status round with some (STATUS_EVERY_NS): what
+   the runtime wrote in the window (the log, the shader lists, the pack store)
+   and how long the card's reads took by what they began near (o2n/cardq.h);
+   the run's totals every 30 s and at the end. A run then shows what the card
+   was asked to write, and whether its slow reads follow the writes. */
+static void sd_status(bool final)
+{
+    static O2nLogFileStats lw;
+    static O2nPackCardStats pw;
+    static uint64_t list_bytes0, list_writes0, list_ticks0, pieces0, piece_ticks0;
+    static uint64_t reads0[O2N_CARDQ_NEARS], ticks0[O2N_CARDQ_NEARS];
+    static u64 t_last;
+    static uint32_t rounds;
+    O2nCardQ *q = &g_o2n_cardq;
+    O2nLogFileStats l;
+    O2nPackCardStats p;
+    uint64_t list_bytes, list_writes, list_ticks;
+    o2n_logfile_stats(&l);
+    o2n_pack_card_stats(&p);
+    o2n_nvn_lists_stats(&list_bytes, &list_writes, &list_ticks);
+    const uint64_t pieces = __atomic_load_n(&q->pieces, __ATOMIC_RELAXED);
+    const uint64_t piece_ticks = __atomic_load_n(&q->piece_ticks, __ATOMIC_RELAXED);
+    uint64_t reads[O2N_CARDQ_NEARS], ticks[O2N_CARDQ_NEARS], most[O2N_CARDQ_NEARS];
+    uint64_t nreads = 0, nticks = 0;
+    for (uint32_t c = 0; c < O2N_CARDQ_NEARS; c++) {
+        reads[c] = __atomic_load_n(&q->near_reads[c], __ATOMIC_RELAXED);
+        ticks[c] = __atomic_load_n(&q->near_ticks[c], __ATOMIC_RELAXED);
+        most[c] = __atomic_exchange_n(&q->near_max[c], 0, __ATOMIC_RELAXED);
+        nreads += reads[c] - reads0[c];
+        nticks += ticks[c] - ticks0[c];
+    }
+    const u64 now = armGetSystemTick();
+#define SD_MS(t) ((unsigned long)(armTicksToNs(t) / 1000000ull))
+    if (nreads || l.writes != lw.writes || l.syncs != lw.syncs || p.writes != pw.writes ||
+        list_writes != list_writes0) {
+        O2N_INFO_LONG(
+            "SD card: in %lu ms the log wrote %lu KiB in %lu writes and %lu fsyncs (%lu ms, %lu ms "
+            "of them in the fsyncs), the shader lists %lu KiB in %lu writes (%lu ms), the pack "
+            "store %lu KiB in %lu writes of %lu pieces (%lu ms); %lu reads took %lu ms; the "
+            "longest read behind a store piece %lu ms (%lu reads), behind a log or list write "
+            "%lu ms (%lu), in the second after a store piece %lu ms (%lu), in the second after a "
+            "log or list write %lu ms (%lu), with no write near %lu ms (%lu)",
+            t_last ? SD_MS(now - t_last) : 0ul, (unsigned long)((l.bytes - lw.bytes) >> 10),
+            (unsigned long)(l.writes - lw.writes), (unsigned long)(l.syncs - lw.syncs),
+            SD_MS(l.write_ticks - lw.write_ticks + l.sync_ticks - lw.sync_ticks),
+            SD_MS(l.sync_ticks - lw.sync_ticks),
+            (unsigned long)((list_bytes - list_bytes0) >> 10),
+            (unsigned long)(list_writes - list_writes0), SD_MS(list_ticks - list_ticks0),
+            (unsigned long)((p.wrote - pw.wrote) >> 10), (unsigned long)(p.writes - pw.writes),
+            (unsigned long)(pieces - pieces0), SD_MS(piece_ticks - piece_ticks0),
+            (unsigned long)nreads, SD_MS(nticks), SD_MS(most[O2N_CARDQ_NEAR_STORE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_STORE] - reads0[O2N_CARDQ_NEAR_STORE]),
+            SD_MS(most[O2N_CARDQ_NEAR_FILE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_FILE] - reads0[O2N_CARDQ_NEAR_FILE]),
+            SD_MS(most[O2N_CARDQ_NEAR_AFTER_STORE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_AFTER_STORE] -
+                            reads0[O2N_CARDQ_NEAR_AFTER_STORE]),
+            SD_MS(most[O2N_CARDQ_NEAR_AFTER_FILE]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_AFTER_FILE] - reads0[O2N_CARDQ_NEAR_AFTER_FILE]),
+            SD_MS(most[O2N_CARDQ_NEAR_CLEAR]),
+            (unsigned long)(reads[O2N_CARDQ_NEAR_CLEAR] - reads0[O2N_CARDQ_NEAR_CLEAR]));
+    }
+    if (final || ++rounds % 6 == 0) {
+        O2N_INFO_LONG(
+            "SD card since the start: the log %lu KiB in %lu writes (%lu ms, the longest %lu ms) "
+            "and %lu fsyncs (%lu ms, the longest %lu ms), %lu of those rounds written at once "
+            "(a stop, a crash, HOME, a watchdog), %lu writes failed; the shader lists %lu KiB in "
+            "%lu writes (%lu ms); the pack store %lu MiB in %lu writes (%lu ms, the longest %lu "
+            "ms; %lu MiB of it ahead of need, the rest with memory short), %lu MiB read back in %lu reads (%lu ms); of the packed bytes freed since the "
+            "start %lu MiB were on the card only, %lu MiB had a copy there never read (their page "
+            "was still in memory), %lu MiB were in memory only; %lu store pages written gave "
+            "their copy up and took chunks again",
+            (unsigned long)(l.bytes >> 10), (unsigned long)l.writes, SD_MS(l.write_ticks),
+            SD_MS(l.write_max), (unsigned long)l.syncs, SD_MS(l.sync_ticks), SD_MS(l.sync_max),
+            (unsigned long)l.forced, (unsigned long)l.failed, (unsigned long)(list_bytes >> 10),
+            (unsigned long)list_writes, SD_MS(list_ticks), (unsigned long)(p.wrote >> 20),
+            (unsigned long)p.writes, SD_MS(p.write_ticks), SD_MS(p.write_max),
+            (unsigned long)(p.wrote_ahead >> 20), (unsigned long)(p.read_bytes >> 20), (unsigned long)p.reads, SD_MS(p.read_ticks),
+            (unsigned long)(p.freed_card >> 20), (unsigned long)(p.freed_both >> 20),
+            (unsigned long)(p.freed_ram >> 20), (unsigned long)p.reopened);
+    }
+#undef SD_MS
+    lw = l;
+    pw = p;
+    list_bytes0 = list_bytes;
+    list_writes0 = list_writes;
+    list_ticks0 = list_ticks;
+    pieces0 = pieces;
+    piece_ticks0 = piece_ticks;
+    for (uint32_t c = 0; c < O2N_CARDQ_NEARS; c++) {
+        reads0[c] = reads[c];
+        ticks0[c] = ticks[c];
+    }
+    t_last = now;
 }
 
 static void __attribute__((unused)) sup_wd_start(void)
@@ -1470,6 +1588,47 @@ static bool g_no_new_threads;
    waits for memory but the next pass for it must wait (o2n_reclaim_oom_ready). */
 #define SUPERVISE_OOM_NS 2000000ull
 
+/* While a thread waits for memory the supervisor comes round every 5 ms
+   (O2N_COMMIT_OOM_WAIT_NS), and each round wrote the log and flushed it to
+   the card. EVT210's three log writes of 1 to 2.6 s (frames 922, 1220 and
+   1579) all fell in such times, inside its "a map found no memory" spans,
+   with the card busy reading and writing packed memory; the supervisor ran
+   no reclaim pass for the waiting threads meanwhile. Then the log is
+   written once every SUP_LOG_OOM_NS, or at once with SUP_LOG_OOM_LINES lines
+   waiting (the ring holds 8192); otherwise every round, as before. The stop
+   path and the watchdogs write it as before. */
+#define SUP_LOG_OOM_NS 500000000ull
+#define SUP_LOG_OOM_LINES 2048u
+static uint64_t g_sup_log_put_off;
+
+/* The log, by its rule (o2n/logflush.h: every log_write_ms, an fsync every
+   log_sync_ms), then the shader lists the graphics service thread handed over:
+   with the log's writes, or before their rings fill. */
+static void sup_log_write(void)
+{
+    o2n_nvn_lists_write(o2n_logfile_tick());
+}
+
+/* Everything written and flushed now (the stop). */
+static void sup_log_flush(void)
+{
+    o2n_logfile_pump();
+    o2n_nvn_lists_write(true);
+}
+
+static bool sup_log_due(void)
+{
+    static u64 last;
+    const u64 now = armGetSystemTick();
+    if (__atomic_load_n(&g_o2n_commit.oom_want, __ATOMIC_ACQUIRE) && last &&
+        armTicksToNs(now - last) < SUP_LOG_OOM_NS && o2n_log_backlog() < SUP_LOG_OOM_LINES) {
+        g_sup_log_put_off++;
+        return false;
+    }
+    last = now;
+    return true;
+}
+
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
@@ -1493,6 +1652,7 @@ static void supervise(Handle game_thread)
     u64 last = armGetSystemTick();
     for (;;) {
         __atomic_add_fetch(&g_sup_beat, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_sup_step_t0, armGetSystemTick(), __ATOMIC_RELAXED);
         g_sup_step = "wait";
         if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
             break;
@@ -1555,6 +1715,8 @@ static void supervise(Handle game_thread)
         SUP_STEP("frame gap check", o2n_stall_gap_tick());
         /* one write of a diagnostic file, if one is queued */
         SUP_STEP("diagnostic file", o2n_diagfile_tick());
+        /* The charger, for the mode profiles (a psm call once a second). */
+        SUP_STEP("charger", o2n_modeprof_charger_tick());
         g_o2n_step = "status";
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
             last = armGetSystemTick();
@@ -1611,6 +1773,16 @@ static void supervise(Handle game_thread)
                 last_bytes = bytes;
                 last_ticks = ticks;
             }
+            {
+                static uint64_t told_off;
+                if (g_sup_log_put_off != told_off) {
+                    told_off = g_sup_log_put_off;
+                    O2N_INFO("supervisor: %lu rounds so far wrote no log while a thread waited "
+                             "for memory (the log goes out every %lu ms then)",
+                             (unsigned long)told_off,
+                             (unsigned long)(SUP_LOG_OOM_NS / 1000000ull));
+                }
+            }
             SUP_STATUS("commit status", o2n_commit_log_status(false));
             SUP_STATUS("phys status", o2n_gate_phys_status(false));
             SUP_STATUS("reclaim status", o2n_reclaim_log_status(false));
@@ -1620,6 +1792,7 @@ static void supervise(Handle game_thread)
                        o2n_nvn_pkg_status(false, o2n_commit_safe_reads() ? o2n_safe_copy : NULL));
             SUP_STATUS("stall check", o2n_stall_tick());
             SUP_STATUS("thread census", sup_census());
+            SUP_STATUS("sd status", sd_status(false));
             /* In case the game's start-up cleared module BSS after boot set
                the flag. */
             if (g_vib_flag && !*(volatile uint8_t *)(uintptr_t)g_vib_flag) {
@@ -1632,7 +1805,9 @@ static void supervise(Handle game_thread)
                 }
             }
         }
-        SUP_STEP("log write", o2n_logfile_pump());
+        if (sup_log_due()) {
+            SUP_STEP("log write", sup_log_write());
+        }
         g_o2n_step = "waiting";
     }
 
@@ -1646,7 +1821,7 @@ static void supervise(Handle game_thread)
     extern void o2n_nvn_gpu_stop_report(bool last);
     for (int k = 0; k < 20; k++) {
         o2n_nvn_gpu_stop_report(k == 19);
-        o2n_logfile_pump();
+        sup_log_flush();
         svcSleepThread(100000000ULL);
     }
     o2n_diagfile_finish(3000000000ULL);
@@ -1700,6 +1875,7 @@ static void supervise(Handle game_thread)
     o2n_zram_log_status(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_pkg_status(true, o2n_commit_safe_reads() ? o2n_safe_copy : NULL);
+    sd_status(true);
     o2n_logfile_pump();
 
     char summary[300], mem[64] = "";
@@ -1812,12 +1988,18 @@ static void focus_changed(int focus)
 {
     uint32_t op;
     if (focus != 3 || !o2n_gfx_service_handle() || o2n_gfx_busy(&op)) {
+        if (focus == 2 || focus == 3) {
+            o2n_logfile_request_sync();
+        }
         return;
     }
     uint32_t rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
     if (rc) {
         O2N_INFO("frame pacing: no summary of the last frames (0x%x)", rc);
     }
+    /* The supervisor's next round writes and flushes the log (o2n/logflush.h):
+       a run that is closed from HOME keeps its last lines. */
+    o2n_logfile_request_sync();
 }
 
 int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
@@ -1827,6 +2009,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     uint32_t rc;
     memset(&g_b, 0, sizeof(g_b));
     err[0] = 0;
+    /* The per-mode profile of the console's mode now (o2n/modeprof.h): the
+       boot runs with those settings; base keeps the file's for the live
+       switch (o2n_modeprof_init copies both). */
+    static O2nConfig mode_cfg;
+    const O2nConfig *base_cfg = cfg;
+    uint32_t boot_mode = o2n_modeprof_boot(base_cfg, &mode_cfg);
+    cfg = &mode_cfg;
     if (!envIsNso()) {
         /* Under hbloader the heap and the NPDM belong to the host process. */
         snprintf(err, errsz, "the runtime needs the game's installed NSP (this is the NRO build)");
@@ -1847,6 +2036,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_log_set_level(cfg->log_level);
     o2n_logfile_set_mirror(hooks ? hooks->print : NULL);
     log_header(cfg, game);
+    o2n_modeprof_log_boot(base_cfg, boot_mode);
     o2n_logfile_pump();
 
     /* 1. Self-test. */
@@ -2200,6 +2390,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_mesh_batch_ind must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->mesh_batch_ind_bad_line);
     }
+    if (gi->mesh_cond_ind_bad_line) {
+        FAIL("%s line %u: gpu_mesh_cond_ind must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->mesh_cond_ind_bad_line);
+    }
+    if (gi->mesh_empty_bad_line) {
+        FAIL("%s line %u: gpu_mesh_empty_skip must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->mesh_empty_bad_line);
+    }
     if (gi->tex_bind_bad_line) {
         FAIL("%s line %u: tex_bind_convert must be on or off", O2N_GAME_INFO_NAME,
              gi->tex_bind_bad_line);
@@ -2233,9 +2431,24 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: memory_pack_steady must be MiB, 0 to 1024", O2N_GAME_INFO_NAME,
              gi->memory_pack_steady_bad_line);
     }
+    if (gi->log_bad_line) {
+        FAIL("%s line %u: log_write_ms must be ms, 0 to %u, log_sync_ms ms, 0 to %u",
+             O2N_GAME_INFO_NAME, gi->log_bad_line, O2N_LOG_WRITE_MAX_MS, O2N_LOG_SYNC_MAX_MS);
+    }
+    o2n_logfile_set_rule(gi->log_write_ms, gi->log_sync_ms);
+    if (gi->log_write_ms) {
+        O2N_INFO("log file: written every %u ms or with %u KiB waiting, flushed (fsync) every %u "
+                 "ms; at once at a stop, a crash or HOME (log_write_ms, log_sync_ms)",
+                 gi->log_write_ms, O2N_LOG_HIGH_BYTES >> 10, gi->log_sync_ms);
+    } else {
+        O2N_INFO("log file: written and flushed every supervisor round (log_write_ms 0)");
+    }
     if (gi->memory_warp_bad_line) {
-        FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on or "
-             "off, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024",
+        FAIL("%s line %u: memory_pack_card must be MiB, 0 or 64 to 1024, memory_pack_burst on, "
+             "off, urgent or auto, memory_oom_wait seconds, 0 to 120, memory_pack_card_below MiB, 0 or 96 to 1024, "
+             "memory_pack_card_piece_kib KiB, 0 or 64 to 2048 in steps of 64, "
+             "memory_pack_card_layout log or scatter, memory_pack_card_read page or blob, "
+             "memory_pack_card_readahead pages, 0 to 15, memory_pack_card_warm on or off",
              O2N_GAME_INFO_NAME, gi->memory_warp_bad_line);
     }
     if (gi->memory_used_trim_bad_line) {
@@ -2945,7 +3158,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ro_setup(&g_b.opt);
     o2n_ro_set_patches(g_b.nro_patches, g_b.nro_patch_count, boot_text, &g_b.text);
     o2n_ro_set_entries(gi->game_log, gi->game_log_count, g_probes, g_probe_n);
-    o2n_ipc_set_language(gi->language);
+    const char *lang_from = NULL;
+    const char *lang = o2n_language(gi, cfg, &lang_from);
+    o2n_ipc_set_language(lang, lang_from);
     o2n_ipc_set_readable(o2n_gate_readable);
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
@@ -2957,9 +3172,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("settings: the game is told the console is %s at all times (console_mode)",
                  cfg->console_mode == O2N_CONSOLE_DOCKED ? "docked" : "handheld");
     }
-    if (gi->language[0]) {
-        O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
-                 gi->language);
+    if (lang[0] && gi->language[0] && lang_from && strcmp(lang_from, O2N_SETTINGS_NAME) == 0) {
+        O2N_INFO("%s: the game is told its language is %s (language; %s has %s)",
+                 O2N_SETTINGS_NAME, lang, O2N_GAME_INFO_NAME, gi->language);
+    } else if (lang[0]) {
+        O2N_INFO("%s: the game is told its language is %s (language)", lang_from, lang);
     }
     o2n_stall_set_dumps(gi->stall_dump, gi->stall_dump_count);
     o2n_game_log_set_peeks(gi->stall_dump, gi->stall_dump_count);
@@ -3300,6 +3517,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->mesh_batch_ind == O2N_MESH_BATCH_ON ? "on" : "alternate",
                  gi->mesh_batch == O2N_MESH_BATCH_OFF ? "; no effect: gpu_mesh_batch is off" : "");
     }
+    o2n_nvn_set_mesh_cond_ind(gi->mesh_cond_ind);
+    if (gi->mesh_cond_ind != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("%s: indirect mesh draws without a task shader under the game's conditional "
+                 "rendering run their mesh workgroups only when the condition holds%s "
+                 "(gpu_mesh_cond_ind %s)",
+                 O2N_GAME_INFO_NAME, gi->mesh_cond_ind == O2N_MESH_BATCH_ON ? "" : ", in turns",
+                 gi->mesh_cond_ind == O2N_MESH_BATCH_ON ? "on" : "alternate");
+    }
+    o2n_nvn_set_mesh_empty_skip(gi->mesh_empty);
+    if (gi->mesh_empty != O2N_MESH_BATCH_OFF) {
+        O2N_INFO("%s: an indirect mesh draw without a task shader that has no workgroup to run "
+                 "skips the mesh body in the one it runs anyway%s (gpu_mesh_empty_skip %s)",
+                 O2N_GAME_INFO_NAME, gi->mesh_empty == O2N_MESH_BATCH_ON ? "" : ", in turns",
+                 gi->mesh_empty == O2N_MESH_BATCH_ON ? "on" : "alternate");
+    }
     o2n_nvn_raw_on(gi->tex_bind);
     if (gi->tex_bind) {
         O2N_INFO("%s: textures the game writes and never flushes are converted when a command "
@@ -3389,6 +3621,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "is made, at most half the time (gpu_map_first)");
     }
     o2n_nvn_set_shader_prefetch(gi->shader_prefetch_mib);
+    o2n_nvn_set_code_ahead(gi->shader_code_ahead, gi->shader_code_small);
+    o2n_nvn_set_queue_scratch(gi->queue_scratch_kib);
+    if (!gi->shader_code_ahead) {
+        O2N_INFO("NVN: shader_code_ahead off: a shader load makes the next code block itself");
+    } else if (gi->shader_code_ahead == 1) {
+        O2N_INFO("NVN: shader_code_ahead half: the next code block is made at a present once half "
+                 "of the one in use is full (EVT217)");
+    }
+    if (!gi->shader_code_small) {
+        O2N_INFO("NVN: shader_code_small off: a load with no code block made ahead makes a whole "
+                 "block, waiting for memory if none is free");
+    }
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
                  gi->shader_prefetch_mib);
@@ -3581,15 +3825,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME, gi->mesh_thin_n);
     }
     if (gi->skip_n) {
-        /* The keys of lines whose option is off stay in. */
+        /* The keys of lines whose option is off stay in (and come back with
+           a mode profile that turns it on: o2n_modeprof_poll). */
         uint64_t skip[64];
-        uint32_t n = 0, by_opt = 0;
-        for (uint32_t i = 0; i < gi->skip_n; i++) {
-            if (!gi->skip_opt[i] || o2n_option_on(gi, cfg, gi->skip_opt[i] - 1u, NULL)) {
-                by_opt += gi->skip_opt[i] != 0;
-                skip[n++] = gi->skip[i];
-            }
-        }
+        uint32_t by_opt = 0;
+        uint32_t n = o2n_mode_skip_keys(gi, cfg, skip, &by_opt);
         if (n) {
             o2n_nvn_set_skip(skip, n);
         }
@@ -3795,7 +4035,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         const uint32_t card_mib = died ? 0 : gi->memory_pack_card_mib;
         const uint32_t oom_wait_s = died ? 0 : gi->memory_oom_wait_s;
         o2n_packcard_set(card_mib);
-        o2n_reclaim_set_burst(gi->memory_pack_burst != 0);
+        o2n_packcard_set_piece(gi->memory_pack_card_piece_kib);
+        o2n_pack_card_layout(gi->memory_pack_card_layout, gi->memory_pack_card_read,
+                             gi->memory_pack_card_readahead, gi->memory_pack_card_warm);
+        o2n_reclaim_set_burst(gi->memory_pack_burst);
         o2n_reclaim_set_card_below(gi->memory_pack_card_below_mib);
         /* The fork's memory paths (LZ4 packing, memory_pack_card,
            memory_oom_wait) and upstream's heap aliases and critical-section
@@ -3834,7 +4077,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_INFO("%s: memory_game_budget_mib %u%s", O2N_GAME_INFO_NAME, gi->memory_budget_mib,
                      gi->memory_budget_mib ? "" : " (the game is told all that looks free)");
             O2N_INFO("%s: memory_pack_card %u MiB, memory_pack_burst %s, memory_oom_wait %u s (%s)",
-                     O2N_GAME_INFO_NAME, card_mib, gi->memory_pack_burst ? "on" : "off",
+                     O2N_GAME_INFO_NAME, card_mib,
+                     gi->memory_pack_burst == 3   ? "auto"
+                     : gi->memory_pack_burst == 2 ? "urgent"
+                     : gi->memory_pack_burst      ? "on"
+                                                  : "off",
                      oom_wait_s,
                      g_o2n_commit.oom_aside
                          ? "a thread that finds no memory waits outside the exception"
@@ -3844,6 +4091,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      gi->memory_pack_card_below_mib
                          ? " (in play the card is written only with less free)"
                          : " (the card is written ahead of need)");
+            O2N_INFO("%s: memory_pack_card_piece_kib %u%s", O2N_GAME_INFO_NAME,
+                     gi->memory_pack_card_piece_kib,
+                     gi->memory_pack_card_piece_kib
+                         ? " (the card's writes go in pieces of that size, with room for its "
+                           "reads between them)"
+                         : " (each of the card's writes goes whole)");
             if (gi->zalias_probe) {
                 o2n_zalias_probe();
             }
@@ -3935,6 +4188,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
+    /* Before the service thread, which polls it at each present. */
+    o2n_modeprof_init(gi, base_cfg, cfg, boot_mode);
     g_o2n_gfx.draw_timing = cfg->draw_timing || gi->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
     g_o2n_gfx.record_buf = g_b.record;

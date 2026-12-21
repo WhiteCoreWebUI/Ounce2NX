@@ -48,8 +48,9 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 void o2n_reclaim_set_backoff(uint32_t ms);
 /* memory_pack_steady (o2n/config.h): 0 for none. Boot, before the game. */
 void o2n_reclaim_set_steady(uint32_t mib);
-/* memory_pack_burst (o2n/config.h). Boot, before the game. */
-void o2n_reclaim_set_burst(bool on);
+/* memory_pack_burst (o2n/config.h): 0 off, 1 on, 2 urgent. Boot, before the
+   game. */
+void o2n_reclaim_set_burst(uint32_t mode);
 
 /* memory_pack_card_below (o2n/cardwhen.h), boot. */
 void o2n_reclaim_set_card_below(uint32_t mib);

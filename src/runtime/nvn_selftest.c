@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "nvn_priv.h"
+#include "o2n/bcalias.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -2421,6 +2422,435 @@ out:
     return ok;
 }
 
+/* Render targets through an uncompressed alias of a block-compressed
+   texture (nvn_dk.c bca_view, include/o2n/bcalias.h; g_nvn_bca_test,
+   g_nvn_bca_test3): what a game does to encode BC textures on the GPU.
+   Textures in a pool of their own: BC4 32x128 with 3 levels (block heights
+   4, 2 and 1 GOBs) and BC1 72x40 with 2 levels (18x10 and 9x5 blocks:
+   widths that are no whole GOB), both of 8-byte blocks drawn as
+   RGBA16_Uint, BC7 40x24 with 2 levels, of 16-byte blocks drawn as
+   RGBA32_Uint, and a BC4 64x64 2D array of 4 layers with 2 levels (each
+   layer targeted alone, a layer stride apart); vol: instead a BC4 16x16 3D
+   texture of 4 slices with 2 levels (each slice targeted alone, the alias
+   the level's volume). Each level (and layer or slice) is first filled
+   with known blocks by a GPU copy, then bound as a render target through
+   the uncompressed view of that level and layer, and rows of its blocks
+   are cleared to their own values through scissors (even rows all but the
+   first block, odd rows all but the last), then every level and layer is
+   copied out as BC. Every block must read as cleared where a scissor
+   covered it and as filled elsewhere, in the targeted level and layer and
+   in the others (a wrong offset, row pitch, block height or layer stride
+   moves or spills the rows), and the BC4 texels written must decode (host
+   decoder) to the values their endpoints and indices give. Each step waits
+   for the GPU. */
+#define BCA_POOL 0x20000u
+#define BCA_SRC_OFF TEXEL_OFF /* the fill copies' source, in the self-test's pool */
+#define BCA_TEX 5u
+#define BCA_LEVELS 3u
+#define BCA_LAYERS 4u
+typedef struct {
+    int format, view, target; /* NVN */
+    uint32_t bpb;             /* bytes a block, bytes a texel of the view */
+    uint32_t w, h, layers, levels; /* layers: an array's layers, a 3D texture's slices */
+    uint32_t off;             /* in the pool */
+} BcaTex;
+static const BcaTex k_bca_tex[BCA_TEX] = {
+    {0x49, 0x2C, NVN_TARGET_2D, 8, 32, 128, 1, 3, 0},       /* R_BC4_Unorm as RGBA16_Uint */
+    {0x42, 0x2C, NVN_TARGET_2D, 8, 72, 40, 1, 2, 0x4000u},  /* RGBA_DXT1 as RGBA16_Uint */
+    {0x4D, 0x2F, NVN_TARGET_2D, 16, 40, 24, 1, 2, 0x8000u}, /* RGBA_BC7_Unorm as RGBA32_Uint */
+    {0x49, 0x2C, NVN_TARGET_2D_ARRAY, 8, 64, 64, 4, 2, 0x10000u}, /* BC4 2D array */
+    {0x49, 0x2C, NVN_TARGET_3D, 8, 16, 16, 4, 2, 0}, /* BC4 3D (vol: alone in the pool) */
+};
+
+/* The layers (an array's) or slices (a 3D texture's, at level l) of t. */
+static uint32_t bca_layers(uint32_t t, uint32_t l)
+{
+    const BcaTex *k = &k_bca_tex[t];
+    uint32_t n = k->target == NVN_TARGET_3D ? k->layers >> l : k->layers;
+    return n ? n : 1;
+}
+
+/* The block the fill copies put at (x, y) of a level and layer: never
+   zero. */
+static void bca_fill_block(uint32_t t, uint32_t l, uint32_t s, uint32_t x, uint32_t y,
+                           uint8_t *out)
+{
+    uint32_t v = 0x9E3779B9u ^ (s << 28 | t << 24 | l << 20 | y << 10 | x);
+    for (uint32_t i = 0; i < k_bca_tex[t].bpb; i++) {
+        v ^= v << 13;
+        v ^= v >> 17;
+        v ^= v << 5;
+        out[i] = (uint8_t)(v | 1u);
+    }
+}
+
+/* The BC4 endpoints of row y of level l, layer s: r0 > r1. */
+static void bca_bc4_ends(uint32_t l, uint32_t s, uint32_t y, uint32_t *r0, uint32_t *r1)
+{
+    *r0 = 200u - 3u * y - l - 7u * s;
+    *r1 = 10u + y + s;
+}
+
+/* The clear value of row y of level l, layer s: four 16-bit words
+   (RGBA16_Uint, the block's 8 bytes) or four 32-bit words (RGBA32_Uint, 16
+   bytes). BC4: endpoints r0 > r1, texel i's index (i + y + l + s) & 7.
+   BC1: two colours c0 > c1 and a row's indices. BC7: words of their own. */
+static void bca_row_value(uint32_t t, uint32_t l, uint32_t s, uint32_t y, uint32_t v[4])
+{
+    if (k_bca_tex[t].bpb == 16) {
+        for (uint32_t i = 0; i < 4; i++) {
+            v[i] = 0xB7000000u | s << 20 | i << 16 | l << 12 | y << 4 | 0x5u;
+        }
+    } else if (k_bca_tex[t].format == 0x49) {
+        uint32_t r0, r1;
+        bca_bc4_ends(l, s, y, &r0, &r1);
+        uint64_t idx = 0;
+        for (uint32_t i = 0; i < 16; i++) {
+            idx |= (uint64_t)((i + y + l + s) & 7u) << (3 * i);
+        }
+        v[0] = r0 | r1 << 8;
+        v[1] = (uint32_t)(idx & 0xFFFF);
+        v[2] = (uint32_t)(idx >> 16 & 0xFFFF);
+        v[3] = (uint32_t)(idx >> 32 & 0xFFFF);
+    } else {
+        uint32_t idx = 0xE4E4E4E4u ^ (y * 0x01010101u + l + (s << 4));
+        v[0] = 0x8000u + (y << 6) + (l << 12) + s;
+        v[1] = 0x0400u + y + l;
+        v[2] = idx & 0xFFFF;
+        v[3] = idx >> 16;
+    }
+}
+
+static void bca_value_bytes(uint32_t t, const uint32_t v[4], uint8_t *out)
+{
+    uint32_t n = k_bca_tex[t].bpb / 4; /* bytes a channel */
+    for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t k = 0; k < n; k++) {
+            out[n * i + k] = (uint8_t)(v[i] >> (8 * k));
+        }
+    }
+}
+
+/* Whether the clears cover block (x, y) of a level w blocks wide. */
+static bool bca_covered(uint32_t x, uint32_t y, uint32_t w)
+{
+    return (y & 1) ? x + 1 < w : x >= 1;
+}
+
+/* A view of level l (and layer or slice s of an array or 3D texture). */
+static void bca_set_view(void *view, uint32_t t, uint32_t l, uint32_t s,
+                         void (*defaults)(void *), void (*levels)(void *, int, int),
+                         void (*layers)(void *, int, int))
+{
+    defaults(view);
+    levels(view, (int)l, 1);
+    if (k_bca_tex[t].target != NVN_TARGET_2D) {
+        layers(view, (int)s, 1);
+    }
+}
+
+static bool bca_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem, bool vol,
+                     const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferCopyBufferToTexture, void, void *, uint64_t, const void *, const void *,
+       const NvnCopyRegion *, int);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
+       const void *const *, const void *, const void *);
+    FN(nvnCommandBufferSetScissor, void, void *, int, int, int, int);
+    FN(nvnCommandBufferClearColorui, void, void *, int, const uint32_t *, int);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetTarget, void, void *, int);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetSize3D, void, void *, int, int, int);
+    FN(nvnTextureBuilderSetLevels, void, void *, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureBuilderGetStorageSize, size_t, const void *);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+    FN(nvnTextureViewSetDefaults, void, void *);
+    FN(nvnTextureViewSetLevels, void, void *, int, int);
+    FN(nvnTextureViewSetLayers, void, void *, int, int);
+    FN(nvnTextureViewSetFormat, void, void *, int);
+
+    static Blob bp, pb, cmd, tb, tex[BCA_TEX], view;
+    bool ok = false, have_p = false, have_cmd = false, have_t[BCA_TEX] = {false};
+    uint8_t *m = memalign(BCA_POOL, BCA_POOL);
+    void *ctl = malloc(CTL_SIZE);
+    /* Each level's and layer's blocks, packed: where they lie in the fill
+       source (src_at) and in the readback area (rb_at) of readback round
+       round[t][s] (the readback area holds VP_RB_SIZE bytes a round). */
+    static uint32_t src_at[BCA_TEX][BCA_LAYERS][BCA_LEVELS], rb_at[BCA_TEX][BCA_LAYERS][BCA_LEVELS];
+    uint8_t round[BCA_TEX][BCA_LAYERS];
+    uint32_t bw[BCA_TEX][BCA_LEVELS], bh[BCA_TEX][BCA_LEVELS];
+    bool in[BCA_TEX];
+    uint32_t rounds = 0;
+    *got = 0;
+    *step = "memory";
+    if (!m || !ctl) {
+        goto out;
+    }
+    memset(m, 0, BCA_POOL);
+    armDCacheFlush(m, BCA_POOL);
+    *step = "pool";
+    nvnMemoryPoolBuilderSetDefaults(&pb);
+    nvnMemoryPoolBuilderSetDevice(&pb, dev);
+    nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_CPU_UNCACHED | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&pb, m, BCA_POOL);
+    if (!(have_p = nvnMemoryPoolInitialize(&bp, &pb))) {
+        goto out;
+    }
+    *step = "textures";
+    uint32_t total = 0, rb = VP_RB_SIZE;
+    for (uint32_t t = 0; t < BCA_TEX; t++) {
+        const BcaTex *k = &k_bca_tex[t];
+        in[t] = (k->target == NVN_TARGET_3D) == vol;
+        if (!in[t]) {
+            continue;
+        }
+        nvnTextureBuilderSetDefaults(&tb);
+        nvnTextureBuilderSetDevice(&tb, dev);
+        nvnTextureBuilderSetFormat(&tb, k->format);
+        if (k->target == NVN_TARGET_2D) {
+            nvnTextureBuilderSetSize2D(&tb, (int)k->w, (int)k->h);
+        } else {
+            nvnTextureBuilderSetTarget(&tb, k->target);
+            nvnTextureBuilderSetSize3D(&tb, (int)k->w, (int)k->h, (int)k->layers);
+        }
+        nvnTextureBuilderSetLevels(&tb, (int)k->levels);
+        nvnTextureBuilderSetStorage(&tb, &bp, k->off);
+        if (k->off + nvnTextureBuilderGetStorageSize(&tb) > BCA_POOL ||
+            !(have_t[t] = nvnTextureInitialize(&tex[t], &tb))) {
+            goto out;
+        }
+        for (uint32_t l = 0; l < k->levels; l++) {
+            bw[t][l] = o2n_bca_side(k->w, l, 4);
+            bh[t][l] = o2n_bca_side(k->h, l, 4);
+        }
+        for (uint32_t s = 0; s < k->layers; s++) {
+            uint32_t n = 0; /* the layer's bytes, its levels 256-byte aligned for the copies */
+            for (uint32_t l = 0; l < k->levels; l++) {
+                n += s < bca_layers(t, l) ? (bw[t][l] * bh[t][l] * k->bpb + 255u) & ~255u : 0;
+            }
+            if (n > VP_RB_SIZE) {
+                goto out;
+            }
+            if (rb + n > VP_RB_SIZE) {
+                rounds++;
+                rb = 0;
+            }
+            round[t][s] = (uint8_t)(rounds - 1);
+            for (uint32_t l = 0; l < k->levels; l++) {
+                if (s >= bca_layers(t, l)) {
+                    continue;
+                }
+                uint32_t b = (bw[t][l] * bh[t][l] * k->bpb + 255u) & ~255u;
+                src_at[t][s][l] = total;
+                rb_at[t][s][l] = rb;
+                total += b;
+                rb += b;
+            }
+        }
+    }
+    if (total > CMD_OFF - BCA_SRC_OFF) {
+        goto out;
+    }
+    uint8_t *src = mem + BCA_SRC_OFF;
+    for (uint32_t t = 0; t < BCA_TEX; t++) {
+        for (uint32_t l = 0; in[t] && l < k_bca_tex[t].levels; l++) {
+            for (uint32_t s = 0; s < bca_layers(t, l); s++) {
+                for (uint32_t y = 0; y < bh[t][l]; y++) {
+                    for (uint32_t x = 0; x < bw[t][l]; x++) {
+                        bca_fill_block(t, l, s, x, y,
+                                       src + src_at[t][s][l] +
+                                           (y * bw[t][l] + x) * k_bca_tex[t].bpb);
+                    }
+                }
+            }
+        }
+    }
+    armDCacheFlush(src, total);
+    *step = "command buffer";
+    uint64_t base = nvnMemoryPoolGetBufferAddress(pool);
+    if (!base || !(have_cmd = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec r = {queue,
+               sync,
+               pool,
+               &cmd,
+               mem,
+               0,
+               nvnCommandBufferAddCommandMemory,
+               nvnCommandBufferBeginRecording,
+               nvnCommandBufferEndRecording,
+               nvnQueueSubmitCommands,
+               nvnQueueFenceSync,
+               nvnQueueFlush,
+               nvnSyncWait,
+               nvnMemoryPoolInvalidateMappedRange};
+    if (2 + rounds > (POOL_SIZE - VP_CMD_OFF) / VP_CMD_SIZE) {
+        goto out; /* each recording takes command memory of its own */
+    }
+    *step = "fill copies";
+    vp_begin(&r);
+    for (uint32_t t = 0; t < BCA_TEX; t++) {
+        for (uint32_t l = 0; in[t] && l < k_bca_tex[t].levels; l++) {
+            for (uint32_t s = 0; s < bca_layers(t, l); s++) {
+                bca_set_view(&view, t, l, s, nvnTextureViewSetDefaults,
+                             nvnTextureViewSetLevels, nvnTextureViewSetLayers);
+                const NvnCopyRegion rg = {0, 0, 0, (int)o2n_bca_side(k_bca_tex[t].w, l, 1),
+                                          (int)o2n_bca_side(k_bca_tex[t].h, l, 1), 1};
+                nvnCommandBufferCopyBufferToTexture(&cmd, base + BCA_SRC_OFF + src_at[t][s][l],
+                                                    &tex[t], &view, &rg, 0);
+            }
+        }
+    }
+    if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+        goto out;
+    }
+    *step = "clears through the alias";
+    vp_begin(&r);
+    for (uint32_t t = 0; t < BCA_TEX; t++) {
+        for (uint32_t l = 0; in[t] && l < k_bca_tex[t].levels; l++) {
+            for (uint32_t s = 0; s < bca_layers(t, l); s++) {
+                bca_set_view(&view, t, l, s, nvnTextureViewSetDefaults,
+                             nvnTextureViewSetLevels, nvnTextureViewSetLayers);
+                nvnTextureViewSetFormat(&view, k_bca_tex[t].view);
+                const void *ct[1] = {&tex[t]}, *cv[1] = {&view};
+                nvnCommandBufferSetRenderTargets(&cmd, 1, ct, cv, NULL, NULL);
+                for (uint32_t y = 0; y < bh[t][l]; y++) {
+                    uint32_t v[4];
+                    bca_row_value(t, l, s, y, v);
+                    nvnCommandBufferSetScissor(&cmd, (y & 1) ? 0 : 1, (int)y,
+                                               (int)bw[t][l] - 1, 1);
+                    nvnCommandBufferClearColorui(&cmd, 0, v, 0xF);
+                }
+            }
+        }
+    }
+    if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+        goto out;
+    }
+    for (uint32_t rd = 0; rd < rounds; rd++) {
+        *step = "copies out";
+        vp_begin(&r);
+        for (uint32_t t = 0; t < BCA_TEX; t++) {
+            for (uint32_t l = 0; in[t] && l < k_bca_tex[t].levels; l++) {
+                for (uint32_t s = 0; s < bca_layers(t, l); s++) {
+                    if (round[t][s] != rd) {
+                        continue;
+                    }
+                    bca_set_view(&view, t, l, s, nvnTextureViewSetDefaults,
+                                 nvnTextureViewSetLevels, nvnTextureViewSetLayers);
+                    const NvnCopyRegion rg = {0, 0, 0, (int)o2n_bca_side(k_bca_tex[t].w, l, 1),
+                                              (int)o2n_bca_side(k_bca_tex[t].h, l, 1), 1};
+                    nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[t], &view, &rg,
+                                                        base + VP_RB_OFF + rb_at[t][s][l], 0);
+                }
+            }
+        }
+        if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+            goto out;
+        }
+        for (uint32_t t = 0; t < BCA_TEX; t++) {
+            for (uint32_t l = 0; in[t] && l < k_bca_tex[t].levels; l++) {
+                for (uint32_t s = 0; s < bca_layers(t, l); s++) {
+                    if (round[t][s] != rd) {
+                        continue;
+                    }
+                    for (uint32_t y = 0; y < bh[t][l]; y++) {
+                        for (uint32_t x = 0; x < bw[t][l]; x++) {
+                            uint32_t n = k_bca_tex[t].bpb;
+                            const uint8_t *b =
+                                mem + VP_RB_OFF + rb_at[t][s][l] + (y * bw[t][l] + x) * n;
+                            uint8_t want[16];
+                            uint32_t v[4];
+                            bool cov = bca_covered(x, y, bw[t][l]);
+                            if (cov) {
+                                bca_row_value(t, l, s, y, v);
+                                bca_value_bytes(t, v, want);
+                            } else {
+                                bca_fill_block(t, l, s, x, y, want);
+                            }
+                            if (memcmp(b, want, n)) {
+                                *step = cov ? "a block cleared through the alias"
+                                            : "a block the clears did not cover";
+                                memcpy(got, b, 4);
+                                O2N_ERR("NVN self-test: alias: texture %u level %u layer %u "
+                                        "block %u,%u reads %02x%02x%02x%02x%02x%02x%02x%02x, "
+                                        "expected %02x%02x%02x%02x%02x%02x%02x%02x",
+                                        t, l, s, x, y, b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+                                        b[7], want[0], want[1], want[2], want[3], want[4],
+                                        want[5], want[6], want[7]);
+                                goto out;
+                            }
+                            if (!cov || k_bca_tex[t].format != 0x49) {
+                                continue;
+                            }
+                            /* The texels the endpoints and indices give. */
+                            uint8_t dec[16];
+                            o2n_bc4_decode(b, dec);
+                            uint32_t r0, r1;
+                            bca_bc4_ends(l, s, y, &r0, &r1);
+                            for (uint32_t i = 0; i < 16; i++) {
+                                uint32_t k = (i + y + l + s) & 7u;
+                                uint32_t e = k == 0   ? r0
+                                             : k == 1 ? r1
+                                                      : ((8u - k) * r0 + (k - 1u) * r1 + 3u) / 7u;
+                                if (dec[i] != e) {
+                                    *step = "a BC4 texel decoded from a cleared block";
+                                    *got = (uint32_t)dec[i] << 8 | e;
+                                    goto out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *step = "done";
+    ok = true;
+out:
+    for (uint32_t t = 0; t < BCA_TEX; t++) {
+        if (have_t[t]) {
+            nvnTextureFinalize(&tex[t]);
+        }
+    }
+    if (have_cmd) {
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (have_p) {
+        nvnMemoryPoolFinalize(&bp);
+    }
+    free(ctl);
+    free(m);
+    return ok;
+}
+
 static bool run(uint32_t *pixel)
 {
     FN(nvnDeviceBuilderSetDefaults, void, void *);
@@ -2788,6 +3218,46 @@ static bool run(uint32_t *pixel)
         /* After both runs: each sets the verdict to 0 when it ends. */
         __atomic_store_n(&g_nvn_cut_cpu_test, ccpu ? 1 : 2, __ATOMIC_RELEASE);
         __atomic_store_n(&g_nvn_cut_test, cok ? 1 : 2, __ATOMIC_RELEASE);
+    }
+    {
+        /* Its verdict decides whether render targets, clears and copies
+           through an uncompressed view of a block-compressed texture are
+           drawn (nvn_dk.c bca_view); it does not fail the self-test. */
+        const char *bstep = "start";
+        uint32_t bgot = 0;
+        __atomic_store_n(&g_nvn_bca_test, 3, __ATOMIC_RELEASE);
+        bool bok = bca_test(&dev, &queue, &sync, &pool, mem, false, &bstep, &bgot);
+        __atomic_store_n(&g_nvn_bca_test, bok ? 1 : 2, __ATOMIC_RELEASE);
+        if (bok) {
+            O2N_INFO("NVN self-test: render targets through an uncompressed alias of "
+                     "block-compressed textures work (BC4 32x128 levels 0 to 2 and BC1 72x40 "
+                     "levels 0 and 1 cleared as RGBA16_Uint, BC7 40x24 levels 0 and 1 as "
+                     "RGBA32_Uint, a BC4 64x64 2D array of 4 layers, levels 0 and 1, layer by "
+                     "layer as RGBA16_Uint, by rows, copied out as BC: every block as cleared "
+                     "or as filled before, BC4 texels decode as written)");
+        } else {
+            O2N_ERR("NVN self-test: render targets through an uncompressed alias of "
+                    "block-compressed textures FAILED at \"%s\" (0x%08x); such views stay "
+                    "skipped",
+                    bstep, bgot);
+        }
+        /* 3D textures on their own verdict (g_nvn_bca_test3): the alias is
+           the level's volume, its slice bound as for the texture. */
+        bstep = "start";
+        bgot = 0;
+        __atomic_store_n(&g_nvn_bca_test3, 3, __ATOMIC_RELEASE);
+        bool vok = bok && bca_test(&dev, &queue, &sync, &pool, mem, true, &bstep, &bgot);
+        __atomic_store_n(&g_nvn_bca_test3, vok ? 1 : 2, __ATOMIC_RELEASE);
+        if (vok) {
+            O2N_INFO("NVN self-test: render targets through an uncompressed alias of "
+                     "block-compressed 3D textures work (BC4 16x16 of 4 slices, levels 0 and "
+                     "1, slice by slice as RGBA16_Uint, copied out as BC)");
+        } else if (bok) {
+            O2N_ERR("NVN self-test: render targets through an uncompressed alias of "
+                    "block-compressed 3D textures FAILED at \"%s\" (0x%08x); such views of 3D "
+                    "textures stay skipped",
+                    bstep, bgot);
+        }
     }
     if (g_o2n_gfx.diagnostics) {
         const char *rstep = "start";

@@ -41,9 +41,35 @@ uint64_t o2n_packcard_start(void);
 /* The supervisor: size bytes at from to offset off, at a low priority among
    the card's users. 0, or fs's result. */
 uint32_t o2n_packcard_write(uint64_t off, const void *from, uint32_t size);
+/* Several writes as one (memory_pack_card_layout = log: pages from all over
+   the store to slots one after the other): in pieces as o2n_packcard_write,
+   the pause for reads before each piece after the first of all. 0, or the
+   first failure (the rest is not written). */
+typedef struct {
+    uint64_t off;
+    const void *from;
+    uint32_t size;
+} O2nPackcardIo;
+uint32_t o2n_packcard_writev(const O2nPackcardIo *v, uint32_t n);
+/* The store's writes so far, one fsFileWrite (a piece) each: how many, their
+   bytes, those that began where the one before ended and their bytes, by size
+   (under 128 KiB, under 512 KiB, more), their ticks and the longest.
+   Supervisor. */
+typedef struct {
+    uint64_t ios, bytes, seq_ios, seq_bytes, small, mid, big, ticks, max_ticks;
+} O2nPackcardIoStats;
+void o2n_packcard_io_stats(O2nPackcardIoStats *t);
 /* The writes from here on go before the game's own reads of the card, not behind
    them (memory is short: what they write is what the game waits for). */
 void o2n_packcard_hurry(bool on);
+/* memory_pack_card_piece_kib (boot): a write goes in pieces of that many KiB,
+   and before each piece after the first it waits while the card's reads are in
+   flight, a short time at most (o2n/cardq.h); 0: one write. piece: in bytes. */
+void o2n_packcard_set_piece(uint32_t kib);
+uint32_t o2n_packcard_piece(void);
+/* The supervisor: while on (a map found no memory, or a thread waits for it),
+   the pieces follow each other without waiting for reads. */
+void o2n_packcard_urgent(bool on);
 /* One read of the file, on any thread, the exception entry's included: the
    request is built in the thread's message buffer, whose bytes the caller
    keeps (pack.c card_fetch). General registers only. */

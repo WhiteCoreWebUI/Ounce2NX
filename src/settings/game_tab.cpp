@@ -81,6 +81,12 @@ class GameTab : public Page
         if (g.hasInfo) {
             o2n_config_prune_options(&cfg, gi);
         }
+        perMode = o2n_per_mode_on(&cfg);
+        char lang[16];
+        if (o2n_ui_console_language(lang, sizeof(lang))) {
+            consoleLang = lang;
+        }
+        syncView();
         nrows = g.hasInfo ? o2n_option_rows(gi, rows, O2N_OPTION_MAX) : 0;
         build(g);
         refreshAll();
@@ -128,6 +134,44 @@ class GameTab : public Page
     uint32_t nrows = 0;
     O2nContent onCard; // the game's versions and DLC on the SD card
     std::deque<Setting> settings; // rows keep references to their own element
+    // Settings per mode (the profile sections in settings.ini, sys-clk's
+    // handheld, handheld_charging, handheld_charging_usb,
+    // handheld_charging_official and docked): with them on, the per-mode rows
+    // show and change modeCfg, the settings of the profile editMode
+    // (o2n_mode_view), which save() stores as that profile's section.
+    bool perMode = false;
+    uint32_t editMode = O2N_MODE_HANDHELD;
+    O2nConfig modeCfg;
+    std::string consoleLang; // the console's language code, "" when unknown
+
+    // The settings the per-mode rows show and change.
+    O2nConfig* pm()
+    {
+        return perMode ? &modeCfg : &cfg;
+    }
+
+    void syncView()
+    {
+        if (perMode) {
+            o2n_mode_view(giLoaded, &cfg, editMode, &modeCfg);
+        }
+    }
+
+    // A per-mode row's note, with "applies at the next start" when its
+    // choice in this mode waits for that.
+    std::string modeNote(const std::string& n, bool waits)
+    {
+        if (!perMode || !waits) {
+            return n;
+        }
+        std::string w = o2n_mode_waits_note(editMode);
+        return n.empty() ? w : n + ". " + w;
+    }
+
+    bool rowWaits(uint32_t key)
+    {
+        return perMode && o2n_mode_row_waits(giLoaded, &cfg, editMode, key);
+    }
 
     void refreshAll()
     {
@@ -138,9 +182,13 @@ class GameTab : public Page
 
     void save()
     {
+        if (perMode && !o2n_mode_view_store(giLoaded, &cfg, editMode, &modeCfg)) {
+            noRoom();
+        }
         if (!o2n_config_save(&cfg, path.c_str())) {
             alert("Couldn't save", "Could not write " + path + ".");
         }
+        syncView();
         refreshAll();
     }
 
@@ -166,6 +214,7 @@ class GameTab : public Page
         // screen, the FPS limit, dynamic resolution and its floor, the
         // texture size, then the game's other shader swaps.
         content->addView(section("Graphics"));
+        addPerMode();
         bool sized = g.hasInfo && o2n_graphics_rows(gi);
         if (sized) {
             addRenderRow();
@@ -200,6 +249,7 @@ class GameTab : public Page
 
         content->addView(section("Console"));
         addConsoleMode();
+        addLanguage();
         addPerfProfile();
 
         content->addView(section("Extras"));
@@ -268,6 +318,73 @@ class GameTab : public Page
         return c;
     }
 
+    // Settings per mode: the toggle, and which profile's settings the
+    // per-mode rows below show (only while it is on). Turning it on saves
+    // nothing until a row changes; turning it off drops every section.
+    void addPerMode()
+    {
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto cell = new brls::BooleanCell();
+        cell->init("Settings per mode", perMode, [this](bool on) {
+            if (on) {
+                perMode = true;
+                editMode = O2N_MODE_HANDHELD;
+                syncView();
+            } else if (!o2n_per_mode_on(&cfg)) {
+                perMode = false;
+            } else {
+                confirm("Drop the settings per mode (handheld, charging and docked)? Every "
+                        "mode then uses the same settings again.",
+                        "Drop",
+                        [this] {
+                            o2n_per_mode_clear(&cfg);
+                            perMode = false;
+                            save();
+                        },
+                        true);
+            }
+            refreshAll();
+        });
+        s.cell = cell;
+        s.refresh = [this, cell, &s] {
+            cell->setOn(perMode, false);
+            setNote(s, perMode ? "Handheld, charging and docked can each keep their own graphics "
+                                 "and game options, as sys-clk's profiles. The game switches "
+                                 "when the console is docked or a charger goes in or out"
+                               : "One set of settings for handheld, charging and docked");
+        };
+        addSetting(content, s);
+
+        settings.emplace_back();
+        Setting& m = settings.back();
+        auto modes = new brls::SelectorCell();
+        std::vector<std::string> labels;
+        for (uint32_t i = 0; i < o2n_mode_choice_count(); i++) {
+            labels.push_back(o2n_mode_label(o2n_mode_choice(i)));
+        }
+        modes->init("Settings for", labels, (int)o2n_mode_choice_index(editMode),
+                    [this](int i) {
+                        editMode = o2n_mode_choice((uint32_t)i);
+                        syncView();
+                        refreshAll();
+                    });
+        m.cell = modes;
+        m.refresh = [this, modes, &m] {
+            modes->setSelection((int)o2n_mode_choice_index(editMode), true);
+            modes->getParent()->setVisibility(perMode ? brls::Visibility::VISIBLE
+                                                      : brls::Visibility::GONE);
+            // What this profile falls back to: a charger profile to
+            // Handheld (charging), that one to Handheld, those and Docked
+            // to the shared settings.
+            char n[160];
+            o2n_mode_fallback_note(&cfg, editMode, n, sizeof(n));
+            setNote(m, std::string(n) + ". The resolution, FPS, texture and game option rows "
+                                        "show and change this profile's settings");
+        };
+        addSetting(content, m);
+    }
+
     void addOptionRow(uint32_t r)
     {
         settings.emplace_back();
@@ -277,23 +394,23 @@ class GameTab : public Page
         const O2nOptionRow* row = &rows[r];
         if (!row->group) {
             auto cell = new brls::BooleanCell();
-            cell->init(title, o2n_option_row_choice(gi, &cfg, row) != 0, [this, row](bool on) {
-                if (!o2n_option_row_set(gi, &cfg, row, on ? 1 : 0)) {
+            cell->init(title, o2n_option_row_choice(gi, pm(), row) != 0, [this, row](bool on) {
+                if (!o2n_option_row_set(gi, pm(), row, on ? 1 : 0)) {
                     noRoom();
                 }
                 save();
             });
             s.cell = cell;
             s.refresh = [this, row, cell, &s] {
-                cell->setOn(o2n_option_row_choice(gi, &cfg, row) != 0, false);
+                cell->setOn(o2n_option_row_choice(gi, pm(), row) != 0, false);
                 char n[256];
-                o2n_option_row_note(gi, &cfg, row, n, sizeof(n));
-                setNote(s, n);
+                o2n_option_row_note(gi, pm(), row, n, sizeof(n));
+                setNote(s, modeNote(n, o2n_mode_option_row_waits(gi, row)));
             };
         } else {
             auto cell = new brls::SelectorCell();
-            cell->init(title, choices(row), o2n_option_row_choice(gi, &cfg, row), [this, row](int c) {
-                if (!o2n_option_row_set(gi, &cfg, row, c)) {
+            cell->init(title, choices(row), o2n_option_row_choice(gi, pm(), row), [this, row](int c) {
+                if (!o2n_option_row_set(gi, pm(), row, c)) {
                     noRoom();
                 }
                 save();
@@ -301,10 +418,10 @@ class GameTab : public Page
             s.cell = cell;
             s.refresh = [this, row, cell, &s] {
                 cell->setData(choices(row));
-                cell->setSelection(o2n_option_row_choice(gi, &cfg, row), true);
+                cell->setSelection(o2n_option_row_choice(gi, pm(), row), true);
                 char n[256];
-                o2n_option_row_note(gi, &cfg, row, n, sizeof(n));
-                setNote(s, n);
+                o2n_option_row_note(gi, pm(), row, n, sizeof(n));
+                setNote(s, modeNote(n, o2n_mode_option_row_waits(gi, row)));
             };
         }
         addSetting(content, s);
@@ -315,7 +432,7 @@ class GameTab : public Page
         std::vector<std::string> v;
         for (uint32_t c = 0; c < o2n_option_row_choices(row); c++) {
             char t[64];
-            o2n_option_row_value(gi, &cfg, row, (int)c, t, sizeof(t));
+            o2n_option_row_value(gi, pm(), row, (int)c, t, sizeof(t));
             v.push_back(t);
         }
         return v;
@@ -331,15 +448,15 @@ class GameTab : public Page
             v.push_back(f ? std::to_string(f) + " fps" : "Off");
         }
         auto cell = new brls::SelectorCell();
-        cell->init("FPS limit", v, (int)o2n_fps_choice_index(giLoaded, cfg.fps_limit),
+        cell->init("FPS limit", v, (int)o2n_fps_choice_index(giLoaded, pm()->fps_limit),
                    [this](int i) {
-                       cfg.fps_limit = o2n_fps_choice_value(giLoaded, (uint32_t)i);
+                       pm()->fps_limit = o2n_fps_choice_value(giLoaded, (uint32_t)i);
                        save();
                    });
         s.cell = cell;
         s.refresh = [this, cell, &s] {
-            cell->setSelection((int)o2n_fps_choice_index(giLoaded, cfg.fps_limit), true);
-            setNote(s, o2n_fps_note(giLoaded, &cfg));
+            cell->setSelection((int)o2n_fps_choice_index(giLoaded, pm()->fps_limit), true);
+            setNote(s, modeNote(o2n_fps_note(giLoaded, pm()), rowWaits(O2N_MODE_SET_FPS)));
         };
         addSetting(content, s);
     }
@@ -348,7 +465,8 @@ class GameTab : public Page
     // choice sets, its note and whether it does nothing now (warning colour).
     void addGraphicsRow(const std::string& title, std::vector<std::string> values,
                         std::function<int()> get, std::function<void(int)> set,
-                        std::function<void(char*, size_t)> about, std::function<bool()> idle)
+                        std::function<void(char*, size_t)> about, std::function<bool()> idle,
+                        uint32_t modeKey)
     {
         settings.emplace_back();
         Setting& s = settings.back();
@@ -358,13 +476,13 @@ class GameTab : public Page
             save();
         });
         s.cell = cell;
-        s.refresh = [cell, get, about, idle, &s] {
+        s.refresh = [this, cell, get, about, idle, modeKey, &s] {
             cell->setSelection(get(), true);
             bool off = idle();
             cell->setDetailTextColor(off ? color::warn() : color::accent());
             char n[256];
             about(n, sizeof(n));
-            setNote(s, n, off ? color::warn() : color::secondary());
+            setNote(s, modeNote(n, rowWaits(modeKey)), off ? color::warn() : color::secondary());
         };
         addSetting(content, s);
     }
@@ -385,10 +503,10 @@ class GameTab : public Page
     void addRenderRow()
     {
         addGraphicsRow(
-            "Render resolution", sizes(0), [this] { return (int)o2n_render_choice(gi, &cfg); },
-            [this](int i) { o2n_render_set(gi, &cfg, (uint32_t)i); },
-            [this](char* n, size_t sz) { o2n_render_note(gi, &cfg, n, sz); },
-            [] { return false; });
+            "Render resolution", sizes(0), [this] { return (int)o2n_render_choice(gi, pm()); },
+            [this](int i) { o2n_render_set(gi, pm(), (uint32_t)i); },
+            [this](char* n, size_t sz) { o2n_render_note(gi, pm(), n, sz); },
+            [] { return false; }, O2N_MODE_SET_RENDER);
     }
 
     void addUpscaleRow()
@@ -400,10 +518,10 @@ class GameTab : public Page
             v.push_back(t);
         }
         addGraphicsRow(
-            "Upscaling", v, [this] { return (int)o2n_upscale_choice(gi, &cfg); },
-            [this](int i) { o2n_upscale_set(gi, &cfg, (uint32_t)i); },
-            [this](char* n, size_t sz) { o2n_upscale_note(gi, &cfg, n, sz); },
-            [this] { return o2n_upscale_inactive(gi, &cfg); });
+            "Upscaling", v, [this] { return (int)o2n_upscale_choice(gi, pm()); },
+            [this](int i) { o2n_upscale_set(gi, pm(), (uint32_t)i); },
+            [this](char* n, size_t sz) { o2n_upscale_note(gi, pm(), n, sz); },
+            [this] { return o2n_upscale_inactive(gi, pm()); }, O2N_MODE_SET_UPSCALING);
     }
 
     // A toggle: when on but idle, only its note takes the warning colour
@@ -413,16 +531,17 @@ class GameTab : public Page
         settings.emplace_back();
         Setting& s = settings.back();
         auto cell = new brls::BooleanCell();
-        cell->init("Dynamic resolution", cfg.dynamic, [this](bool on) {
-            cfg.dynamic = on;
+        cell->init("Dynamic resolution", pm()->dynamic, [this](bool on) {
+            pm()->dynamic = on;
             save();
         });
         s.cell = cell;
         s.refresh = [this, cell, &s] {
-            cell->setOn(cfg.dynamic, false);
+            cell->setOn(pm()->dynamic, false);
             char n[256];
-            o2n_dynamic_note(gi, &cfg, n, sizeof(n));
-            setNote(s, n, o2n_dynamic_inactive(gi, &cfg) ? color::warn() : color::secondary());
+            o2n_dynamic_note(gi, pm(), n, sizeof(n));
+            setNote(s, modeNote(n, rowWaits(O2N_MODE_SET_DYNAMIC)),
+                    o2n_dynamic_inactive(gi, pm()) ? color::warn() : color::secondary());
         };
         addSetting(content, s);
     }
@@ -430,10 +549,10 @@ class GameTab : public Page
     void addFloorRow()
     {
         addGraphicsRow(
-            "Lowest resolution", sizes(1), [this] { return (int)o2n_floor_choice(gi, &cfg); },
-            [this](int i) { o2n_floor_set(gi, &cfg, (uint32_t)i); },
-            [this](char* n, size_t sz) { o2n_floor_note(gi, &cfg, n, sz); },
-            [this] { return o2n_floor_inactive(gi, &cfg); });
+            "Lowest resolution", sizes(1), [this] { return (int)o2n_floor_choice(gi, pm()); },
+            [this](int i) { o2n_floor_set(gi, pm(), (uint32_t)i); },
+            [this](char* n, size_t sz) { o2n_floor_note(gi, pm(), n, sz); },
+            [this] { return o2n_floor_inactive(gi, pm()); }, O2N_MODE_SET_FLOOR);
     }
 
     void addTextureRow()
@@ -445,10 +564,10 @@ class GameTab : public Page
             v.push_back(t);
         }
         addGraphicsRow(
-            "Texture size", v, [this] { return (int)o2n_texture_choice(&cfg); },
-            [this](int i) { o2n_texture_set(&cfg, (uint32_t)i); },
-            [this](char* n, size_t sz) { o2n_texture_note(&cfg, n, sz); },
-            [] { return false; });
+            "Texture size", v, [this] { return (int)o2n_texture_choice(pm()); },
+            [this](int i) { o2n_texture_set(pm(), (uint32_t)i); },
+            [this](char* n, size_t sz) { o2n_texture_note(pm(), n, sz); },
+            [] { return false; }, O2N_MODE_SET_TEXTURE);
     }
 
     void addBool(const std::string& title, bool* value, const std::string& about)
@@ -513,6 +632,40 @@ class GameTab : public Page
                     [this] { return cfg.console_mode < 3 ? (int)cfg.console_mode : 0; },
                     [this](int i) { cfg.console_mode = (uint32_t)i; },
                     [] { return std::string(); });
+    }
+
+    // The language the game is told (language, not per mode): the game's
+    // default (game.ini's, else the console's) or one of the system's
+    // languages. A code set by hand outside that list is one more choice.
+    std::vector<std::string> languages()
+    {
+        std::vector<std::string> v;
+        for (uint32_t i = 0; i < o2n_language_choices(&cfg); i++) {
+            char t[64];
+            o2n_language_value(&cfg, i, t, sizeof(t));
+            v.push_back(t);
+        }
+        return v;
+    }
+
+    void addLanguage()
+    {
+        settings.emplace_back();
+        Setting& s = settings.back();
+        auto cell = new brls::SelectorCell();
+        cell->init("Language", languages(), (int)o2n_language_choice(&cfg), [this](int i) {
+            o2n_language_set(&cfg, (uint32_t)i);
+            save();
+        });
+        s.cell = cell;
+        s.refresh = [this, cell, &s] {
+            cell->setData(languages());
+            cell->setSelection((int)o2n_language_choice(&cfg), true);
+            char n[256];
+            o2n_language_note(giLoaded, &cfg, consoleLang.c_str(), n, sizeof(n));
+            setNote(s, n);
+        };
+        addSetting(content, s);
     }
 
     // The handheld clocks, by the system's name and number of each
@@ -755,6 +908,7 @@ class GameTab : public Page
                         alert("Couldn't reset", "Could not delete " + path + ".");
                         return;
                     }
+                    perMode = false;
                     refreshAll();
                     toast("Settings reset");
                 },

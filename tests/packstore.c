@@ -2,7 +2,11 @@
    their bytes over page ends, pages are mapped exactly while they hold data or
    are kept, large blobs fill pages, and the kept pages take a whole batch
    when no page can be mapped. With the card's copies (memory_pack_card): a
-   blob's bytes are where its page's state says. Built by tests/test_packstore.py. */
+   blob's bytes are where its page's state says, at the page's own offset of
+   the file or, with memory_pack_card_layout = log, in the slot its last write
+   gave it; pages that come back whole from the card hold the same bytes, and
+   one that went back to the card only is read from there again. Built by
+   tests/test_packstore.py. */
 
 #include "o2n/packstore.h"
 
@@ -53,6 +57,14 @@ static uint32_t unmap_run(uint64_t p, uint32_t n)
     return 0;
 }
 
+static O2nCardLog g_log;
+static uint64_t g_log_bits[(PAGES + 63) / 64];
+static uint8_t g_log_seg[(PAGES + O2N_CARDLOG_SEG - 1) / O2N_CARDLOG_SEG];
+static uint32_t g_slots[PAGES];
+static uint8_t g_unchecked[PAGES];
+static uint8_t g_warm[PAGES];
+static uint32_t g_warm_one_in; /* put: one blob in that many is warm (0: none) */
+
 static O2nPackStore make(uint64_t npages, uint32_t keep)
 {
     O2nPackStore s = {.npages = npages, .keep = keep, .map = map_page, .unmap = unmap_page,
@@ -61,6 +73,10 @@ static O2nPackStore make(uint64_t npages, uint32_t keep)
     s.bits = calloc(npages, 16);
     s.used = calloc(npages, 1);
     s.mapped = calloc(npages, 1);
+    s.unchecked = g_unchecked;
+    memset(g_unchecked, 0, sizeof(g_unchecked));
+    s.warm = g_warm;
+    memset(g_warm, 0, sizeof(g_warm));
     memset(g_is_mapped, 0, sizeof(g_is_mapped));
     g_refuse_map = g_refuse_unmap = false;
     return s;
@@ -97,7 +113,7 @@ static int whole(const O2nPackStore *s)
 {
     static uint8_t want[PAGES][O2N_PSTORE_UPP];
     memset(want, 0, sizeof(want));
-    uint64_t units = 0, pages = 0, spare = 0, both = 0, carded = 0;
+    uint64_t units = 0, pages = 0, spare = 0, both = 0, carded = 0, slots = 0;
     for (uint32_t i = 0; i < SLOTS; i++) {
         for (uint32_t u = 0; g_slot[i].ref && u < g_slot[i].k; u++) {
             uint64_t n = (uint64_t)g_slot[i].ref - 1 + u;
@@ -119,6 +135,21 @@ static int whole(const O2nPackStore *s)
         CHECK(!used || m);
         CHECK(used || m == O2N_PSTORE_NONE || m == O2N_PSTORE_RAM); /* no card copy of nothing */
         CHECK(p < s->top || !m);
+        CHECK(!s->unchecked || !s->unchecked[p] || m == O2N_PSTORE_BOTH);
+        CHECK(!s->warm || !s->warm[p] || used || m == O2N_PSTORE_WRITING);
+        if (s->slot) { /* a slot exactly while there is a copy, each its own */
+            const bool copy = m == O2N_PSTORE_BOTH || m == O2N_PSTORE_CARD ||
+                              m == O2N_PSTORE_WRITING;
+            CHECK(copy == (s->slot[p] != 0));
+            if (s->slot[p]) {
+                CHECK(s->slot[p] - 1 < s->log->nslots);
+                CHECK(o2n_cardlog_is_taken(s->log, s->slot[p] - 1));
+                for (uint64_t q = 0; q < p; q++) {
+                    CHECK(s->slot[q] != s->slot[p]);
+                }
+                slots++;
+            }
+        }
         pages += g_is_mapped[p];
         spare += g_is_mapped[p] && !used;
         both += m == O2N_PSTORE_BOTH;
@@ -126,6 +157,19 @@ static int whole(const O2nPackStore *s)
     }
     CHECK(units == s->units && pages == s->pages && spare == s->spare);
     CHECK(both == s->both && carded == s->carded);
+    CHECK(!s->slot || slots == s->log->taken);
+    if (s->log) {
+        uint32_t taken = 0;
+        for (uint32_t g = 0; g < s->log->nsegs; g++) {
+            uint32_t n = 0;
+            for (uint32_t i = g * O2N_CARDLOG_SEG; i < (g + 1) * O2N_CARDLOG_SEG && i < s->log->nslots; i++) {
+                n += o2n_cardlog_is_taken(s->log, i);
+            }
+            CHECK(n == s->log->seg_used[g]);
+            taken += n;
+        }
+        CHECK(taken == s->log->taken);
+    }
     CHECK(!g_bad);
     return 0;
 }
@@ -137,7 +181,12 @@ static uint64_t g_limit = PAGES;
 static int put(O2nPackStore *s, uint32_t i, uint32_t k, uint8_t tag)
 {
     const bool own = k == WHOLE;
-    uint32_t ref = own ? o2n_pstore_alloc_page(s, g_limit) : o2n_pstore_alloc(s, k);
+    const bool warm = !own && g_warm_one_in && rand() % g_warm_one_in == 0;
+    uint32_t ref = own ? o2n_pstore_alloc_page(s, g_limit) : o2n_pstore_alloc_in(s, k, warm);
+    if (ref && warm) {
+        g_bad += !s->warm[(ref - 1) / O2N_PSTORE_UPP] ||
+                 !s->warm[(ref - 1 + k - 1) / O2N_PSTORE_UPP];
+    }
     if (own) {
         k = O2N_PSTORE_UPP;
         g_bad += ref && ((ref - 1) % O2N_PSTORE_UPP || (ref - 1) / O2N_PSTORE_UPP >= g_limit);
@@ -158,12 +207,22 @@ static int same(uint32_t i)
 {
     const uint64_t from = (uint64_t)(g_slot[i].ref - 1) * O2N_PSTORE_UNIT;
     for (uint64_t b = from; b < from + (uint64_t)g_slot[i].k * O2N_PSTORE_UNIT; b++) {
-        const bool card = g_s && g_s->mapped[b / O2N_PSTORE_PAGE] == O2N_PSTORE_CARD;
-        if ((card ? g_card : g_mem)[b] != g_slot[i].tag) {
+        const uint64_t p = b / O2N_PSTORE_PAGE;
+        const bool card = g_s && g_s->mapped[p] == O2N_PSTORE_CARD;
+        const uint8_t v = card ? g_card[o2n_pstore_off(g_s, p) * O2N_PSTORE_PAGE + b % O2N_PSTORE_PAGE]
+                               : g_mem[b];
+        if (v != g_slot[i].tag) {
             return 0;
         }
     }
     return 1;
+}
+
+/* The card's bytes of a page in the store's (a read of it). */
+static void card_to_mem(const O2nPackStore *s, uint64_t p)
+{
+    memcpy(g_mem + p * O2N_PSTORE_PAGE, g_card + o2n_pstore_off(s, p) * O2N_PSTORE_PAGE,
+           O2N_PSTORE_PAGE);
 }
 
 static void take_out(O2nPackStore *s, uint32_t i)
@@ -174,8 +233,11 @@ static void take_out(O2nPackStore *s, uint32_t i)
 
 /* Blobs come and go while pages are written to the card, sometimes in vain,
    and unmapped: every blob's bytes are where the page's state says, no blob
-   is put into a page on the card or being written, and the counts hold. */
-static int card(void)
+   is put into a page on the card or being written, and the counts hold. log:
+   the same with the file as a log (o2n/cardlog.h), smaller than the store so
+   that it fills; pages also come back whole from it, a run at a time, and a
+   page whose bytes did not read back right goes back to the card only. */
+static int card(bool log)
 {
     g_card = malloc((size_t)PAGES * O2N_PSTORE_PAGE);
     memset(g_card, 0xCC, (size_t)PAGES * O2N_PSTORE_PAGE);
@@ -184,7 +246,20 @@ static int card(void)
     memset(g_slot, 0, sizeof(g_slot));
     const uint64_t limit = PAGES - 100; /* the file is shorter than the store */
     g_limit = limit;
+    if (log) {
+        o2n_cardlog_init(&g_log, (uint32_t)limit, g_log_bits, g_log_seg);
+        memset(g_slots, 0, sizeof(g_slots));
+        s.log = &g_log;
+        s.slot = g_slots;
+        g_limit = PAGES;
+    }
+    O2nPackIo io[16];
+    uint32_t nio = 0;
+    g_warm_one_in = log ? 4 : 0;
     uint64_t wfirst = 0, dropped = 0, from_card = 0, written = 0, opened = 0;
+    uint64_t freed[5] = {0}; /* units freed, by their page's state */
+    uint64_t reopened = 0;   /* pages that gave their copy up, each page of a blob */
+    uint64_t read_in = 0, runs_in = 0, unread = 0, full = 0;
     uint32_t wn = 0, refused = 0;
     for (uint32_t n = 0; n < 200000; n++) {
         s.now = n / 100;
@@ -196,7 +271,15 @@ static int card(void)
             from_card += !o2n_pstore_in_ram(&s, g_slot[i].ref, g_slot[i].k);
             const uint64_t both = s.both, p = (g_slot[i].ref - 1) / O2N_PSTORE_UPP;
             const uint8_t m = s.mapped[p];
+            for (uint32_t u = 0; u < g_slot[i].k; u++) {
+                freed[s.mapped[(g_slot[i].ref - 1 + u) / O2N_PSTORE_UPP]]++;
+            }
+            const uint64_t p1 = (g_slot[i].ref - 1 + g_slot[i].k - 1) / O2N_PSTORE_UPP;
+            const uint8_t m1 = s.mapped[p1];
             take_out(&s, i);
+            reopened += m1 == O2N_PSTORE_BOTH && s.mapped[p1] == O2N_PSTORE_RAM && s.used[p1];
+            reopened += p1 != p && m == O2N_PSTORE_BOTH && s.mapped[p] == O2N_PSTORE_RAM &&
+                        s.used[p];
             opened += m == O2N_PSTORE_BOTH && s.mapped[p] == O2N_PSTORE_RAM && s.both < both &&
                       s.used[p];
         } else {
@@ -213,7 +296,42 @@ static int card(void)
                 refused++;
             }
         }
-        if (wn && n % 7 == 0) { /* the write ends: those pages are as they were */
+        if (log && wn && n % 7 == 0) {
+            const bool ok = rand() % 10 != 0;
+            uint32_t pages = 0;
+            for (uint32_t k = 0; k < nio; k++) {
+                for (uint32_t j = 0; j < io[k].n; j++) {
+                    CHECK(s.mapped[io[k].page + j] == O2N_PSTORE_WRITING &&
+                          g_is_mapped[io[k].page + j]);
+                    CHECK(s.slot[io[k].page + j] == io[k].slot + j + 1);
+                }
+                if (ok) {
+                    memcpy(g_card + (uint64_t)io[k].slot * O2N_PSTORE_PAGE,
+                           g_mem + io[k].page * O2N_PSTORE_PAGE, (size_t)io[k].n * O2N_PSTORE_PAGE);
+                }
+                pages += io[k].n;
+            }
+            CHECK(pages == wn);
+            written += ok ? wn : 0;
+            o2n_pstore_write_done(&s, io, nio, ok);
+            wn = 0;
+        } else if (log && !wn && n % 5 == 0) {
+            const O2nPackWriteRule r = {96, (uint32_t)rand() % 3, 1 + (uint32_t)rand() % 20};
+            const uint32_t max = 1 + (uint32_t)rand() % 32, room = g_log.nslots - g_log.taken;
+            wn = o2n_pstore_write_plan(&s, max, &r, io, 1 + (uint32_t)rand() % 16, &nio);
+            CHECK(wn <= max && wn <= room);
+            full += wn < max && wn == room;
+            for (uint32_t k = 0; k < nio; k++) {
+                for (uint32_t j = 0; j < io[k].n; j++) {
+                    const uint64_t q = io[k].page + j;
+                    const uint32_t idle = s.now - s.at[q];
+                    CHECK(idle >= (s.used[q] >= r.fill ? r.full_s : r.any_s));
+                }
+                /* Entries go on where the one before ended only in one of them. */
+                CHECK(!k || io[k - 1].page + io[k - 1].n != io[k].page ||
+                      io[k - 1].slot + io[k - 1].n != io[k].slot);
+            }
+        } else if (wn && n % 7 == 0) { /* the write ends: those pages are as they were */
             const bool ok = rand() % 10 != 0;
             for (uint32_t k = 0; k < wn; k++) {
                 CHECK(s.mapped[wfirst + k] == O2N_PSTORE_WRITING && g_is_mapped[wfirst + k]);
@@ -234,9 +352,51 @@ static int card(void)
                 CHECK(idle >= (s.used[wfirst + k] >= r.fill ? r.full_s : r.any_s));
             }
         }
+        /* A blob on the card only: its page comes back whole, with some next
+           to it in the file. A read that did not come back right leaves them
+           on the card only; one that came back wrong (no check out) puts them
+           back there. */
+        const uint32_t r = (uint32_t)rand() % SLOTS;
+        if (n % 3 == 0 && g_slot[r].ref) {
+            const uint64_t p = (g_slot[r].ref - 1) / O2N_PSTORE_UPP;
+            if (s.mapped[p] == O2N_PSTORE_CARD) {
+                uint32_t k = 0;
+                const uint64_t lo = o2n_pstore_read_run(&s, p, (uint32_t)rand() % 4, &k);
+                CHECK(lo <= p && p < lo + k && k <= 4);
+                for (uint32_t j = 0; j < k; j++) {
+                    CHECK(s.mapped[lo + j] == O2N_PSTORE_CARD);
+                    CHECK(!j || o2n_pstore_off(&s, lo + j) == o2n_pstore_off(&s, lo + j - 1) + 1);
+                }
+                const uint64_t carded = s.carded;
+                if (o2n_pstore_read_begin(&s, lo, k)) {
+                    for (uint32_t j = 0; j < k; j++) {
+                        CHECK(g_is_mapped[lo + j]);
+                        card_to_mem(&s, lo + j);
+                    }
+                    const bool ok = rand() % 8 != 0;
+                    o2n_pstore_read_end(&s, lo, k, ok);
+                    CHECK(s.carded == carded - (ok ? k : 0) || (!ok && g_refuse_unmap));
+                    read_in += ok ? k : 0;
+                    runs_in += ok;
+                    if (ok && rand() % 4 == 0) { /* it came back wrong */
+                        memset(g_mem + p * O2N_PSTORE_PAGE, 0x5A, O2N_PSTORE_PAGE);
+                        CHECK(o2n_pstore_unchecked(&s, g_slot[r].ref, g_slot[r].k));
+                        g_refuse_unmap = false;
+                        CHECK(o2n_pstore_unread(&s, p) && s.mapped[p] == O2N_PSTORE_CARD);
+                        unread++;
+                    }
+                } else {
+                    for (uint32_t j = 0; j < k; j++) {
+                        CHECK(!g_is_mapped[lo + j] && s.mapped[lo + j] == O2N_PSTORE_CARD);
+                    }
+                }
+                CHECK(same(r));
+            }
+        }
         if (n % 3000 == 2999) {
             const uint64_t want = (uint64_t)rand() % 300, had = s.both, pages = s.pages;
-            const uint64_t got = o2n_pstore_drop(&s, want, n % 2 ? 0 : 5);
+            const uint64_t cold = o2n_pstore_drop(&s, want, n % 2 ? 0 : 5, false);
+            const uint64_t got = cold + o2n_pstore_drop(&s, want - cold, n % 2 ? 0 : 5, true);
             CHECK(got <= want && got <= had && s.pages + got == pages);
             CHECK(g_refuse_unmap || n % 2 == 0 || got == (want < had ? want : had));
             dropped += got;
@@ -254,7 +414,14 @@ static int card(void)
         }
     }
     CHECK(dropped > 2000 && from_card > 500 && written > 5000 && refused > 0 && opened > 100);
-    if (wn) {
+    CHECK(!log || (read_in > 1000 && runs_in < read_in && unread > 100 && full > 10));
+    CHECK(s.reopened == reopened && reopened >= opened);
+    CHECK(s.freed_both == freed[O2N_PSTORE_BOTH] && s.freed_card == freed[O2N_PSTORE_CARD]);
+    CHECK(s.freed_ram == freed[O2N_PSTORE_RAM] + freed[O2N_PSTORE_WRITING] && s.freed_both > 0 &&
+          s.freed_card > 0 && !freed[O2N_PSTORE_NONE]);
+    if (wn && log) {
+        o2n_pstore_write_done(&s, io, nio, false);
+    } else if (wn) {
         o2n_pstore_write_end(&s, wfirst, wn, false);
     }
     g_refuse_map = g_refuse_unmap = false;
@@ -268,11 +435,24 @@ static int card(void)
         return 1;
     }
     CHECK(!s.units && !s.both && !s.carded && s.pages == s.spare);
-    printf("card: %lu pages written, %lu dropped, %lu blobs read from it, %lu pages opened again\n",
-           (unsigned long)written, (unsigned long)dropped, (unsigned long)from_card,
-           (unsigned long)opened);
+    CHECK(!log || !g_log.taken);
+    printf("card%s: %lu pages written, %lu dropped, %lu blobs read from it, %lu pages opened again; "
+           "%lu pages read back whole in %lu runs, %lu read wrong and back to the card, the file full "
+           "%lu times; slots: %lu runs, %lu of them where the one before ended, %lu in empty "
+           "segments, %lu in holes, %lu wraps\n",
+           log ? " (log)" : "", (unsigned long)written, (unsigned long)dropped,
+           (unsigned long)from_card, (unsigned long)opened, (unsigned long)read_in,
+           (unsigned long)runs_in, (unsigned long)unread, (unsigned long)full,
+           (unsigned long)g_log.runs, (unsigned long)g_log.seq, (unsigned long)g_log.fresh,
+           (unsigned long)g_log.holes, (unsigned long)g_log.wraps);
     drop(&s);
     g_s = NULL;
+    g_limit = PAGES;
+    g_warm_one_in = 0;
+    if (log) {
+        free(g_card);
+        return 0;
+    }
 
     /* EVT167 before its warp: 376 MiB of store, nearly full, mostly written.
        All of it but the pages that take blobs now comes back at once. */
@@ -288,13 +468,70 @@ static int card(void)
     while ((wn = o2n_pstore_write_begin(&s, PAGES, 8, &steady, &wfirst)) != 0) {
         o2n_pstore_write_end(&s, wfirst, wn, true);
     }
-    const uint64_t got = o2n_pstore_drop(&s, PAGES, 0);
+    const uint64_t got = o2n_pstore_drop(&s, PAGES, 0, false);
     CHECK(got + 2 >= pages && s.carded == got);
     if (whole(&s)) {
         return 1;
     }
     drop(&s);
     free(g_card);
+    return 0;
+}
+
+/* log: cold blobs and warm ones go to pages of their own; the cold pages, the
+   coldest first, go to the card before any warm one, and are unmapped before
+   any warm one. */
+static int warm_last(void)
+{
+    g_card = malloc((size_t)PAGES * O2N_PSTORE_PAGE);
+    O2nPackStore s = make(64, 0);
+    o2n_cardlog_init(&g_log, 64, g_log_bits, g_log_seg);
+    memset(g_slots, 0, sizeof(g_slots));
+    s.log = &g_log;
+    s.slot = g_slots;
+    memset(g_slot, 0, sizeof(g_slot));
+    /* 8 cold pages packed at 0 s, 4 warm ones at 50 s, 4 cold ones at 90 s. */
+    for (uint32_t i = 0; i < 64; i++) {
+        s.now = i < 32 ? 0 : i < 48 ? 50 : 90;
+        g_slot[i].ref = o2n_pstore_alloc_in(&s, 32, i >= 32 && i < 48);
+        g_slot[i].k = 32;
+        CHECK(g_slot[i].ref);
+    }
+    CHECK(s.pages == 16);
+    uint32_t warm = 0;
+    for (uint64_t p = 0; p < 16; p++) {
+        warm += s.warm[p];
+        CHECK(s.used[p] == O2N_PSTORE_UPP);
+    }
+    CHECK(warm == 4);
+    s.now = 100;
+    const O2nPackWriteRule any = {0, 0, 0};
+    O2nPackIo io[8];
+    uint32_t nio = 0;
+    /* 6 pages: the 6 coldest, all cold, in one write at the head. */
+    CHECK(o2n_pstore_write_plan(&s, 6, &any, io, 8, &nio) == 6 && nio == 1);
+    CHECK(io[0].page == 0 && io[0].slot == 0 && io[0].n == 6);
+    o2n_pstore_write_done(&s, io, nio, true);
+    /* 6 more: the 2 cold of 0 s, the 4 cold of 90 s; then the warm ones. */
+    CHECK(o2n_pstore_write_plan(&s, 6, &any, io, 8, &nio) == 6 && nio == 2);
+    CHECK(io[0].page == 6 && io[0].n == 2 && io[0].slot == 6);
+    CHECK(io[1].page == 12 && io[1].n == 4 && io[1].slot == 8);
+    o2n_pstore_write_done(&s, io, nio, true);
+    CHECK(o2n_pstore_write_plan(&s, 6, &any, io, 8, &nio) == 4 && nio == 1);
+    CHECK(io[0].page == 8 && io[0].n == 4 && io[0].slot == 12);
+    o2n_pstore_write_done(&s, io, nio, true);
+    CHECK(s.both == 16);
+    CHECK(o2n_pstore_drop(&s, 16, 0, false) == 12);
+    for (uint64_t p = 0; p < 16; p++) {
+        CHECK(s.mapped[p] == (s.warm[p] ? O2N_PSTORE_BOTH : O2N_PSTORE_CARD));
+    }
+    CHECK(o2n_pstore_drop(&s, 16, 0, true) == 4 && s.carded == 16);
+    if (whole(&s)) {
+        return 1;
+    }
+    drop(&s);
+    free(g_card);
+    printf("warm pages last: passed\n");
     return 0;
 }
 
@@ -408,7 +645,7 @@ int main(void)
                8 * O2N_PSTORE_PAGE);
         o2n_pstore_write_end(&s, first, 8, true);
         CHECK(o2n_pstore_waiting(&s) == 4);
-        CHECK(o2n_pstore_drop(&s, 8, 0) == 8 && o2n_pstore_waiting(&s) == 4 && s.pages == 4);
+        CHECK(o2n_pstore_drop(&s, 8, 0, false) == 8 && o2n_pstore_waiting(&s) == 4 && s.pages == 4);
         g_s = &s;
         for (uint32_t i = 0; i < n; i++) {
             CHECK(same(i));
@@ -465,7 +702,7 @@ int main(void)
         }
         drop(&s);
     }
-    if (card()) {
+    if (card(false) || card(true) || warm_last()) {
         return 1;
     }
     free(g_mem);

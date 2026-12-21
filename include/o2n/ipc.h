@@ -214,9 +214,10 @@ void o2n_ipc_set_ro(O2nIpcFn serve, O2nIpcRunFn run, uint32_t timeout_ms);
 
 /* Boot, before the game runs: the language code (at most 7 bytes) the game
    gets from IApplicationFunctions 21 (GetDesiredLanguage) in place of the
-   console's answer (game.ini language). NULL or "": the console's answer.
-   The console's answer is logged once either way. */
-void o2n_ipc_set_language(const char *code);
+   console's answer (o2n_language: settings.ini's, else game.ini's). NULL
+   or "": the console's answer. from names the file it came from, for the
+   log (NULL: "settings"). The console's answer is logged once either way. */
+void o2n_ipc_set_language(const char *code, const char *from);
 
 /* The check that game memory may be read (the gate's o2n_gate_readable),
    for the argument bytes in the library applet log. NULL, the default and
@@ -305,6 +306,13 @@ void o2n_ipc_log_busiest(void);
    before the game asked. The game asks again when am tells it the mode
    changed. */
 int o2n_ipc_operation_mode(void);
+/* The console's real operation mode: 0 handheld, 1 docked, -1 unknown. From
+   am's GetOperationMode answers to the game before console_mode or
+   game_mode rewrite them (the game asks again after am's "operation mode
+   changed" message), and until the first one the mode boot seeds. Any
+   thread. */
+int o2n_ipc_real_operation_mode(void);
+void o2n_ipc_seed_real_operation_mode(int mode);
 /* game_mode = handheld (o2n/config.h): the game reads handheld in both am
    answers; o2n_ipc_operation_mode still gives the console's mode. Boot,
    before the game starts. */

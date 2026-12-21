@@ -44,10 +44,32 @@ int o2n_selftest(char *err, size_t errsz);
 const char *o2n_log_dir(void);
 void o2n_log_set_dir(const char *game);
 
-/* Log file (launcher main thread only). */
+/* Log file (launcher main thread only). When its lines go to the card:
+   o2n/logflush.h. */
 bool o2n_logfile_open(const char *path);
-void o2n_logfile_pump(void); /* drain the ring to the file and fsync */
+/* Drains the ring, writes everything to the file and fsyncs it: for a stop, a
+   crash, a watchdog, a step that may not end. Any thread. */
+void o2n_logfile_pump(void);
+/* The supervisor's round: drains the ring into memory, and writes and fsyncs
+   by the rule (o2n_logfile_set_rule). Whether it wrote to the file. */
+bool o2n_logfile_tick(void);
+/* log_write_ms and log_sync_ms (o2n/logflush.h). */
+void o2n_logfile_set_rule(uint32_t write_ms, uint32_t sync_ms);
+/* The next round writes and fsyncs everything (the game went to the
+   background: the run may end there). Any thread. */
+void o2n_logfile_request_sync(void);
+/* From here on the file is written through fs, an FsFileSystem of a fsp-srv
+   session of the runtime's own (the pack store's). False if it stays where it
+   was. */
+bool o2n_logfile_move(void *fs);
+typedef struct {
+    uint64_t bytes, writes, failed, syncs, forced; /* forced: rounds that wrote at once */
+    uint64_t write_ticks, write_max, sync_ticks, sync_max;
+} O2nLogFileStats;
+void o2n_logfile_stats(O2nLogFileStats *out);
 void o2n_logfile_close(void);
+/* All n bytes at p to descriptor fd, in as few write() calls as it takes. */
+bool o2n_write_all(int fd, const void *p, size_t n);
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 
 /* One-line summary of the last run, kept next to the log. */
@@ -58,6 +80,11 @@ bool o2n_summary_read(char *out, size_t outsz);
    pass's step (it runs on the supervisor or the graphics service thread),
    constant strings: the run watchdog's heartbeat file names them (boot.c). */
 extern const char *volatile g_o2n_step;
+/* The supervisor's ticks in its "log write" and "memory reclaim" steps, the
+   steps that ended (totals; the frame pacing lines read them), and the step
+   it is in now with the tick that step began at (boot.c). */
+extern uint64_t g_o2n_sup_log_ticks, g_o2n_sup_reclaim_ticks;
+const char *o2n_sup_step_now(uint64_t *since);
 extern const char *volatile g_o2n_reclaim_step;
 /* 1 while a background reclaim pass has the supervisor below the game's
    threads, 2 once the run watchdog gave it its priority back (reclaim.c). */

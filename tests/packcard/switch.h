@@ -51,4 +51,5 @@ void fsFileClose(FsFile *f);
 void fsSetPriority(FsPriority p);
 
 u64 armGetSystemTick(void);
+void svcSleepThread(s64 ns);
 u64 armTicksToNs(u64 t);

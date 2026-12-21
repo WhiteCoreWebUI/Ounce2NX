@@ -300,20 +300,22 @@ static const O2nDlcSet *dlc_served(void)
 }
 
 static char g_lang[8];
+static const char *g_lang_from;
 static uint32_t g_lang_logged;
 
-void o2n_ipc_set_language(const char *code)
+void o2n_ipc_set_language(const char *code, const char *from)
 {
     o2n_memset(g_lang, 0, sizeof(g_lang));
     for (size_t i = 0; code && code[i] && i < sizeof(g_lang) - 1; i++) {
         g_lang[i] = code[i];
     }
+    g_lang_from = from ? from : "settings";
     g_lang_logged = 0;
 }
 
 /* GetDesiredLanguage's reply: a LanguageCode, 8 bytes of text, NUL-padded.
-   The console's answer depends on its system language; game.ini's language
-   replaces it. */
+   The console's answer depends on its system language; the language of
+   settings.ini or game.ini replaces it. */
 static void desired_language(uint8_t *p)
 {
     char got[9];
@@ -331,8 +333,8 @@ static void desired_language(uint8_t *p)
     if (first) {
         if (g_lang[0]) {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"; the game is told "
-                     "\"%s\" (game.ini language)",
-                     got, g_lang);
+                     "\"%s\" (%s language)",
+                     got, g_lang, g_lang_from);
         } else {
             O2N_INFO("ipc: GetDesiredLanguage: the console answers \"%s\"", got);
         }
@@ -1642,6 +1644,34 @@ static int g_console_mode = O2N_CONSOLE_AUTO;
 int o2n_ipc_operation_mode(void)
 {
     return __atomic_load_n(&g_op_mode, __ATOMIC_RELAXED);
+}
+
+/* The console's own operation mode (am's GetOperationMode answer before
+   console_mode or game_mode rewrite it): the per-mode profiles follow it
+   (src/runtime/modeprof.c). Boot seeds it from the launcher's applet. */
+static int g_real_op_mode = -1;
+
+int o2n_ipc_real_operation_mode(void)
+{
+    return __atomic_load_n(&g_real_op_mode, __ATOMIC_ACQUIRE);
+}
+
+void o2n_ipc_seed_real_operation_mode(int mode)
+{
+    __atomic_store_n(&g_real_op_mode, mode, __ATOMIC_RELEASE);
+}
+
+/* GetOperationMode's answer as am gave it, before anything rewrites it. */
+static void am_note_real(const O2nIpcCall *c, const O2nIpcMsg *resp)
+{
+    if (c->iface != O2N_IF_AM_COMMON_STATE || c->local || !c->req.cmif || c->req.control ||
+        c->req.cmd != 5 || !resp || resp->result || !resp->payload || resp->payload_size < 1) {
+        return;
+    }
+    int v = resp->payload[0];
+    if (v == 0 || v == 1) {
+        __atomic_store_n(&g_real_op_mode, v, __ATOMIC_RELEASE);
+    }
 }
 
 void o2n_ipc_set_console_mode(int mode)
@@ -3381,6 +3411,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
 
     if (kernel_rc == 0 && !closed) {
         applet_end(c, result);
+        /* The console's own mode, for the per-mode profiles: before
+           am_force_mode rewrites it. */
+        am_note_real(c, have_resp ? &resp : NULL);
         /* game_mode = handheld (game.ini, the fork's key) wins over the
            settings' console_mode: with it the console's own answers reach
            am_note (o2n_ipc_operation_mode stays the console's mode) and

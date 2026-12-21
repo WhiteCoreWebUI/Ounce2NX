@@ -2453,9 +2453,13 @@ def ini_text(profile, exefs=None):
             info += "# %s (o2n/config.h).\n" % note
             info += "%s = %s\n" % (key, v)
             print("game.ini: %s = %s" % (key, v))
-    for key, note in (("memory_pack_burst", "Whether packing goes on without rests while the "
-                                            "free memory falls fast"),
-                      ("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
+    pb = read_choice(profile, "memory_pack_burst", ("off", "on", "urgent", "auto"))
+    if pb:
+        info += "# Whether packing goes on without rests while the free memory falls fast " \
+                "(o2n/config.h).\n"
+        info += "memory_pack_burst = %s\n" % pb
+        print("game.ini: memory_pack_burst = %s" % pb)
+    for key, note in (("gpu_mesh_task_args", "Whether task shaders write the mesh arguments"),
                       ("gpu_mesh_indexed", "Whether mesh draws are indexed where the pack allows"),
                       ("gpu_mesh_cull", "Whether mesh primitives with a vertex at a zero or "
                                         "not finite position are dropped"),
@@ -2520,6 +2524,18 @@ def ini_text(profile, exefs=None):
         info += "# Whether indirect mesh draws join the batches too (o2n/config.h).\n"
         info += "gpu_mesh_batch_ind = %s\n" % mbi
         print("game.ini: gpu_mesh_batch_ind = %s" % mbi)
+    mci = read_choice(profile, "gpu_mesh_cond_ind", ("off", "on", "alternate"))
+    if mci:
+        info += "# Whether indirect mesh draws without a task shader follow the game's condition\n"
+        info += "# in their compute steps too (o2n/config.h).\n"
+        info += "gpu_mesh_cond_ind = %s\n" % mci
+        print("game.ini: gpu_mesh_cond_ind = %s" % mci)
+    mes = read_choice(profile, "gpu_mesh_empty_skip", ("off", "on", "alternate"))
+    if mes:
+        info += "# Whether an indirect mesh draw with no workgroup to run skips the mesh body in\n"
+        info += "# the one it runs anyway (o2n/config.h).\n"
+        info += "gpu_mesh_empty_skip = %s\n" % mes
+        print("game.ini: gpu_mesh_empty_skip = %s" % mes)
     for at, v in read_key_lines(profile, "tex_bind_convert"):
         if v not in ("on", "off"):
             die("%s: tex_bind_convert must be on or off" % at)
@@ -3291,7 +3307,7 @@ def cmd_pull_modules(card, args):
 SETTINGS_KEYS = ("log_level", "svc_trace", "ipc_trace", "boot_stop", "retry_stop", "overlay",
                  "video_capture", "render", "upscaling", "dynamic", "dynamic_floor",
                  "texture_size", "ram_compression", "fourth_core", "console_mode",
-                 "performance_profile", "docked_output", "fps_limit", "diagnostics",
+                 "language", "performance_profile", "docked_output", "fps_limit", "diagnostics",
                  "draw_timing", "draw_dump_sticks")
 
 
@@ -3327,12 +3343,17 @@ def cmd_set(card, args):
         else:
             pat = re.compile(r"\s*%s\s*=" % re.escape(key))
             new = "%s = %s" % (key, value)
-        hits = [i for i, l in enumerate(lines) if pat.match(l + " ")]
+        # The base keys only: every line after a section header ([docked],
+        # [handheld], ...) is that section's.
+        base = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+        hits = [i for i, l in enumerate(lines[:base]) if pat.match(l + " ")]
         if hits:
             lines[hits[0]] = new
             lines = [l for i, l in enumerate(lines) if i not in hits[1:]]
         else:
-            lines.append(new)
+            while base and not lines[base - 1].strip():
+                base -= 1
+            lines.insert(base, new)
         print("  %s" % new)
     card.put_bytes(("\n".join(lines) + "\n").encode(), remote)
 

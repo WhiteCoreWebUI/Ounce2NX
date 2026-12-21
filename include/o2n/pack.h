@@ -128,6 +128,10 @@ void o2n_pack_cancel(uint64_t chunk);
    one may pack it. Supervisor. */
 #define O2N_PACK_BURST_SECONDS 2u /* of whole seconds: 1 to 2 s */
 void o2n_pack_set_burst(bool on);
+/* The cold age outside bursts, O2N_PACK_COLD_SECONDS unless
+   memory_pack_burst = auto raises it while packed chunks keep coming back
+   (o2n/packpolicy.h). Supervisor. */
+void o2n_pack_set_steady_cold(uint32_t s);
 bool o2n_pack_seen(uint64_t chunk);
 
 /* The store's copy on the SD card (o2n/packcard.h). write: one run of pages
@@ -142,6 +146,20 @@ bool o2n_pack_seen(uint64_t chunk);
    a packed chunk may wait behind one, so not while the game plays. */
 #define O2N_PACK_CARD_RUN_HURRY (2048u << 10)
 void o2n_pack_card_hurry(bool on);
+/* memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead
+   (boot, before o2n_pack_init; o2n/packstore.h, o2n/cardlog.h): where pages go
+   in the file (log: one after the other at a write head; scatter: each at its
+   own offset, as up to EVT219); whether a chunk on the card comes back with
+   its whole pages, which stay in memory (with a copy on the card) for the
+   chunks next to it, while memory allows (page), or alone (blob); and how many
+   pages next to those, in the store and in the file, come with them; and
+   whether warm chunks get pages of their own that go to the card last. */
+#define O2N_PACK_LAYOUT_SCATTER 0u
+#define O2N_PACK_LAYOUT_LOG 1u
+#define O2N_PACK_READ_BLOB 0u
+#define O2N_PACK_READ_PAGE 1u
+#define O2N_PACK_READAHEAD_MAX 15u
+void o2n_pack_card_layout(uint32_t layout, uint32_t read, uint32_t ahead, bool warm);
 /* While it is on nothing is written ahead of need (memory_pack_card_below): a
    chunk that does not compress stays where it is, as it wins nothing in memory. */
 void o2n_pack_card_rest(bool on);
@@ -202,6 +220,39 @@ void o2n_pack_log(bool final);
 /* Bytes packed now of the lazy heap and of the game's own memory, and what
    the store takes (no lock: they may be one chunk apart). */
 void o2n_pack_bytes(uint64_t *lazy, uint64_t *own, uint64_t *store);
+/* Totals for the frame pacing lines (nvn_dk.c), read without the lock: chunks
+   restored (faults and ranges), the ticks restores kept the game paused,
+   reads from the card and their ticks, and the ticks of writes to it. The
+   longest card read since the last call (ticks), taken: one reader. */
+typedef struct {
+    uint64_t restores, held_ticks, card_reads, card_read_ticks, card_write_ticks;
+    /* Restores on the graphics service thread (its replay of a submit reads
+       the game's memory) and their ticks, the waits for the lock and the
+       card included. */
+    uint64_t svc_restores, svc_restore_ticks;
+    /* Chunks packed, and those that came back within O2N_PACK_YOUNG_S of
+       their packing (memory_pack_burst = auto, o2n/packpolicy.h). */
+    uint64_t packs, young_backs;
+    /* memory_pack_card_read = page: runs of pages read back whole, chunks
+       that came from them with no read of their own; chunks back from the
+       card, of them within O2N_PACK_YOUNG_S of their packing, and the seconds
+       all chunks back within that time had been packed; chunks packed warm. */
+    uint64_t card_runs, card_hits, card_backs, card_young_backs, young_packed_s, warm_packs;
+} O2nPackFrameTotals;
+void o2n_pack_frame_totals(O2nPackFrameTotals *t);
+/* The store's file on the card so far (memory_pack_card), for the SD status
+   line: bytes written (of them ahead of need: not with memory short), writes,
+   their ticks, the longest; bytes read back,
+   reads; bytes of packed chunks freed while their page was in memory only, in
+   memory with a copy on the card (a write never needed for them), on the card
+   only; pages written that gave their copy up and took blobs again. No lock:
+   a count for the log. */
+typedef struct {
+    uint64_t wrote, wrote_ahead, writes, write_ticks, write_max, read_bytes, reads, read_ticks;
+    uint64_t freed_ram, freed_both, freed_card, reopened;
+} O2nPackCardStats;
+void o2n_pack_card_stats(O2nPackCardStats *t);
+uint64_t o2n_pack_take_card_read_max(void);
 /* The crash log: what packing did to the chunk at addr (nothing outside the
    packable spaces). Safe in the exception handler: takes no lock. */
 void o2n_pack_crash_note(const char *name, uint64_t addr);

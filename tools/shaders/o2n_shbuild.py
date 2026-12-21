@@ -147,8 +147,8 @@ file it names is in the profile folder:
   shaders          optional switches for regular VS/PS/CS shaders: fast flat-raw
   mesh             'off', or the switches of o2n_meshbuild.py without their
                    dashes: indexed-vs direct-out direct-task fast flat-raw
-                   light-step (the runtime's gpu_mesh_* switches name the
-                   ones they need)
+                   light-step hoist (the runtime's gpu_mesh_* switches name
+                   the ones they need; hoist changes no result)
   mesh_skip_hidden, mesh_one_probe, mesh_maxregs
                    o2n_meshbuild.py's --skip-hidden, --one-probe and
                    --maxregs lists
@@ -697,7 +697,7 @@ def profile_host(path):
 BUILD_INI = "shaders.ini"  # a profile's own build settings (the docstring's "The profile's shaders.ini")
 SHADER_SWITCHES = ("fast", "flat-raw")
 FAST_STAGES = ("vs", "ps", "cs")
-MESH_SWITCHES = ("indexed-vs", "direct-out", "direct-task", "fast", "flat-raw", "light-step")
+MESH_SWITCHES = ("indexed-vs", "direct-out", "direct-task", "fast", "flat-raw", "light-step", "hoist")
 MESH_LISTS = {"mesh_skip_hidden": "--skip-hidden=", "mesh_one_probe": "--one-probe=",
               "mesh_maxregs": "--maxregs="}
 
@@ -1956,7 +1956,7 @@ def mesh_build(opts):
              "host": file_hash([opts.host]) if opts.host else "",
              "lists": {n: file_hash([conf[n]]) for n in sorted(MESH_LISTS) if n in conf},
              "tools": file_hash([os.path.join(here, f) for f in (
-                 "o2n_mesh.py", "o2n_meshbuild.py", "o2n_hidden.py", "o2n_probe.py")]),
+                 "o2n_mesh.py", "o2n_meshbuild.py", "o2n_hidden.py", "o2n_probe.py", "o2n_hoist.py")]),
              "shaders": h.hexdigest()}
     stamp_path = os.path.join(md, "stamp.json")
     if read_json(stamp_path) == stamp and os.path.isdir(os.path.join(out, "dksh")):

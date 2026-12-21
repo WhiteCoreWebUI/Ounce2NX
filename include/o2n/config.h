@@ -94,6 +94,75 @@ typedef enum {
 #define O2N_OVERLAY_OFF 0u
 #define O2N_OVERLAY_ON 1u
 #define O2N_OVERLAY_MINI 2u
+/* Per-mode settings: settings.ini sections named after sys-clk's profiles
+   (retronx-team/sys-clk, SysClkProfile and its config.ini keys):
+   [handheld], [docked], [handheld_charging], [handheld_charging_usb] and
+   [handheld_charging_official]. Handheld and docked keep the indexes of
+   am's operation mode (0 handheld, 1 docked). The console is in one of
+   handheld, docked, handheld_charging_usb or handheld_charging_official
+   (o2n_mode_profile); handheld_charging is never the console's profile
+   itself, only what both charger profiles fall back to. */
+enum {
+    O2N_MODE_HANDHELD = 0,
+    O2N_MODE_DOCKED = 1,
+    O2N_MODE_CHARGING = 2,          /* handheld_charging */
+    O2N_MODE_CHARGING_USB = 3,      /* handheld_charging_usb */
+    O2N_MODE_CHARGING_OFFICIAL = 4, /* handheld_charging_official */
+    O2N_MODE_COUNT = 5,
+};
+/* psm's charger types (libnx PsmChargerType). */
+enum {
+    O2N_CHARGER_NONE = 0,          /* Unconnected */
+    O2N_CHARGER_ENOUGH_POWER = 1,  /* EnoughPower: the official charger, a dock's supply */
+    O2N_CHARGER_LOW_POWER = 2,     /* LowPower: a lower-power USB-PD supply */
+    O2N_CHARGER_NOT_SUPPORTED = 3, /* NotSupported: no common USB-PD mode */
+};
+/* Which keys a section sets (O2nModeSection set). */
+enum {
+    O2N_MODE_SET_FPS = 1u << 0,       /* fps_limit */
+    O2N_MODE_SET_RENDER = 1u << 1,    /* render */
+    O2N_MODE_SET_DYNAMIC = 1u << 2,   /* dynamic */
+    O2N_MODE_SET_FLOOR = 1u << 3,     /* dynamic_floor */
+    O2N_MODE_SET_UPSCALING = 1u << 4, /* upscaling */
+    O2N_MODE_SET_TEXTURE = 1u << 5,   /* texture_size */
+};
+/* The keys of one mode's section: each one set (set bit, or an option
+   choice) overrides the base settings in that mode (o2n_config_for_mode).
+   Values as the base keys take them. */
+typedef struct {
+    uint32_t set; /* O2N_MODE_SET_* */
+    uint32_t fps_limit;
+    uint16_t render_w, render_h;
+    bool dynamic;
+    uint16_t floor_w, floor_h;
+    char upscaling[O2N_OPTION_NAME_MAX]; /* empty: none */
+    uint32_t texture_size;
+    /* option = <name> on|off lines. A choice for a member of a group
+       ("<group>:<value>") replaces the base choices for the whole group in
+       that mode; the section's lines for that group then decide it as the
+       base lines do (o2n_option_on). */
+    char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
+    bool option_on[O2N_OPTION_MAX];
+    uint32_t option_count;
+} O2nModeSection;
+/* A settings.ini line that was ignored: one in or after a section, or a
+   base key that logs a bad value (language). The boot logs each one
+   (o2n_config_ignored_text); it never stops the boot. */
+enum {
+    O2N_IGNORED_KEY = 1,     /* a key that is not per mode (or unknown) */
+    O2N_IGNORED_VALUE = 2,   /* a per-mode key with a value it does not take */
+    O2N_IGNORED_SECTION = 3, /* a section other than the profiles' */
+    O2N_IGNORED_FULL = 4,    /* an option choice past O2N_OPTION_MAX */
+    O2N_IGNORED_BASE = 5,    /* a base key with a value it does not take */
+};
+#define O2N_IGNORED_MAX 8
+typedef struct {
+    uint16_t line;   /* 1-based */
+    uint8_t reason;  /* O2N_IGNORED_* */
+    uint8_t section; /* O2N_MODE_*, or O2N_MODE_COUNT for an unknown section or
+                        a base key */
+    char key[24];    /* the key or section name, cut to fit */
+} O2nIgnoredLine;
 
 typedef struct {
     int version;
@@ -164,6 +233,13 @@ typedef struct {
        at all times, also after the console is docked or taken out; auto
        passes the console's own answers. Default handheld. */
     uint32_t console_mode;
+    /* language = <code>|game: the language the game is told
+       (IApplicationFunctions 21, GetDesiredLanguage), a language code as
+       o2n_language_valid takes them, over game.ini's language. Empty (no
+       line, or game): game.ini's, else the console's (o2n_language). Not
+       per mode. A bad value keeps what came before and is recorded in
+       ignored (O2N_IGNORED_BASE); the boot logs it and goes on. */
+    char language[8];
     /* performance_profile = 0x<configuration>: one of o2n_perf_profiles,
        what the runtime asks apm for in handheld mode (boot.c).
        perf_profile_set: it came from the file (or the settings app); until
@@ -194,15 +270,68 @@ typedef struct {
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
+    /* Per-mode profiles: optional sections after the base keys, named
+       after sys-clk's profiles (O2N_MODE_*; every key after a section
+       header belongs to that section). Their keys override the base
+       settings while the console is in that profile (the console's real
+       mode, not console_mode, and its charger), through the fallback chain
+       (o2n_config_for_mode): fps_limit,
+       render, dynamic, dynamic_floor, upscaling, texture_size and option
+       lines. The runtime picks the profile the console is in at boot and
+       follows dock and charger changes while the game runs
+       (src/runtime/modeprof.c); the settings app keeps the sections when it
+       rewrites the file. */
+    O2nModeSection mode[O2N_MODE_COUNT];
+    /* Lines that were ignored: the sections' and bad language lines (the
+       first O2N_IGNORED_MAX; ignored_n counts them all). */
+    O2nIgnoredLine ignored[O2N_IGNORED_MAX];
+    uint32_t ignored_n;
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
-/* Missing file: defaults, returns true. Unknown keys are ignored. */
+/* Missing file: defaults, returns true. Unknown keys are ignored (in a
+   section: recorded in cfg->ignored). */
 bool o2n_config_load(O2nConfig *cfg, const char *path);
+/* Writes the base keys, then the profile sections that set anything (in a
+   fixed order; comments and ignored lines are not kept). language is
+   written only when set. */
 bool o2n_config_save(const O2nConfig *cfg, const char *path);
 /* Sets the player's choice for option `name` (adds it if new; false when the
    table is full or the name is invalid). */
 bool o2n_config_set_option(O2nConfig *cfg, const char *name, bool on);
+/* A profile's section name ("handheld", "handheld_charging_usb", ...; sys-clk's
+   names), or "?" for another value. */
+const char *o2n_mode_name(uint32_t mode);
+/* The profile of the console: docked when operation mode is 1 (docked);
+   else by the charger type (O2N_CHARGER_*), as sys-clk's
+   Board::GetProfile: EnoughPower handheld_charging_official, LowPower
+   handheld_charging_usb, anything else (none, NotSupported, unknown: -1)
+   handheld. */
+uint32_t o2n_mode_profile(int op_mode, int charger);
+/* The profile mode's settings fall back to for a key its section does not
+   set (sys-clk's Config::GetAutoClockHz order): the charger profiles to
+   handheld_charging, handheld_charging to handheld; handheld and docked to
+   the base settings (-1). */
+int o2n_mode_parent(uint32_t mode);
+/* Whether mode's section sets anything. */
+bool o2n_config_mode_has(const O2nConfig *cfg, uint32_t mode);
+/* out = cfg with mode's sections on top, from the last fallback to mode
+   itself (handheld_charging_usb: [handheld], then [handheld_charging], then
+   [handheld_charging_usb]; out may be cfg): each key a section sets
+   replaces the one below (its *_set flag set too), and its option choices
+   replace those below for the same option, or for a group member those for
+   every member of that group. Sections and the ignored lines are copied as
+   they are. A mode out of range gives cfg. */
+void o2n_config_for_mode(const O2nConfig *cfg, uint32_t mode, O2nConfig *out);
+/* The nearest profile in mode's fallback chain, mode excluded, whose
+   section sets anything, or -1 when none does (the base settings). */
+int o2n_mode_fallback(const O2nConfig *cfg, uint32_t mode);
+/* Replaces dst's choices for option `name` (for a group member: for every
+   member of its group) by src's. False when dst has no room. */
+bool o2n_config_copy_choice(O2nConfig *dst, const O2nConfig *src, const char *name);
+/* The ignored line i (< min(ignored_n, O2N_IGNORED_MAX)) as one sentence
+   for the log. */
+void o2n_config_ignored_text(const O2nConfig *cfg, uint32_t i, char *out, size_t outsz);
 
 typedef enum {
     O2N_MEMORY_LAZY = 0, /* heap mapped on first touch (o2n/commit.h); default */
@@ -488,6 +617,27 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
+    /* shader_code_ahead = off | half | on (default on): the next shader code
+       block is made at a present, from the GPU arena's room, so that a
+       scene's burst of shader loads finds it made (nvn_dk.c code_ahead,
+       o2n/codeblk.h O2N_CODE_AHEAD_*): half (EVT217) once half of the block
+       in use is full, on as soon as a load took the one made before. A bad
+       value sets mem_bad_line. */
+    uint8_t shader_code_ahead;
+    /* shader_code_small = on | off (default on): a shader load that finds no
+       code block made ahead tries the GPU arena's room without waiting for
+       memory, a whole block, then smaller ones down to what the shader needs,
+       before the block made the way that waits for memory (EVT218: 2 and 3 s).
+       A bad value sets mem_bad_line. */
+    bool shader_code_small;
+    /* gpu_queue_scratch_kib = 0 | 8..128 (default 0): the first queue's GPU
+       scratch per warp, at most this many KiB (x 256 warps: 2 to 32 MiB of
+       the GPU arena); 0 gives it what the pack's largest graphics module
+       needs (Zelda's shaders.pack: 64 KiB, 16 MiB, while EVT218's loaded
+       graphics shaders needed at most 3 KiB). A graphics shader that needs
+       more is not loaded, a compute one runs on the big-scratch queue
+       (nvn_dk.c pack_open). A bad value sets mem_bad_line. */
+    uint32_t queue_scratch_kib;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
        pass for a thread waiting for memory or a failed map does
@@ -541,8 +691,9 @@ typedef struct {
     uint32_t exefs_hide_bad_line;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
-       such as "en-US". Empty: the console's answer. An invalid value sets
-       language_bad_line; the boot then refuses. */
+       such as "en-US" (o2n_language_valid). Empty: the console's answer.
+       settings.ini's language goes over it (o2n_language). An invalid
+       value sets language_bad_line; the boot then refuses. */
     char language[8];
     uint32_t language_bad_line;
     /* Memory the stall report shows for a waiting thread (o2n/peek.h). An
@@ -915,6 +1066,27 @@ typedef struct {
        mesh_batch_ind_bad_line; the boot refuses. */
     uint32_t mesh_batch_ind;
     uint32_t mesh_batch_ind_bad_line;
+    /* gpu_mesh_cond_ind = off | on | alternate (off): gpu_mesh_cond for the
+       indirect mesh draws without a task shader. The limit meshfix clamps the
+       game's count with starts at 0 and the real one is pushed under the
+       game's condition, so a rejected draw runs one mesh workgroup and draws
+       nothing instead of all its workgroups (nvn_dk.c mesh_draw, mb_draw).
+       O2N_MESH_BATCH_* values; alternate switches with every frame pacing
+       summary. An invalid value sets mesh_cond_ind_bad_line; the boot
+       refuses. */
+    uint32_t mesh_cond_ind;
+    uint32_t mesh_cond_ind_bad_line;
+    /* gpu_mesh_empty_skip = off | on | alternate (off): an indirect mesh draw
+       without a task shader that has no workgroup to run (its record's count
+       0, or held back by gpu_mesh_cond_ind) still runs one, which runs the
+       whole mesh body. On: meshfix gives that one gpu_mesh_thin's byte 1, so
+       it skips the body (255 workgroup numbers in 256) and writes unused
+       primitives only; modules from before gpu_mesh_thin ignore it
+       (nvn_dk.c MESHFIX_EMPTY). O2N_MESH_BATCH_* values; alternate switches
+       with every frame pacing summary. An invalid value sets
+       mesh_empty_bad_line; the boot refuses. */
+    uint32_t mesh_empty;
+    uint32_t mesh_empty_bad_line;
     /* tex_bind_convert = off | on (off, EVT178): data the game writes into a
        texture after nvnTextureInitialize and never flushes is put in the X1's
        order when a command binds the texture (nvn.c raw_bound). An invalid
@@ -1079,9 +1251,12 @@ typedef struct {
     /* memory_pack_card = <MiB>, 0 or 64..1024 (0, EVT168): the packed chunks are
        written to a file of that size on the SD card while the game plays, and
        their memory is had back at once when little is free (o2n/packcard.h).
-       memory_pack_burst = on|off (off, EVT168): while the free memory falls
-       fast, packing goes on without rests, with shorter ages
-       (src/runtime/reclaim.c pack_burst).
+       memory_pack_burst = on|off|urgent|auto (off, EVT168): while the free memory
+       falls fast, a map found none, or less than 96 MiB is free, packing goes
+       on without rests, with shorter ages (src/runtime/reclaim.c pack_burst);
+       urgent (2): only while the free memory falls fast or a map found none;
+       auto (3): as urgent, and for less than 96 MiB free alone by what
+       packing cost lately (o2n/packpolicy.h).
        memory_oom_wait = <seconds>, 0..120 (0, EVT168): how long a thread that
        finds no memory waits for the runtime to give some back, outside the
        exception (o2n/commit.h oom_aside); 0: 2 s, in it, as before. An invalid
@@ -1092,6 +1267,35 @@ typedef struct {
        the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
        invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_below_mib;
+    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (512):
+       a write of that file goes in pieces of this size, and before each piece
+       after the first it waits while the SD card's reads are in flight, 25 ms
+       at most, 75 ms a write (o2n/cardq.h); not while a thread waits for
+       memory. 0: one write, as before. An invalid line sets
+       memory_warp_bad_line. */
+    uint32_t memory_pack_card_piece_kib;
+    /* memory_pack_card_layout = log|scatter (log, EVT220): where the store's
+       pages go in that file: one after the other at a write head, the writes
+       of pages from all over the store in one run (o2n/cardlog.h), or each at
+       its own offset, as up to EVT219. memory_pack_card_read = page|blob
+       (blob): page: a chunk on the card comes back with its whole pages, which stay
+       in memory (copies on the card too) for the chunks next to it while 16
+       MiB are free besides, or alone. memory_pack_card_readahead = <pages>,
+       0..15 (0): with page, that many more pages next to those in the store
+       and in the file come in the same read. memory_pack_card_warm = on|off
+       (on): chunks that came back within 30 s of their last packing go to
+       store pages of their own, which go to the card, and out of memory, after
+       all others (o2n/packstore.h). An invalid line sets memory_warp_bad_line. */
+    uint32_t memory_pack_card_layout, memory_pack_card_read, memory_pack_card_readahead;
+    bool memory_pack_card_warm;
+    /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
+       (5000): the log's lines gather in memory and go to the card in one write
+       every log_write_ms (at once with 64 KiB waiting), with an fsync every
+       log_sync_ms; a stop, a crash, a watchdog and HOME write and fsync at
+       once (o2n/logflush.h). log_write_ms 0: each supervisor round, with an
+       fsync, as up to EVT218; log_sync_ms 0: an fsync after each write. An
+       invalid line sets log_bad_line; the boot refuses. */
+    uint32_t log_write_ms, log_sync_ms, log_bad_line;
     uint32_t memory_pack_burst;
     uint32_t memory_oom_wait_s;
     uint32_t memory_warp_bad_line;
@@ -1482,6 +1686,14 @@ typedef struct {
 
 /* False if the file is missing or has no valid title_id. */
 bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
+/* A language code as the system writes them ("en-US", "ja", "zh-Hans"):
+   letters, digits and '-', starting with a letter, at most 7 bytes. */
+bool o2n_language_valid(const char *v);
+/* The language the game is told: settings.ini's (cfg->language), else
+   game.ini's (gi->language), else "" (the console's own answer). *from
+   (may be NULL): O2N_SETTINGS_NAME, O2N_GAME_INFO_NAME or NULL for the
+   console. gi or cfg may be NULL. */
+const char *o2n_language(const O2nGameInfo *gi, const O2nConfig *cfg, const char **from);
 /* Whether option k (0-based index into gi->option) is on: the player's
    choice in cfg if there is one (*chosen = true), else the default. For a
    member of a group, a choice for any member decides: the first member
@@ -1542,6 +1754,23 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
    ("option = up:fsr1 on ..."), else none. Boot and the settings app call
    it after loading both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
+/* Section edits (the settings app): sets mode's
+   section from view, a full set of settings for that mode: each per-mode
+   key whose value differs from what mode falls back to (the settings of
+   o2n_mode_parent; the base for handheld and docked) is stored, the others
+   are dropped (the fallback then decides), and so are option choices (per
+   option, or per group) that give what the fallback gives: with gi, by what is on
+   (o2n_option_on, the upscale group excluded: upscaling decides it);
+   without, by the choice lines themselves. False when the section has no
+   room for the option choices. */
+bool o2n_config_mode_store(O2nConfig *cfg, const O2nGameInfo *gi, uint32_t mode,
+                           const O2nConfig *view);
+/* Whether option k's choice can change while the game runs: no member of
+   its group (or k alone) has a patch, a shader swap, a shader_depth_off
+   line, a gpu_max_anisotropy line or a scene_fxaa line, whose effects are
+   set at boot (code words, shaders as loaded, samplers, the upscaler's
+   set-up); gpu_skip lines switch live (src/runtime/modeprof.c). */
+bool o2n_option_live(const O2nGameInfo *gi, uint32_t k);
 /* The one packer of cold lazy memory a run has: the LZ4 packing
    (src/runtime/pack.c, memory_pack) and RAM compression (src/runtime/zram.c,
    ram_compression) both take chunks of the lazy heap and bring them back in
