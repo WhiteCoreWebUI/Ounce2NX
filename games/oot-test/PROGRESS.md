@@ -3112,6 +3112,31 @@ route and settings as run 235, to compare the window averages (34-170 ms).
 
 **Result.** Not tested yet.
 
+### EVT224 (12-22)
+
+The first EVT of the experimental fork (WhiteCoreWebUI/Ounce2NX, branch switch1-4gb), on the
+tester's console: a Switch 1 (Mariko, 4 GB) with sys-clk at CPU 1785 MHz, GPU 922 MHz and memory
+1600 MHz, on the charger. Builds that hold up there go to this repository as pull requests, in these
+steps.
+
+**Change.** The build is perf/hitch (zelda/next2 with perf/thrash, fix/neon-l2 and `gpu_map_quick =
+tight`) merged into the fork, which keeps its own pieces: the pack store on the console's cache
+storage (`memory_pack_card_storage = auto` takes `cache:/memory-pack.bin` when the console has room
+there) and the LOD cut of the RomFS. The runtime takes up to 64 options (O2N_OPTION_MAX, 48 before;
+the fork's profile has 49 with its Object detail: Minimum), and the adaptive fps patch moves to
+cave+0x1c0 (the fog density patch sits at 0x180).
+
+The profile turns on the neon fix of the tester's bisect: `gpu_barrier_l2 = on` with `gpu_l2_wait =
+lists` (Neon L2 above: the flush after c109d8aafce9a7f3 alone left the lines). The vegetation rows
+stay Off by default, as before.
+
+**Questions for a run.** Lake Hylia by day as child and adult: are the neon lines and their bloom
+gone, and what does the flush and wait cost against neither? The Lake Hylia bridge to the lab, where
+the frame rate fell to 3 to 4 fps before: the GPU maps (`gpu_map_quick = tight`), the packed chunks
+read back, the free memory.
+
+**Result.** Not tested yet.
+
 ### EVT223 (12-20)
 
 **Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
