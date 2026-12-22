@@ -3052,7 +3052,9 @@ c109d8aafce9a7f3 9bdbca01d3ee6022 84adcffc236e35a4`? The summary's flushes a fra
 `after compute shader` lines (which queue, which barrier bits), and the fps against 22.7. If the
 neon stays: `compute` alone, then `waits`.
 
-**Result.** Not tested yet.
+**Result.** EVT224: the flush after c109d8aafce9a7f3 only (`gpu_barrier_l2 = compute
+c109d8aafce9a7f3`) left the lines on the tester's console; `on` with `gpu_l2_wait = lists` takes
+them away, at little cost with the adult save (EVT224). `waits` not tried.
 
 ### Run 235's hitches: GPU maps at 0 MiB free (12-21, no run yet)
 
@@ -3110,7 +3112,9 @@ room to map` error, any crash or hang for want of memory. In the long-frame line
 blocks took" (was up to 1 s), and the new count of waits after a failed map in the quiet ones. Same
 route and settings as run 235, to compare the window averages (34-170 ms).
 
-**Result.** Not tested yet.
+**Result.** EVT224 (Lake Hylia's bridge, 0 MiB free): the GPU maps waited 1.4 to 1.6 s in a run of
+about 2,500 frames, the longest 455 ms, against 4.0 s and 1305 ms before; no GPU mapping refused.
+Packed chunks read back are what is left there (EVT224).
 
 ### EVT224 (12-22)
 
@@ -3135,7 +3139,36 @@ gone, and what does the flush and wait cost against neither? The Lake Hylia brid
 the frame rate fell to 3 to 4 fps before: the GPU maps (`gpu_map_quick = tight`), the packed chunks
 read back, the free memory.
 
-**Result.** Not tested yet.
+**Result.** Console (Switch 1 with sys-clk as above, charger; the game.ini written by hand from the
+profile, with render 704x396 and a 640x360 floor, texture_size 256, `memory_pack_card_below = 0` for
+a test of writing ahead, and diagnostics on). Two runs with the adult save, Lake Hylia by day and
+the bridge to the lab: 2448 frames with every vegetation row On, 2833 frames with them Off.
+
+- **Neon: gone** with the adult save, the bloom too (the bisect before the merge was with the child
+  save).
+- Lake Hylia, rows On: GPU 65 to 66 ms a frame, of it the 569x320 colour and depth pass #9 25 to 27
+  ms (about 40%, 710 to 830 draws). The diagnostics of a run just before the merge, same spot, show
+  what it is: 1.2 M vertices for 131 k pixels, so geometry, likely the water's reflection; the main
+  pass #3 there took about 12 ms (pixel shader 00ce4088af2c8e12 87% of it), the shadow passes about
+  9 ms.
+- Rows Off (grass, tall grass and ivy, distant trees, plants): GPU 46 ms, pass #9 12.5 to 15 ms of
+  it (half of it was the vegetation), frames 53 to 55 ms, 21 fps at the lake as the player saw it.
+  The service thread (submits) is the next limit at 40 to 45 ms. A fight with a Tektite fell below
+  10 fps for a moment (frame 1100, 1034 ms, 452 ms of submit: first loads), then 22. Distant trees
+  Off also hides the far trees that switch to another level of detail for one frame (all over, a
+  long-standing flicker).
+- Long frames per 1000: 39.6 of 100 ms or more, 8.2 of 250 ms, 1.2 of 1000 ms (rows On); 42.4, 11.3
+  and 0.4 (rows Off).
+- The bridge is still memory-bound: 0 MiB free, reclaim passes of about 1 s again and again from
+  frame 540, about 1 GB packed and some 20,000 restores. The GPU maps waited 1.6 and 1.4 s in all
+  (the longest 455 and 395 ms) against 4.0 s (1305 ms) in the run before the merge (2950 frames),
+  and no GPU mapping was refused. The packed chunks read back from the cache storage stayed: the
+  worst frame, 3286 ms at f2343, had 1079 card reads in 1.1 s, 1453 waits for memory after a failed
+  map and 592 ms making 58 GPU blocks (texture init); with the rows Off the card reads came to 34.5
+  ms a frame on average there (3013 reads in 170 frames). Writing ahead (card_below 0) wrote 124 MiB
+  ahead of need and changed nothing there.
+- Not new: magenta parts on the Guays at texture_size 256 too (not only the horses at 128), in the
+  cut chain of levels; open.
 
 ### EVT223 (12-20)
 
