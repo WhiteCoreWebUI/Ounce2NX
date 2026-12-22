@@ -49,10 +49,10 @@ uint32_t o2n_packcard_read(uint64_t off, void *to, uint32_t size, uint64_t *got)
     const uint32_t behind = o2n_cardq_begin(&g_o2n_cardq, t0);
     const uint32_t rc = o2n_romfs_file_read(&h, off, (uint64_t)(uintptr_t)to, size, got);
     __atomic_sub_fetch(&g_o2n_packcard_readers, 1u, __ATOMIC_RELEASE);
-    const u64 dt = armGetSystemTick() - t0;
-    o2n_cardq_end(&g_o2n_cardq, O2N_CARDQ_PACK, behind, dt);
+    const u64 t1 = armGetSystemTick();
+    o2n_cardq_end_at(&g_o2n_cardq, O2N_CARDQ_PACK, behind, t0, t1);
     if (waited) {
-        o2n_cardq_max(&g_o2n_packcard_commit_read_max, dt);
+        o2n_cardq_max(&g_o2n_packcard_commit_read_max, t1 - t0);
     }
     return rc;
 }

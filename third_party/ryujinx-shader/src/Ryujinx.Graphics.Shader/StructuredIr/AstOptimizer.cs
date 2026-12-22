@@ -115,7 +115,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         // iteration instead of once.
                         if (propVar.Defs.Count == 1 && isWorthPropagating && (CanPropagateExpression(assignment.Source, writes) ||
                             CanPropagateExpression(assignment.Source, MemoryWrites.None) && LoadsReachUses(assignment, propVar, statements, writes)) &&
-                            !(HasTextureOperation(assignment.Source) && UseInOtherLoop(assignment, propVar, statements)))
+                            !(HasTextureOperation(assignment.Source) && UseInOtherLoop(assignment, propVar, statements)) &&
+                            !AtLeastDepth(assignment.Source, context.ExpressionDepthLimit))
                         {
                             IAstNode[] uses = propVar.Uses.ToArray();
 
@@ -557,6 +558,36 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             for (int index = 0; index < operation.SourcesCount; index++)
             {
                 if (HasSideEffects(operation.GetSource(index)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Ounce2NX: whether the operation tree is limit or more operations deep (IGpuAccessor.QueryHostExpressionDepthLimit;
+        // never with a limit of 0). Stops at the limit, so each call costs at most the tree's top `limit` levels.
+        private static bool AtLeastDepth(IAstNode node, int limit)
+        {
+            if (limit <= 0)
+            {
+                return false;
+            }
+
+            if (node is not AstOperation operation)
+            {
+                return false;
+            }
+
+            if (limit == 1)
+            {
+                return true;
+            }
+
+            for (int index = 0; index < operation.SourcesCount; index++)
+            {
+                if (AtLeastDepth(operation.GetSource(index), limit - 1))
                 {
                     return true;
                 }

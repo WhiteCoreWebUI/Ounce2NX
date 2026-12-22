@@ -9,6 +9,7 @@
 #include "vpx_glue.h"
 #include "o2n/arena.h"
 #include "o2n/log.h"
+#include "o2n/vdec.h"
 #include "o2n/yuv.h"
 
 #include "vpx/vp8dx.h"
@@ -332,11 +333,19 @@ static void codec_close(uint32_t k)
     o2n_vpx_fb_unuse(&g_fb[k]);
 }
 
+int g_o2n_vpx_threads = O2N_VPX_THREADS;
+
+void o2n_vpx_set_threads(int n)
+{
+    g_o2n_vpx_threads = n >= 1 && n <= O2N_VPX_THREADS ? n : O2N_VPX_THREADS;
+}
+
 static bool codec_open(O2nMovieDec *d, uint32_t k, int w, int h)
 {
     const char *name = d->type == MV_TYPE_VP8 ? "VP8" : "VP9";
     struct mallinfo m0 = mallinfo();
-    vpx_codec_dec_cfg_t cfg = {.threads = O2N_VPX_THREADS, .w = (unsigned)w, .h = (unsigned)h};
+    vpx_codec_dec_cfg_t cfg = {
+        .threads = (unsigned)g_o2n_vpx_threads, .w = (unsigned)w, .h = (unsigned)h};
     vpx_codec_iface_t *iface = d->type == MV_TYPE_VP8 ? vpx_codec_vp8_dx() : vpx_codec_vp9_dx();
     vpx_codec_err_t e = vpx_codec_dec_init(&g_vpx[k], iface, &cfg, 0);
     if (e) {
@@ -361,8 +370,8 @@ static bool codec_open(O2nMovieDec *d, uint32_t k, int w, int h)
     struct mallinfo m1 = mallinfo();
     O2N_INFO("movie: decoder %u: libvpx %s, %s decoder, %d threads; newlib heap in use %lu -> "
              "%lu KiB",
-             k, vpx_codec_version_str(), name, O2N_VPX_THREADS, (unsigned long)(m0.uordblks >> 10),
-             (unsigned long)(m1.uordblks >> 10));
+             k, vpx_codec_version_str(), name, g_o2n_vpx_threads,
+             (unsigned long)(m0.uordblks >> 10), (unsigned long)(m1.uordblks >> 10));
     return true;
 }
 
@@ -556,7 +565,7 @@ bool o2n_movie_worker_start(void)
     __atomic_store_n(&g_o2n_movie.worker_up, true, __ATOMIC_RELEASE);
     O2N_INFO("movie: decoder worker up (priority 0x%x, cores 0x%x, %d libvpx threads); picture "
              "conversion self-test %s",
-             WORKER_PRIO, WORKER_CORES, O2N_VPX_THREADS, bad ? "FAILED" : "ok");
+             WORKER_PRIO, WORKER_CORES, g_o2n_vpx_threads, bad ? "FAILED" : "ok");
     return true;
 }
 

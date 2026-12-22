@@ -127,9 +127,11 @@ gonplop found that a lower picture with a frame cap plays smoother than a
 higher one that jumps between frame rates (fork issue #2). In the Ounce menu
 and the settings app:
 
-- Frame rate: Adaptive 20/30/60 (the game picks 60, 30 or 20 fps from its own
-  frame times; the same patch as the emulators' "Adaptive FPS (Native
-  20-30-60)" mod);
+- Frame rate: Steady 20/30/60, the default (the game picks 60, 30 or 20 fps
+  from its own frame times, as with Adaptive 20/30/60, the same patch as the
+  emulators' "Adaptive FPS (Native 20-30-60)" mod; but it goes back to a
+  faster rate only after 1 to 1.5 s of frames that fit it, so it no longer
+  flaps between 30 and 20; Steady 20/30 also never goes above 30);
 - `fps_limit = 30`, so it never goes above 30;
 - `render = 480x270` with `dynamic = on` and `dynamic_floor = 426x240`.
 

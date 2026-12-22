@@ -175,4 +175,107 @@ static inline uint32_t o2n_pack_calm_cold(uint32_t mode, const O2nPackPolicy *p,
                : usual;
 }
 
+/* The hot guard of bursts (src/runtime/pack.c o2n_pack_candidate, reclaim.c
+ * pack_burst). Run 234 (handheld, on battery, Hyrule Field on foot and on
+ * Epona): the free memory sat at 0 to 3 MiB, bursts ran nearly all the time,
+ * and of 55561 chunks that came back 80% had been packed less than 30 s
+ * before, 4 to 8 s on average; the memory outside the NVN pools that was not
+ * packed was nearly all chunks that had come back ("came back (later again)"
+ * in the census, 250 to 370 MiB). A burst took such a chunk again
+ * O2N_PACK_BURST_BACK_S times as many seconds after it came back as it had
+ * come back (6 to 24 s), whatever its last packing had shown: the same
+ * chunks went round, packed for some seconds, then read back, 30% of them
+ * from the card (5 to 8 ms each, on the thread that touched them).
+ *
+ * A chunk that came back within O2N_PACK_HOT_GAP_S of its packing is hot. A
+ * burst leaves it for O2N_PACK_HOT_HOLD_S after it came back (the steady
+ * back-off still lets one in as before: 30 s after its first return), and
+ * takes the others meanwhile: chunks that stay out longer for each packing,
+ * so fewer come back for the same memory. A burst can still take every chunk
+ * it took before when it must: when a guarded stage packs less
+ * than O2N_PACK_GUARD_SHORT while a map failed, a thread waits for memory,
+ * the free memory falls fast or less than O2N_PACK_GUARD_PRESSED_BELOW is
+ * free, the guard is off for O2N_PACK_GUARD_OFF_NS, and bursts take hot
+ * chunks as before. Gentle bursts (auto) and the steady packing keep their
+ * own ages and are not guarded.
+ */
+#define O2N_PACK_BURST_BACK_S 6u       /* a burst takes a chunk back n times after n times this */
+#define O2N_PACK_HOT_GAP_S 8u          /* back within this of its packing: hot */
+#define O2N_PACK_HOT_HOLD_S 60u        /* a guarded burst leaves a hot chunk this long */
+#define O2N_PACK_GUARD_SHORT (4ull << 20)            /* a guarded stage that packs less ... */
+#define O2N_PACK_GUARD_PRESSED_BELOW (64ull << 20)   /* ... with less than this free (or a failed map) */
+#define O2N_PACK_GUARD_OFF_NS (2000ull * 1000000ull) /* turns the guard off this long */
+
+/* Whether a chunk that came back after packed_for seconds packed came back hot. */
+static inline bool o2n_pack_hot_back(uint32_t packed_for)
+{
+    return packed_for < O2N_PACK_HOT_GAP_S;
+}
+
+/* Whether a burst may take a chunk that came back backn times, the last time
+   since seconds ago (hot: o2n_pack_hot_back then), with the guard on or off.
+   backn 0: never came back. */
+static inline bool o2n_pack_burst_takes(uint32_t since, uint32_t backn, bool hot, bool guard)
+{
+    if (since < O2N_PACK_BURST_BACK_S * backn) {
+        return false;
+    }
+    return !guard || !hot || !backn || since >= O2N_PACK_HOT_HOLD_S;
+}
+
+typedef struct {
+    uint64_t off_until_ns; /* the guard is off before this (ns), 0 on */
+    uint64_t stages;       /* guarded stages */
+    uint64_t offs;         /* times it went off */
+    uint64_t open_stages;  /* stages while it was off */
+} O2nHotGuard;
+
+/* Whether the next burst stage is guarded. */
+static inline bool o2n_pack_guard_on(const O2nHotGuard *g, uint64_t now_ns)
+{
+    return !g->off_until_ns || now_ns >= g->off_until_ns;
+}
+
+/* A burst stage ended: guarded or not, what it packed, whether memory was
+   pressed (oom: a map failed, a thread waits for memory or the free memory
+   falls fast) and the free memory left. */
+static inline void o2n_pack_guard_stage(O2nHotGuard *g, bool guarded, uint64_t got, bool oom,
+                                        uint64_t left, uint64_t now_ns)
+{
+    if (!guarded) {
+        g->open_stages++;
+        return;
+    }
+    g->stages++;
+    g->off_until_ns = 0;
+    if (got < O2N_PACK_GUARD_SHORT && (oom || left < O2N_PACK_GUARD_PRESSED_BELOW)) {
+        g->off_until_ns = now_ns + O2N_PACK_GUARD_OFF_NS;
+        g->offs++;
+    }
+}
+
+/* Restores by how long the chunk had been packed (whole seconds): 0, 1, 2-3,
+   4-7, 8-15, 16-29, 30-59, 60 or more. */
+#define O2N_PACK_GAP_BUCKETS 8u
+static inline uint32_t o2n_pack_gap_bucket(uint32_t packed_for)
+{
+    if (packed_for < 2) {
+        return packed_for;
+    }
+    if (packed_for < 30) {
+        return packed_for < 4 ? 2 : packed_for < 8 ? 3 : packed_for < 16 ? 4 : 5;
+    }
+    return packed_for < 60 ? 6 : 7;
+}
+
+/* Restores by that bucket so far (o2n_pack_gap_totals, src/runtime/pack.c):
+   all, of them from the card, of the game's own memory, and the first return
+   of their chunk; hot returns; and how often the guard kept a burst from a
+   chunk (counted at each pass over it). */
+typedef struct {
+    uint64_t gap[O2N_PACK_GAP_BUCKETS], card[O2N_PACK_GAP_BUCKETS], own[O2N_PACK_GAP_BUCKETS],
+        first[O2N_PACK_GAP_BUCKETS];
+    uint64_t hot_backs, guard_held;
+} O2nPackGapTotals;
+
 #endif

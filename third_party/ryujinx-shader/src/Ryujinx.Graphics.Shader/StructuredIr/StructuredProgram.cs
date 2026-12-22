@@ -18,9 +18,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             ShaderDefinitions definitions,
             ResourceManager resourceManager,
             TargetLanguage targetLanguage,
-            bool debugMode)
+            bool debugMode,
+            int expressionDepthLimit = 0)
         {
-            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode);
+            StructuredProgramContext context = new(attributeUsage, definitions, resourceManager, debugMode)
+            {
+                ExpressionDepthLimit = expressionDepthLimit,
+            };
 
             // nxnative: which functions run subgroup operations (themselves or in a callee), for LoopExitCohort
             bool[] subgroupFunctions = LoopExitCohort.SubgroupFunctions(functions);

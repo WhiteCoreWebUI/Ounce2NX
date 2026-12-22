@@ -114,3 +114,16 @@ void o2n_pause_unlock(void);
 uint32_t o2n_pause_thread(uint32_t handle, uint8_t at, uint64_t wait_ns);
 /* Whether the pause lock is taken (the supervisor watchdog's report). */
 bool o2n_pause_lock_taken(void);
+/* Around a read of the game's memory that may fault (o2n_safe_copy,
+   o2n_safe_all_zero), from a runtime thread a reclaim pass or a packing stage
+   has below the game's threads: the thread at the supervisor's own priority
+   for the read, then as before (the value read_up returns goes to read_down;
+   -1, nothing changed, at any other priority). A fault waits in the kernel
+   for the user exception slot (KProcess::EnterUserException) and the thread
+   that holds it inherits the waiter's priority, no more. Run 233 (MKW): the
+   supervisor's pack read at 0x3B faulted while a game thread at 45, held to
+   core 2, was in the exception entry; a thread at 44 spinning on core 2 left
+   it no CPU, so the supervisor stood still until the run ended. At 24 the
+   holder runs at 24 and leaves the entry within microseconds. */
+int o2n_reclaim_read_up(void);
+void o2n_reclaim_read_down(int was);

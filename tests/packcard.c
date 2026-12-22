@@ -350,8 +350,9 @@ int main(void)
     CHECK(start(GOOD, 64, 7) == 64ull << 20);
     CHECK(start(GOOD, 0, 7) == 0 && g_deletes == 1 && strstr(g_said, "deleted"));
     /* A store write in pieces (o2n/cardq.h): offsets and bytes in order, no
-       pause without readers, pauses within the limits with them, none when
-       urgent, and the first failed piece ends the write. */
+       pause without readers, a hold before each piece with a read in flight
+       (short when urgent), a quiet gap after a read (not when urgent), and the
+       first failed piece ends the write. */
     CHECK(start(GOOD, 64, 7) == 64ull << 20);
     static uint8_t run[0x20000];
     for (uint32_t i = 0; i < sizeof(run); i++) {
@@ -368,18 +369,36 @@ int main(void)
     CHECK(!memcmp(g_data, run, sizeof(run)) && g_prio == FsPriority_Normal);
     CHECK(g_o2n_cardq.pieces == 4 && !g_o2n_cardq.pauses && !g_o2n_cardq.writing);
     CHECK(g_o2n_cardq.store_end && g_o2n_cardq.store_end <= armGetSystemTick());
-    g_o2n_cardq.readers = 1; /* a read that does not end */
+    g_o2n_cardq.readers = 1; /* a read that does not end: every piece, the first too, holds */
     g_writes = g_sleeps = 0;
-    const u64 t0 = armGetSystemTick();
+    u64 t0 = armGetSystemTick();
     CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4);
-    const u64 ms = armTicksToNs(armGetSystemTick() - t0) / 1000000u;
-    CHECK(g_o2n_cardq.pauses == 3 && g_o2n_cardq.pause_cut == 3 && g_sleeps >= 3);
-    CHECK(ms >= O2N_CARDQ_RUN_PAUSE_NS / 1000000u && ms < 1000);
-    o2n_packcard_urgent(true);
+    u64 ms = armTicksToNs(armGetSystemTick() - t0) / 1000000u;
+    CHECK(g_o2n_cardq.pauses == 4 && g_o2n_cardq.pause_cut == 4 && g_sleeps >= 4);
+    CHECK(ms >= 4 * (O2N_CARDQ_HOLD_NS / 1000000u) && ms < 2000);
+    o2n_packcard_urgent(true); /* a thread waits for memory: a short hold */
+    g_writes = g_sleeps = 0;
+    t0 = armGetSystemTick();
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && g_sleeps >= 4);
+    ms = armTicksToNs(armGetSystemTick() - t0) / 1000000u;
+    CHECK(ms >= 4 * (O2N_CARDQ_URGENT_HOLD_NS / 1000000u) && ms < 4 * (O2N_CARDQ_HOLD_NS / 1000000u));
+    g_o2n_cardq.readers = 0;
+    /* Urgent with a read that just ended: no quiet gap. */
+    g_o2n_cardq.read_last = armGetSystemTick();
     g_writes = g_sleeps = 0;
     CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && !g_sleeps);
     o2n_packcard_urgent(false);
-    g_o2n_cardq.readers = 0;
+    /* Not urgent: a read that ended now makes the first piece wait for the
+       quiet gap; the gap then holds and the rest go at once. */
+    g_o2n_cardq.pauses = 0;
+    g_o2n_cardq.read_last = armGetSystemTick();
+    g_writes = g_sleeps = 0;
+    CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0 && g_writes == 4 && g_sleeps >= 1);
+    CHECK(g_o2n_cardq.pauses == 1);
+    /* The room before another write of the card (the log, the lists). */
+    g_o2n_cardq.read_last = armGetSystemTick();
+    CHECK(o2n_packcard_room(0) >= O2N_CARDQ_QUIET_NS / 2);
+    CHECK(o2n_packcard_room(0) == 0);
     g_writes = 0;
     g_write_at_fail = 2;
     CHECK(o2n_packcard_write(0, run, sizeof(run)) == 0x1234 && g_writes == 2);

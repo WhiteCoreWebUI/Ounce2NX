@@ -30,6 +30,11 @@ void o2n_spin_yield(void)
     sched_yield();
 }
 
+void o2n_spin_sleep(void)
+{
+    sched_yield();
+}
+
 static char g_line[2048];
 
 __attribute__((format(printf, 1, 2))) static void note(const char *f, ...)

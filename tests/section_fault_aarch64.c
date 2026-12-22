@@ -956,6 +956,14 @@ bool o2n_pause_trylock(void)
 {
     return !__atomic_exchange_n(&g_plock, 1, __ATOMIC_ACQUIRE);
 }
+int o2n_reclaim_read_up(void)
+{
+    return -1;
+}
+void o2n_reclaim_read_down(int was)
+{
+    (void)was;
+}
 void o2n_pause_unlock(void)
 {
     __atomic_store_n(&g_plock, 0, __ATOMIC_RELEASE);

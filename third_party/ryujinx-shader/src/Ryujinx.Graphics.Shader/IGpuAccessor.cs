@@ -325,6 +325,19 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Ounce2NX: queries host about the deepest operation tree a temporary's expression may have and still be
+        /// moved into its use (AstOptimizer). 0, the default, has no limit. A long chain of single-use partial sums
+        /// otherwise becomes one tree at its last use: every value the chain reads stays live up to there (uam's
+        /// register allocation gave up on a pixel shader that keeps 192 texture results so). Deeper ones stay
+        /// assignments where the program computed them.
+        /// </summary>
+        /// <returns>The depth limit, or 0 for none</returns>
+        int QueryHostExpressionDepthLimit()
+        {
+            return 0;
+        }
+
+        /// <summary>
         /// Ounce2NX: queries host about whether every loop ends after LoopGuardRounds rounds, so a loop whose bound or
         /// exit comes from memory that reads differently on the host cannot keep the GPU busy for good.
         /// </summary>

@@ -78,6 +78,9 @@ sealed class Accessor : IGpuAccessor
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
     // Job "ubo_table_cbuf" (o2n_shbuild.py sbuf_retry): uniform-table loads read constant buffers, not storage bindings.
     public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
+    // Job "expr_depth" (o2n_shbuild.py ra_retry): expressions this many operations deep stay assignments where they are
+    // computed (AstOptimizer), so a chain of partial sums does not keep every value it reads live up to its last use.
+    public int QueryHostExpressionDepthLimit() => _job["expr_depth"] is JsonNode n ? (int)n : 0;
     // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers. On by default;
     // the host file's false builds them through the patched uam's o2nGlobal* intrinsics on the moved address instead (the
     // runtime's compact table, src/common/gmem.c). A profile's xlate-host.json sets it for its game (o2n_shbuild.py).

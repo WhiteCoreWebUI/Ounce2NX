@@ -9,6 +9,7 @@
 #include "o2n/gate.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/nvn_abi.h"
 #include "o2n/util.h"
 
 /*
@@ -988,6 +989,62 @@ static void hk_vi_hdr_tone_clear(void *layer)
     }
 }
 
+/* nn::chat::AttachToRoomInfoChangedEvent: a real in-process SystemEvent of
+   the SDK's, so waiting on it and destroying it work as for the game's other
+   events. GameChat is off on a Switch 1, so it is never signalled. Ported
+   from kbdfh98uv/Ounce2NX-MKW (MIT). */
+static uint32_t (*g_create_system_event)(void *, int, bool);
+
+void o2n_gfx_set_create_system_event(uint64_t address)
+{
+    g_create_system_event = (uint32_t (*)(void *, int, bool))(uintptr_t)address;
+}
+
+static uint32_t hk_chat_room_event(void *event)
+{
+    if (!event || !g_create_system_event) {
+        return event ? RC_NOT_INITIALIZED : RC_BAD_INPUT;
+    }
+    uint32_t rc = g_create_system_event(event, 0, false);
+    if (rc) {
+        O2N_ERR("nn::chat::AttachToRoomInfoChangedEvent: CreateSystemEvent failed (0x%x)", rc);
+    }
+    return rc;
+}
+
+/* Only installed for an exact, qualified SDK build. */
+static uint32_t g_chat_room_bytes;
+void o2n_gfx_set_chat_room_bytes(uint32_t bytes)
+{
+    g_chat_room_bytes = bytes;
+}
+
+static uint32_t hk_chat_room_info(void *out)
+{
+    return o2n_s2_chat_room_info(out, g_chat_room_bytes) ? 0 : RC_BAD_INPUT;
+}
+
+/* The original APIs return void and abort on invalid storage. The two
+   NativeSyncHandle words are the by-value AAPCS64 argument in x3/x4. */
+static void hk_chat_request_local(void *out, const uint32_t *video, int index,
+                                  uint64_t pre_lo, uint64_t pre_hi)
+{
+    if (!o2n_s2_chat_request_blank(out, video, index, pre_lo, pre_hi)) {
+        O2N_ERR("nn::chat: invalid offline camera image request (index %d)", index);
+        o2n_gate_stop_what(O2N_STOP_UNIMPLEMENTED, RC_BAD_INPUT, 0,
+                          (uint64_t)(uintptr_t)__builtin_return_address(0),
+                          "RequestNextCameraImage: invalid offline storage");
+        o2n_gate_park();
+    }
+}
+
+static void hk_chat_request_remote(void *out, const uint32_t *video, int index,
+                                   uint64_t pre_lo, uint64_t pre_hi, const void *account)
+{
+    (void)account;
+    hk_chat_request_local(out, video, index, pre_lo, pre_hi);
+}
+
 /* --- not implemented ------------------------------------------------------- */
 
 void o2n_hook_missing(uint32_t idx, uint64_t lr, uint64_t fp) __attribute__((noreturn));
@@ -1148,6 +1205,47 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",
      FN(o2n_s2_nifm_current_profile)},
 
+    /* nn::chat (GameChat): always off, no room, no camera (s2only.c). */
+    {"_ZN2nn4chat10InitializeEv", FN(o2n_s2_chat_initialize)},
+    {"_ZN2nn4chat8FinalizeEv", FN(o2n_s2_chat_finalize)},
+    {"_ZN2nn4chat10IsChattingEv", FN(o2n_s2_chat_is_chatting)},
+    {"_ZN2nn4chat11GetRoomInfoEPNS0_8RoomInfoE", FN(hk_chat_room_info)},
+    {"_ZN2nn4chat13ShowChatStartERKNS_7account3UidE", FN(o2n_s2_chat_show_start)},
+    {"_ZN2nn4chat22ShowCameraSharingGuideEv", FN(o2n_s2_chat_show_guide)},
+    {"_ZN2nn4chat36ShowLocalCameraConfigurationVersion0ENS0_25CameraImageProcessingModeE",
+     FN(o2n_s2_chat_show_config)},
+    {"_ZN2nn4chat46BeginFullScreenWithLocalCameraAvailableSectionEb", FN(o2n_s2_chat_full_screen)},
+    {"_ZN2nn4chat44EndFullScreenWithLocalCameraAvailableSectionEv", FN(o2n_s2_chat_end_full_screen)},
+    {"_ZN2nn4chat13SetSharingKeyERKNS0_10SharingKeyE", FN(o2n_s2_chat_set_sharing_key)},
+    {"_ZN2nn4chat15ClearSharingKeyEv", FN(o2n_s2_chat_clear_sharing_key)},
+    {"_ZN2nn4chat20SetScreenSharingModeENS0_17ScreenSharingModeE",
+     FN(o2n_s2_chat_screen_sharing_mode)},
+    {"_ZN2nn4chat28AttachToRoomInfoChangedEventEPNS_2os11SystemEventE", FN(hk_chat_room_event)},
+    {"_ZN2nn4chat35CalculateLocalCameraVideoBufferSizeEiii", FN(o2n_s2_chat_video_size)},
+    {"_ZN2nn4chat36CalculateRemoteCameraVideoBufferSizeEiii", FN(o2n_s2_chat_video_size)},
+    {"_ZN2nn4chat33InitializeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeEiiiPvm",
+     FN(o2n_s2_chat_video_initialize)},
+    {"_ZN2nn4chat34InitializeRemoteCameraVideoStorageEPNS0_21RemoteCameraVideoTypeEiiiPvm",
+     FN(o2n_s2_chat_video_initialize)},
+    {"_ZN2nn4chat31FinalizeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeE",
+     FN(o2n_s2_chat_video_finalize)},
+    {"_ZN2nn4chat32FinalizeRemoteCameraVideoStorageEPNS0_21RemoteCameraVideoTypeE",
+     FN(o2n_s2_chat_video_finalize)},
+    {"_ZN2nn4chat25GetLocalCameraImageHandleEPKNS0_20LocalCameraVideoTypeEi",
+     FN(o2n_s2_chat_video_image)},
+    {"_ZN2nn4chat26GetRemoteCameraImageHandleEPKNS0_21RemoteCameraVideoTypeEi",
+     FN(o2n_s2_chat_video_image)},
+    {"_ZN2nn4chat25StartLocalCameraStreamingEv", FN(o2n_s2_chat_start_local)},
+    {"_ZN2nn4chat24StopLocalCameraStreamingEv", FN(o2n_s2_chat_stop_local)},
+    {"_ZN2nn4chat26StartRemoteCameraStreamingERKNS_7account23NetworkServiceAccountIdE",
+     FN(o2n_s2_chat_start_remote)},
+    {"_ZN2nn4chat25StopRemoteCameraStreamingERKNS_7account23NetworkServiceAccountIdE",
+     FN(o2n_s2_chat_stop_remote)},
+    {"_ZN2nn4chat27RequestNextLocalCameraImageEPNS_2gs16NativeSyncHandleEPNS0_20LocalCameraVideoTypeEiS2_",
+     FN(hk_chat_request_local)},
+    {"_ZN2nn4chat28RequestNextRemoteCameraImageEPNS_2gs16NativeSyncHandleEPNS0_21RemoteCameraVideoTypeEiS2_RKNS_7account23NetworkServiceAccountIdE",
+     FN(hk_chat_request_remote)},
+
     /* SDK exports that a game module imports and whose SDK code reaches
        nn::gsv::GetUserSession (the Switch 2 graphics supervisor), found with a
        static call graph of the SDK. Indirect calls are not in that graph, so
@@ -1174,12 +1272,36 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      MISSING},
     {"_ZN2nn5codec26WriteEncoderInputImageNv12EPKNS0_25VideoEncoderImagePoolTypeEjPKvmmS5_mmtttt",
      MISSING},
-    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder", MISSING},
-    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", MISSING},
-    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage", MISSING},
+    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder",
+     FN(o2n_nvn_native_initialize)},
+    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", FN(o2n_nvn_native_finalize)},
+    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage",
+     FN(o2n_nvn_native_texture)},
 };
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
 _Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_HOOK_TABLE_MAX,
                "first-call bits and the installers' flag arrays hold O2N_HOOK_TABLE_MAX");
+
+/* Leave unqualified SDK builds on their previous hook surface. */
+bool o2n_gfx_hook_enabled(uint32_t index)
+{
+    if (index >= g_o2n_gfx_hook_count) return false;
+    uint64_t target = g_o2n_gfx_hooks[index].target;
+    if (g_chat_room_bytes) return true;
+    return target != (uint64_t)(uintptr_t)&hk_chat_room_info &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_show_start &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_show_guide &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_show_config &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_full_screen &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_end_full_screen &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_set_sharing_key &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_clear_sharing_key &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_start_local &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_stop_local &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_start_remote &&
+           target != (uint64_t)(uintptr_t)&o2n_s2_chat_stop_remote &&
+           target != (uint64_t)(uintptr_t)&hk_chat_request_local &&
+           target != (uint64_t)(uintptr_t)&hk_chat_request_remote;
+}

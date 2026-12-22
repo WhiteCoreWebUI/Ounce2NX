@@ -494,6 +494,11 @@ typedef struct {
     /* Pool offsets that span the levels textures left out (texture_size),
        given back with their data; 0, 0: none (service thread). */
     uint64_t cut_lo, cut_hi;
+    /* memory_pack_windows (o2n/winrel.h, nvn_dk.c win_reap): its chunks
+       released now (packing may take them; the supervisor reads it), and
+       whether any was since the pool was made (service thread). */
+    uint32_t nrel;
+    bool relhist;
     uint32_t vpend;     /* virtual pools: runs mapped only at first use (nvn_vpool.c) */
     bool noimage;       /* the whole-pool block has no deko3d image mappings */
     struct NvnXImg *ximg; /* then image mappings of the runtime's own (first texture) */
@@ -718,6 +723,9 @@ typedef struct {
        can be laid out like this one. */
     uint32_t tflags;
     uint8_t tlayout[2], thas_layout;
+    /* Storage of its own (a native camera image, nvn_dk.c
+       blank_native_image), given back when the slot is freed. */
+    DkMemBlock owned_image;
 } NvnTexHost;
 
 typedef struct {

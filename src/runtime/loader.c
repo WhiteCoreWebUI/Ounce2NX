@@ -133,16 +133,41 @@ uint32_t o2n_loader_self(uint32_t *out_rc)
     return g_self;
 }
 
+static uint64_t g_launcher_heap = O2N_LAUNCHER_HEAP;
+
+uint64_t o2n_launcher_heap(void)
+{
+    return g_launcher_heap;
+}
+
+uint32_t o2n_launcher_heap_grow(uint64_t more)
+{
+    /* newlib's sbrk (libsysbase) gives out memory up to fake_heap_end,
+       which libnx set to the end of the heap it was started with. */
+    extern char *fake_heap_end;
+    more = (more + O2N_HEAP_ALIGN - 1) & ~(O2N_HEAP_ALIGN - 1);
+    void *addr = NULL;
+    Result rc = svcSetHeapSize(&addr, g_launcher_heap + more);
+    O2N_INFO("heap: launcher heap 0x%lx -> 0x%lx: 0x%x", (unsigned long)g_launcher_heap,
+             (unsigned long)(g_launcher_heap + more), rc);
+    if (R_SUCCEEDED(rc)) {
+        g_heap_base = (uint64_t)(uintptr_t)addr;
+        g_launcher_heap += more;
+        fake_heap_end += more;
+    }
+    return rc;
+}
+
 uint32_t o2n_heap_set_extra(uint64_t extra, uint64_t *extra_base)
 {
     void *addr = NULL;
-    Result rc = svcSetHeapSize(&addr, O2N_LAUNCHER_HEAP + extra);
-    O2N_INFO("heap: SetHeapSize(0x%lx) -> 0x%x at 0x%lx", (unsigned long)(O2N_LAUNCHER_HEAP + extra),
+    Result rc = svcSetHeapSize(&addr, g_launcher_heap + extra);
+    O2N_INFO("heap: SetHeapSize(0x%lx) -> 0x%x at 0x%lx", (unsigned long)(g_launcher_heap + extra),
              rc, (unsigned long)(uintptr_t)addr);
     if (R_SUCCEEDED(rc)) {
         g_heap_base = (uint64_t)(uintptr_t)addr;
         if (extra_base) {
-            *extra_base = g_heap_base + O2N_LAUNCHER_HEAP;
+            *extra_base = g_heap_base + g_launcher_heap;
         }
     }
     return rc;

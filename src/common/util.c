@@ -322,8 +322,17 @@ void o2n_spin_yield(void)
 {
     svcSleepThread(-2); /* yield to any thread, including lower priority ones */
 }
+
+void o2n_spin_sleep(void)
+{
+    svcSleepThread(100000);
+}
 #else
 void o2n_spin_yield(void)
+{
+}
+
+void o2n_spin_sleep(void)
 {
 }
 #endif

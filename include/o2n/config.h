@@ -30,7 +30,7 @@
 #define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 4)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
-#define O2N_OPTION_MAX 48
+#define O2N_OPTION_MAX 64 /* o2n-local: 48 upstream; the Zelda profile has 49 with detail:minimum */
 #define O2N_OPTION_NAME_MAX 16
 #define O2N_OPTION_LABEL_MAX 64
 #define O2N_OPTION_NOTE_MAX 96
@@ -365,6 +365,10 @@ int o2n_perf_profile_index(uint32_t id);
 #define O2N_LAZY_HEAP_MIB_MAX 30720u
 #define O2N_LAZY_CHUNK_KIB_DEFAULT 64u
 
+/* gpu_driver_mib: the GPU driver's transfer memory, MiB (gfx_service.c). */
+#define O2N_GPU_DRIVER_MIB_DEFAULT 24u
+#define O2N_GPU_DRIVER_MIB_MAX 128u
+
 /* A named option set from game.ini:
      option = <name> on|off <label>
    <name>: letters, digits and '_', at most O2N_OPTION_NAME_MAX - 1 bytes;
@@ -479,7 +483,15 @@ typedef struct {
     uint16_t w, h;
 } O2nSize;
 
-enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
+enum {
+    O2N_BARRIER_L2_OFF = 0,
+    O2N_BARRIER_L2_ON = 1,
+    O2N_BARRIER_L2_ALTERNATE = 2,
+    O2N_BARRIER_L2_COMPUTE = 3, /* o2n/barrierl2.h */
+    O2N_BARRIER_L2_WAITS = 4
+};
+/* The compute shaders gpu_barrier_l2 = compute may name. */
+#define O2N_BARRIER_L2_KEYS_MAX 8u
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
 enum { O2N_GS_FOLD_OFF = 0, O2N_GS_FOLD_ON = 1, O2N_GS_FOLD_ALTERNATE = 2 };
 enum { O2N_LOCK_SPIN_OFF = 0, O2N_LOCK_SPIN_ON = 1, O2N_LOCK_SPIN_ALTERNATE = 2 };
@@ -583,6 +595,22 @@ typedef struct {
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    /* game_cores = 3 | 6 (default 3): the cores the game is told it has
+       (GetInfo CoreMask). 6: the Switch 2's, folded onto the Switch 1's
+       three; a game that keys its job workers by core needs all six. */
+    uint8_t game_cores;
+    /* runtime_threads = full | lean (default full). lean leaves more of an
+       application's 96 threads to a game that needs nearly all of them
+       (Mario Kart World): one critical-section fault helper on any core
+       instead of three (o2n/pinfault.h), libvpx decoding on the decoder's
+       worker alone (vpx_glue.h), and no shader prefetch thread (a shader
+       is read when first drawn). A bad value sets mem_bad_line. */
+    bool lean_threads;
+    /* gpu_driver_mib = 24..128 (default 24): the GPU driver's transfer
+       memory (gfx_service.c O2N_NV_TRANSFERMEM). Above 24 the runtime heap
+       (O2N_LAUNCHER_HEAP) grows by the difference, so the runtime keeps
+       what it had. A bad value sets mem_bad_line. */
+    uint32_t gpu_driver_mib;
     /* lazy_alias = on | off (default on): the lazy heap as code-memory
        aliases (o2n/heapalias.h). */
     bool lazy_alias;
@@ -597,12 +625,16 @@ typedef struct {
        same key as headroom_mib below, read once into both: a bad line sets
        headroom_bad_line (the boot refuses), not mem_bad_line. */
     uint32_t map_headroom_mib;
-    /* gpu_map_quick = off | on (default off): a GPU map of new lazy memory
-       at most a quarter of map_headroom_mib that fits above the 4 MiB floor
-       is made at once instead of after the service thread's pass and 100 ms
-       of waits for the headroom (o2n/gpumap.h). A bad value sets
+    /* gpu_map_quick = off | on | tight (default off): a GPU map of new lazy
+       memory at most a quarter of map_headroom_mib that fits above the 4 MiB
+       floor is made at once instead of after the service thread's pass and
+       100 ms of waits for the headroom (o2n/gpumap.h). tight: the floor is
+       512 KiB, and a map that still waits keeps only that much free from
+       the first wait on, mapping its block piece by piece as memory comes
+       back, instead of after 100 ms with 4 MiB kept. A bad value sets
        mem_bad_line. */
     bool map_quick;
+    bool map_quick_tight;
     /* gpu_map_first = off | on (default off): a GPU map of new lazy memory
        that must wait for memory holds the game's own maps of lazy memory
        back until it is made, at most half the time (o2n/gpumap.h). A bad
@@ -716,15 +748,23 @@ typedef struct {
        nvn_discard_bad_line; the boot refuses. */
     uint32_t nvn_discard_pool;
     uint32_t nvn_discard_bad_line;
-    /* gpu_barrier_l2 = off | on | alternate: whether a game barrier that
-       invalidates texture or shader caches also flushes and invalidates the
-       GPU's L2 cache (O2N_BARRIER_L2_*). off, the default, is what the
-       Switch 1 driver does: only barriers that ask for it (bit 0x100) flush
-       the L2. deko3d also does it after every queue flush, and the runtime
-       flushes after every submit. alternate switches with every frame
-       pacing summary (600 frames), to compare the two. An invalid line sets
-       barrier_l2_bad_line; the boot refuses. */
+    /* gpu_barrier_l2 = off | on | alternate | compute [keys] | waits:
+       whether a game barrier that invalidates texture or shader caches also
+       flushes and invalidates the GPU's L2 cache (O2N_BARRIER_L2_*). off,
+       the default, is what the Switch 1 driver does: only barriers that ask
+       for it (bit 0x100) flush the L2. deko3d also does it after every queue
+       flush, and the runtime flushes after every submit. alternate switches
+       with every frame pacing summary (600 frames), to compare the two.
+       compute and waits flush only at the first such barrier after a game
+       dispatch (of one of the up to O2N_BARRIER_L2_KEYS_MAX compute shaders
+       in barrier_l2_keys, when the line names any) or after a wait for an
+       event or sync on the same queue, and wait for the GPU before that
+       flush (as gpu_l2_wait barriers does), whatever gpu_l2_wait says
+       (o2n/barrierl2.h). An invalid line sets barrier_l2_bad_line; the boot
+       refuses. */
     uint32_t barrier_l2;
+    uint32_t barrier_l2_nkeys;
+    uint64_t barrier_l2_keys[O2N_BARRIER_L2_KEYS_MAX];
     uint32_t barrier_l2_bad_line;
     /* gpu_bind_cache = off | on | alternate: whether a draw sends only the
        graphics bindings (uniform and storage buffers, textures, images)
@@ -1267,12 +1307,10 @@ typedef struct {
        the old limits (o2n/cardwhen.h). 0: ahead of need, at any time. An
        invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_below_mib;
-    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (512):
+    /* memory_pack_card_piece_kib = <KiB>, 0 or 64..2048 in steps of 64 (128):
        a write of that file goes in pieces of this size, and before each piece
-       after the first it waits while the SD card's reads are in flight, 25 ms
-       at most, 75 ms a write (o2n/cardq.h); not while a thread waits for
-       memory. 0: one write, as before. An invalid line sets
-       memory_warp_bad_line. */
+       it waits for the SD card's reads (o2n/cardq.h o2n_cardq_pause). 0: one
+       write, as before. An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_piece_kib;
     /* memory_pack_card_layout = log|scatter (log, EVT220): where the store's
        pages go in that file: one after the other at a write head, the writes
@@ -1294,6 +1332,14 @@ typedef struct {
        the SD card on emuMMC or if cache storage cannot be opened/created.
        An invalid line sets memory_warp_bad_line. */
     uint32_t memory_pack_card_storage;
+    /* memory_pack_windows = on|off (off, after EVT220): a GPU window block (2
+       MiB of an NVN pool the CPU fills, shared by the textures in it) goes
+       some 300 presents after its last texture, unless a buffer or game
+       address was handed out in it, and packing may then take the memory no
+       other block maps, until a block is made there again (nvn_dk.c win_reap,
+       o2n/winrel.h). Only with the LZ4 packing of the lazy heap. An invalid
+       line sets memory_warp_bad_line. */
+    bool memory_pack_windows;
     /* log_write_ms = <ms>, 0..30000 (2000), and log_sync_ms = <ms>, 0..120000
        (5000): the log's lines gather in memory and go to the card in one write
        every log_write_ms (at once with 64 KiB waiting), with an fsync every

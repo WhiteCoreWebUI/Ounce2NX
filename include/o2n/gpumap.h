@@ -32,6 +32,29 @@ static inline bool o2n_gpu_map_now(uint64_t used, uint64_t total, uint64_t need,
     return total - used - need >= floor;
 }
 
+/* gpu_map_quick = tight: the floor of the at-once map and of the waits is
+   O2N_GPU_MAP_TIGHT_FLOOR, and a map that waits drops to it from the first
+   wait on (not after 100 ms) and maps its block piece by piece as memory
+   comes back. Zelda's run 235 sat at 0 to 5 MiB free for minutes: 54 of its
+   90 slow GPU maps (12 of 27 s) had the memory they needed free at the start
+   but not 4 MiB more, and waited 100 ms to 1.2 s for it, a 64 KiB block with
+   856 KiB free 1045 ms, while the graphics service thread, and every game
+   thread that called it, waited too. The game's own faults keep nothing
+   free at all; a GPU block the game waits for is the better use of what is
+   there. */
+#define O2N_GPU_MAP_TIGHT_FLOOR (512ull << 10)
+
+static inline uint64_t o2n_gpu_map_floor(bool tight, uint64_t floor)
+{
+    return tight ? O2N_GPU_MAP_TIGHT_FLOOR : floor;
+}
+
+/* The waits' time after which a waiting map keeps only the floor free. */
+static inline uint64_t o2n_gpu_map_early_ns(bool tight, uint64_t early_ns)
+{
+    return tight ? 0 : early_ns;
+}
+
 /* gpu_map_first: a GPU map that must wait for memory holds the game's own
    maps of lazy memory back until it is made: until the tick in
    g_o2n_gpu_first, a fault's map in the exception entry, and a compressed

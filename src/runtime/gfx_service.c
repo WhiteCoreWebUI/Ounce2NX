@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "o2n/boot.h"
 #include "o2n/config.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -116,6 +117,9 @@ static unsigned long uptime_ms(void)
 
 /* With NVN on the window: how often the service looks for a game stall. */
 #define NVN_IDLE_NS 250000000ull
+/* With no overlay, the idle wait still ends once a second for the supervisor's
+   watch (o2n_sup_watch_tick). */
+#define SUP_WATCH_IDLE_NS 1000000000ull
 /* How often an idle service thread looks for a free swapchain image while
    a present waits for one (o2n_nvn_presents_pending); new work wakes it at
    once. */
@@ -343,6 +347,7 @@ static void service_main(void *arg)
     __atomic_store_n(&g_o2n_gfx_service_tls, (uint64_t)(uintptr_t)armGetTls(), __ATOMIC_RELEASE);
     for (;;) {
         bool overlay = g_o2n_gfx.nvn_window && g_o2n_gfx.overlay;
+        o2n_sup_watch_tick(); /* the supervisor's heartbeat, once a second at most */
         uint32_t bell = o2n_gfx_bell();
         o2n_nvn_ts_serve(); /* after the bell: an ask that rings it is seen next round */
         uint64_t a[2];
@@ -360,7 +365,7 @@ static void service_main(void *arg)
             (void)o2n_gfx_wait_bell(bell, NVN_PP_SLICE_NS);
             continue;
         } else {
-            if (!o2n_gfx_wait_bell(bell, overlay ? NVN_IDLE_NS : UINT64_MAX) && overlay) {
+            if (!o2n_gfx_wait_bell(bell, overlay ? NVN_IDLE_NS : SUP_WATCH_IDLE_NS) && overlay) {
                 o2n_nvn_idle();
             }
             continue;
@@ -385,9 +390,20 @@ uint32_t o2n_gfx_service_handle(void)
    handles then fail with 0x1000 and the GPU driver's own process can stop,
    which takes the whole system down. Taken from the runtime's heap
    (O2N_LAUNCHER_HEAP); o2n_nv_status reads what is left. */
-#define O2N_NV_TRANSFERMEM (24u << 20)
+#define O2N_NV_TRANSFERMEM (O2N_GPU_DRIVER_MIB_DEFAULT << 20)
 #define LIBNX_NV_TRANSFERMEM (8u << 20)
 u32 __nx_nv_transfermem_size = O2N_NV_TRANSFERMEM;
+
+/* A profile's gpu_driver_mib. 128 for Mario Kart World: its sparse virtual
+   pools need page tables over many GiB of GPU addresses (nvn_vpool.c).
+   With 24 MiB its 5.7 GiB pools 1749 and 1754 got plain ranges (9 MiB
+   left; kbdfh98uv/Ounce2NX-MKW PR #1 saw loading stop on one with 48 MiB). */
+uint64_t o2n_gfx_set_driver_memory(uint32_t mib)
+{
+    __nx_nv_transfermem_size = mib << 20;
+    return mib > O2N_GPU_DRIVER_MIB_DEFAULT ? (uint64_t)(mib - O2N_GPU_DRIVER_MIB_DEFAULT) << 20
+                                            : 0;
+}
 
 uint64_t o2n_gfx_start_heap(uint64_t *tmem, uint64_t *fb)
 {

@@ -42,7 +42,9 @@ typedef struct {
 
 typedef struct {
     uint8_t header[O2N_ROMFS_HEADER_SIZE];
-    uint8_t *meta; /* the four tables, meta_size bytes at meta_offset */
+    /* The four tables, meta_size bytes at meta_offset; NULL when they are
+       read from a file (o2n_romfs_pack_image): then they are one of files. */
+    uint8_t *meta;
     uint64_t meta_offset;
     uint32_t meta_size;
     O2nRomfsFile *files; /* by offset */
@@ -107,18 +109,34 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
    push-romfs copies it). The runtime serves it in place of the romfs folder
    when the folder holds an index.
      index, little endian:
-       0x00  magic "O2NRPAK1"
+       0x00  magic "O2NRPAK1" (version 1) or "O2NRPAK2" (version 2)
        0x08  u32 entry count, u32 part count (1 to O2N_ROMFS_PART_MAX)
        0x10  u64 data size (the parts' sizes added up)
        0x18  u64 size of each part
+       version 2 only, then (O2N_ROMFS_PACK_META bytes):
+             u64 offset of the RomFS metadata in the index (16-byte aligned)
+             u32 sizes of the directory hash table, the directory table, the
+             file hash table and the file table (each a multiple of 4)
+             u32 directory count (with the root), u32 file count
        then  the entries, each at an 8-byte aligned offset: u64 offset in the
              data, u64 size, u16 flags (O2N_ROMFS_PACK_DIR: an empty
              directory, offset and size 0), u16 path length, the path
              (relative to the romfs folder, '/'-separated, no NUL)
-   The index ends with the last entry. */
+   Version 1 ends with the last entry. Version 2 has zeros up to the
+   metadata, which ends the index: the four tables of the RomFS image whose
+   file partition is the data itself (each file's data offset is its offset
+   in the data), as o2n_romfs_build would make them from the entries. A
+   large RomFS is then served without building anything on the console: the
+   metadata is read from the index file and the file data from the parts
+   (o2n_romfs_pack_image); the entries are read only when the runtime needs
+   each file's path (romfs_hide, an overlay pack). */
 #define O2N_ROMFS_PACK_SUFFIX ".o2n-pack"
 #define O2N_ROMFS_PACK_INDEX "index"
 #define O2N_ROMFS_PACK_MAGIC "O2NRPAK1"
+#define O2N_ROMFS_PACK_MAGIC2 "O2NRPAK2"
+#define O2N_ROMFS_PACK_META 32u
+/* The most index bytes before the entries: what o2n_romfs_pack_open needs. */
+#define O2N_ROMFS_PACK_HEADER_MAX (0x18u + 8u * O2N_ROMFS_PART_MAX + O2N_ROMFS_PACK_META)
 #define O2N_ROMFS_PACK_DIR 1u
 
 /* The whole RomFS as one image built on the PC: the folder <romfs>.o2n-image
@@ -128,9 +146,16 @@ bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t
 #define O2N_ROMFS_PACK_MAX_ENTRIES (1u << 20)
 
 typedef struct {
+    uint32_t version; /* 1 or 2 */
     uint32_t count, parts;
     uint64_t data_size;
     uint64_t sizes[O2N_ROMFS_PART_MAX];
+    /* Version 2: the metadata's offset in the index, its four tables' sizes
+       (directory hash, directories, file hash, files) and counts. */
+    uint64_t meta_offset;
+    uint32_t table[4];
+    uint32_t dirs, files;
+    uint64_t end;   /* where the entries must end: the metadata or the index's end */
     size_t next;    /* offset of the next entry */
     uint32_t taken; /* entries read */
 } O2nRomfsPackIndex;
@@ -142,14 +167,25 @@ typedef struct {
     uint32_t path_len;
 } O2nRomfsPackItem;
 
-/* Checks the header of an index of len bytes (magic, counts, part sizes that
-   add up to the data size). Returns 0, or -1 with err set. */
-int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, char *err,
-                        size_t errsz);
-/* The next entry into *it: 1, 0 after the last (which must end the index),
-   or -1 with err set (a range past the data, a bad path, a cut entry). */
+/* Checks the header of an index file of file_size bytes, whose first len
+   bytes are at d (at least its header: O2N_ROMFS_PACK_HEADER_MAX bytes, or
+   the whole index if it is shorter): magic, counts, part sizes that add up
+   to the data size, and for version 2 the metadata's place and table sizes.
+   Returns 0, or -1 with err set. */
+int o2n_romfs_pack_open(const uint8_t *d, size_t len, uint64_t file_size, O2nRomfsPackIndex *ix,
+                        char *err, size_t errsz);
+/* The next entry into *it: 1, 0 after the last (which must end the entries),
+   or -1 with err set (a range past the data, a bad path, a cut entry). d
+   holds the whole index, len bytes. */
 int o2n_romfs_pack_next(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix,
                         O2nRomfsPackItem *it, char *err, size_t errsz);
+/* A version 2 pack served as it is: the image's header, its file partition
+   the pack's data (files[0], 0x200 up to data_end) and its metadata the
+   index's (files[1], at meta_offset); img->meta stays NULL, so
+   o2n_romfs_span gives both as file spans. files[2] is the caller's, and
+   must outlive img. Entry 0 of a span is the data, entry 1 the metadata. */
+void o2n_romfs_pack_image(const O2nRomfsPackIndex *ix, O2nRomfsFile files[2],
+                          O2nRomfsImage *img);
 
 /* RomFS overlay pack: byte ranges of RomFS files served from another file
    instead (movies.pack in the game's folder; tools/host/o2n_movies.py makes

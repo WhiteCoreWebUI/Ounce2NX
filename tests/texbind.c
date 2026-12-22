@@ -17,6 +17,7 @@
 #include "o2n/spin.h"
 
 void o2n_spin_yield(void) {}
+void o2n_spin_sleep(void) {}
 
 #define NVN_POOL_MAGIC 0x4C4F4F50u
 #define NVN_TEX_MAGIC 0x58455421u

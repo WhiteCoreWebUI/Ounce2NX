@@ -2747,6 +2747,65 @@ change of colour or light, and does the fog area of a dungeon (VolumeFogAreaPara
 
 **Result.** Not tested yet.
 
+### Pool window pin race (12-20, no run yet)
+
+**Before.** `o2n_win_pin` (o2n/winrel.h, memory_pack_windows) read the window index again only
+when the window was not pinned yet. A reader whose pin failed (the reaper had taken the window
+out and read `pinned` before the store) left `pinned` true on a window that went; a second
+reader that had loaded it from the index before then trusted the flag and handed out the freed
+window's GPU address. tests/winrel.c failed about 1 run in 5 (8 of 40 here).
+
+**Change.** The index is read again every time, and the flag is read sequentially consistent.
+tests/test_winrel: 200 of 200 runs passed (each with the ASan/UBSan and TSan builds), and 200
+more of each build alone.
+
+**Result.** Not tested yet on the console.
+
+### Card reads before the runtime's writes (12-20, no run yet)
+
+**Before.** Runs 224 (handheld), 232 and 233 (docked): card reads filled 48, 48 and 11 of the
+gameplay frames of 250 ms or more (84, 79, 17 in all); in 22, 23 and 7 of those a read began
+behind a pack store piece and waited a median 350-410 ms for it (docked frame 2897: 275 ms, a
+read 203 ms behind one 512 KiB piece that took 442 ms). EVT217's pieces did not help: in play a
+run is one piece, and the first piece of a run never looked at the readers; the wait between
+pieces ended at the first instant with no read in flight, mid-burst.
+
+**Change.** Runtime-wide (o2n/cardq.h). Every store piece, the first too, waits while a read is
+in flight (up to 100 ms; 20 ms when a thread waits for memory) and then, unless a thread waits
+for memory, until no read began or ended for 2 ms (up to 25 ms a piece, 150 ms a run). Pieces
+are 128 KiB (`memory_pack_card_piece_kib`, was 512). The log's writes (in 64 KiB pieces), its
+fsyncs and the shader lists' writes wait the same way, except at a stop. The store still gives
+pages up only after the whole write ended well.
+
+**Expected.** If no read starts behind a write, those frames lose the wait: about 21, 22 and 6
+fewer frames of 250 ms or more (-26 to -35%), and about 10% fewer of 100 ms or more.
+
+**Questions for a run.** Do the frame pacing `SD card reads:` lines still show reads that began
+behind a pack store write, and how long? The pauses for reads in flight (and those cut at a
+limit), the store's MiB a second and the free memory against run 232; any wait for memory
+longer than before?
+
+**Result.** Not tested yet.
+
+### Thread census every 30 s, between frames (12-20, no run yet)
+
+**Before.** The supervisor's thread census (boot.c sup_census) ran every 10 s; its comment and
+the watchdog's line said 30 s, and the 10 s was there from the first version (1280da9), so 30 s
+was the intent. It paused each game thread while it wrote that thread's lines: about 600 lines
+a census with 83 threads, 16% of the log's bytes in runs 224 and 232. 15-24% of the censuses
+had a frame of 100 ms or more within 3 frames, against 11-13% for any 5 frames.
+
+**Change.** Every 30 s. Each thread is paused only while its registers, SVC arguments and frame
+chain are read; the lines are written after all threads run again, with one more line for the
+time the reads took. The census starts right after a present reaches the graphics service (it
+waits at most 100 ms for one, else tries at the next status line), never while a thread waits
+for memory; one more than 60 s late runs anyway (a hang).
+
+**Expected.** A third of the censuses and of their log bytes; the 17-19 frames of 250 ms or more
+next to a census in runs 224 and 232 should mostly go, if the census was their cause.
+
+**Result.** Not tested yet.
+
 ### EVT210's long frames (12-19, no run yet)
 
 **Before.** EVT210, on the official charger with `texture_size = full` and Texture memory at the
@@ -2858,6 +2917,303 @@ it half full, and the load's own block waited for reclaim passes.
 windows is worth building)? How many MiB of left-out levels stay under windows? What do
 `graphics scratch at most` and `compute` reach after a long run (below 0x2000 both:
 `gpu_queue_scratch_kib = 8` saves 14 MiB)?
+
+**Result.** Not tested yet.
+
+### The Sacred Forest Meadow's white shapes (fork issue #11, 12-20)
+
+BakedMountain92's EVT220 run (Grass, Tall grass and ivy, Plants: On (test)): the Meadow's ground and
+walls covered with white leaf-shaped flecks that the bloom made glow like snow, black ones at night; the
+same in Kokiri Forest. The grass shaders are not the cause, and neither is the grass shadow map
+(EVT221 blamed its ambient term; Grass shadows were Off in this run):
+- Both of the tester's logs say `shader eb021183bf9b0092 is not in the shader pack`, and the same of
+  `bc9d26e29a45e6b6` and `4c7d6be5a7717c8d` in the Meadow (the earlier Kokiri log: the first and last).
+  By the Foliage pack's shading models these are the colour passes of moss, stone and flower. Their
+  pack has 43,811 shaders and no fix pack; ours has all three, and our logs have 0 missing.
+- Their depth pre-passes (65a079a285d693a0, e6df2f14035e7be7, 839241636fce850a) drew in every frame
+  (depth #3 in the pass lines) and write depth and a colour of 1.0. With no colour pass over that depth,
+  each pebble, tuft of moss and flower stays an open white surface, as the plants did in EVT184.
+- The turf cards are not holes: turf4's colour and pre-pass shaders store the same positions op for op
+  too (bit casts aside), as turf1's do (EVT222), so the equal depth test holds.
+- Why their build left the three out cannot be seen from here; with today's tools the three build. A
+  mesh shader that a list (one probe, hidden vertices, register caps) or `--hoist` could not build was
+  dropped from the pack whole, and the mesh build's stamp then kept that result for every later build.
+
+So o2n_meshbuild.py builds such a shader again without its extras (then without `--fast`), with a
+FALLBACK line and `mesh/out/fallback.txt`; only what no form builds stays out, and o2n_shbuild.py keeps
+the mesh build for the next one only when nothing failed. A tester whose log names a shader as
+missing rebuilds with `o2n_shbuild.py --keys logs/shaders-missing.txt` (its usage). Nothing changes on
+our card.
+
+### Volumetric fog Off: the haze that came and went (12-20, no run yet)
+
+**Before.** BakedMountain92 (fork issue #11): in the Forest Temple the scene flickers and the fog
+breaks, with Volumetric fog on or off. In their videos the courtyard and the main hall swap every
+game frame between a deep haze (mean brightness 57 and 95) and no fog at all (12 and 30); the
+Sacred Forest Meadow does it too (130 swaps in 135 frame pairs); Dodongo's Cavern does not. Their
+logs: the Forest Temple and Meadow runs booted on the charger with the fog On (filled 113 of 113
+frames), and a mode profile switched to handheld turned Off live (`live: gpu_skip 23 shader(s)
+(was 8), option fog:off`) a few hundred frames later; from there the fog was filled 0 times while
+the environment buffers kept their smaller grid. The Dodongo run booted with Off: the fog grid
+was never filled (0x0x0), the low mist ran, no flicker. So the flicker is the volumes left as they
+were by a live Off, read by the scene's fog composite (888c1068ac8f7043) in every frame.
+
+**What the game does.** Six 128x72 volumes, two sets of three (descriptors 877-882 in that run),
+taken in turns: the cells step reads one set as its history and writes the other (877/881/879 to
+878/880/882, the next frame the other way round), and the sum along the view (5b2bb0924ecc403b,
+or b78bb1280606e796 with zero in-scatter where the scene has none) reads this frame's cells and,
+having no other volume to write, writes its sums into the set the cells read, for the composite.
+With every one of the 15 shaders left out, one set kept the last sums and the other the last
+cells, and the composite took them in turns: haze, none, haze.
+
+**Change.** Off keeps 13 of the 15 shaders left out and swaps the two sums for custom shaders
+0e0e0e0e0e0e0030 (for 5b2bb092) and 0e0e0e0e0e0e0031 (for b78bb128), compiled with their bindings.
+They read no texture and write zeros to the three images over the game's own bounds (the grid in
+c3[32] plus a cell, z to 96 at most), so both sets are empty within two frames: no in-scatter, no
+extinction, the look of a boot with Off. The cost is one 9x5 dispatch of stores a frame. A swap
+is set at boot, so the Volumetric fog row is now read at boot: a mode profile's fog choice waits
+for the next boot (the settings app lists it as later). The fix pack is 223-gfar plus these two
+shaders. A live Off that empties the volumes needs the runtime (a substitute dispatch for a left
+out one); not done.
+
+Not explained: the purple smear around the Deku Babas in the courtyard. It is there in the haze
+frames and in the clear ones alike, so it is not what swaps; it may be the enemies' own effect.
+To look at again once the fog is steady.
+
+**Questions for a run.** Boot with the fog Off, go to the Forest Temple courtyard and main hall,
+and the Sacred Forest Meadow: steady, no haze? Boot with it On: the game's fog, steady? With a mode
+profile that turns it Off on battery, unplug: the fog stays as booted until the next boot?
+
+**Result.** Not tested yet.
+
+### zelda/next (no run yet)
+
+**What it is.** One test build that puts the Zelda branches and the runtime-wide fixes from the
+Mario Kart World work together (runtime 94F730101389EC63):
+- The Zelda line: pool windows packing (EVT221), Steady frame rate (fps:steady), far grass shaded as
+  one (EVT223, Far grass: Even) and the water's quad-uniform shadowed-light loop (8 swaps,
+  0e0e0e0e0e0e0015 to 001c).
+- The pool window pin race fix (o2n_win_pin reads the index again on every pin).
+- mkw-main's runtime fixes: the LZ4 packer's pauses go past a thread not started yet, reads that may
+  fault run at the supervisor's priority, the indirect count wait (fence and flush, 250 ms at most;
+  Zelda draws none), spin locks that sleep after 16 yields, the graphics service's supervisor and SD
+  watch, sparse texture layouts and one virtual image range per page kind (Zelda's virtual pools 14
+  and 15 hold the render targets: their depth range becomes one range per depth kind).
+- Card reads ahead of the runtime's own SD writes (pack store pieces of 128 KiB by default, was 512)
+  and the thread census every 30 s, between frames.
+- The mesh build's fallback (tools only) and Volumetric fog Off as two swaps that write zeros
+  (0e0e0e0e0e0e0030/31, read at boot), merged last so it can be dropped.
+
+The Mario Kart World rows and keys (game_cores, runtime_threads, gpu_driver_mib, its gpu_pool_parts,
+Baked lighting, Texture memory) are profile keys; Zelda's game.ini is the same as before, line for
+line. The fix pack is 225-water-fog (EVT223's with the water and fog swaps).
+
+**Questions for a run.** The frame pacing `SD card reads:` lines: reads that began behind a pack
+store write, and how long; the 250 ms frames filled by card reads against runs 224/232/233. One
+census line every 30 s, right after a present, and fewer long frames next to it. Steady frame rate:
+few interval changes. The water: no orange outlines over Zora's River and Lake Hylia. Hyrule Field
+as adult: the far hills one carpet of grass. Fog Off from boot: no haze, steady, in the Forest
+Temple and the Meadow. Any `image range ... for page kind` or `reserved plain, not sparse` lines for pools
+14-17, and the GPU driver memory in the nvdrv lines against EVT221.
+
+**Result.** Not tested yet.
+
+### Neon L2 (no run yet)
+
+**Why.** A tester's bisect at Lake Hylia (fork issue comment 7927797298, child save, daytime): the
+neon lines on the water and their bloom go only with `gpu_barrier_l2 = on` and `gpu_l2_wait =
+lists` (or `barriers`) together; either alone leaves them. That makes every game barrier that
+invalidates texture or shader caches wait for the GPU and flush the L2: 82 to 94 a frame on
+queue 1 alone (the frame pacing line counts only the presenting queue; queue 2's got them too),
+22.7 fps down to 17.6. The light lists the water reads are built on queue 2, the compute queue
+(c109d8aafce9a7f3, one of the three "culling, light lists" shaders of `gpu_queue_times`), and
+queue 1 waits for them through events, so the flush and wait likely matter only where a queue
+hands over work it just did.
+
+**Change.** Two more values of `gpu_barrier_l2` (no new key: the profile is at 48 options), both
+the flush and the wait at once, whatever `gpu_l2_wait` says (o2n/barrierl2.h):
+- `compute [shaders]`: the first texture or shader invalidating barrier after a game dispatch on
+  the same queue; with up to 8 shaders named, only after their dispatches.
+- `waits`: the first such barrier after an event or sync wait on the same queue.
+A queue stays due from the dispatch or wait to that barrier; a barrier that asks for the L2 itself
+counts too. The frame pacing summary gets `gpu_barrier_l2 compute: N barriers a frame ... (queue
+1, 2, 3, 4)` for every queue, and the first flush of each queue and shader is logged once. Other
+values and the default are as before.
+
+**Cost, expected.** Field logs (runs 232 to 234, off): queue 2 runs about 62 dispatches and 11
+waits a frame, queue 1 about 12 waits; game barriers that waited right after compute work came to
+24 to 48 a frame. So `compute` with the three culling and light-list shaders named: about 1 to 3
+flushes a frame (well under a millisecond); `waits`: 23 at most; `compute` alone: about 40 to 60,
+still half or more of what on + lists cost.
+
+**Questions for a run.** Lake Hylia and Zora's River at drs:720 (card-l2.ini, then
+card-water2-l2.ini with the finite-light swaps): neon and bloom gone with `compute
+c109d8aafce9a7f3 9bdbca01d3ee6022 84adcffc236e35a4`? The summary's flushes a frame by queue and the
+`after compute shader` lines (which queue, which barrier bits), and the fps against 22.7. If the
+neon stays: `compute` alone, then `waits`.
+
+**Result.** Not tested yet.
+
+### Run 235's hitches: GPU maps at 0 MiB free (12-21, no run yet)
+
+**Before.** Run 235 (zelda/next2, runtime 03FF8232D78C3A55; battery, GPU 768 MHz, 640x360 with the
+720x405 floor, fps:steady; Kokiri Forest, Lost Woods, Zora's River, Lake Hylia, 3523 frames; closed by
+hand) felt much faster but hitched, sometimes for seconds. Memory sat at 0 to 5 MiB free from about
+frame 1500 to the end, with packing in a thrash (churn 45-70%) in every policy window. Its 145
+long-frame lines, by what filled them (time over 33 ms; load = the black loading screens, GPU under 3
+ms; arrival = the first 10 s after one, frames 1506-1598 and 2949-2976; play = the rest):
+
+| Cause | Play | Arrival | Load |
+|---|---|---|---|
+| GPU maps waiting for 4 MiB above the block ("pool range", "texture init") | 11.7 s (16) | 6.0 s (14) | 1.2 s (9) |
+| Waits no counter showed: faults whose map found no memory (5 ms each), reclaim, SD writes | 7.8 s (34) | 0.4 s (4) | 0.5 s (3) |
+| Packed chunks read back from the SD card | 2.7 s (16) | 2.5 s (9) | 0.9 s (4) |
+| Submit (service thread, not the GPU) | 0.9 s (9) | 0.6 s (5) | - |
+| GPU | 0.8 s (10) | 0.2 s (2) | - |
+| Shader loads | 0.4 s (4) | 2.9 s (6) | - |
+
+- "pool range" and "texture init" were the GPU block's map, not the CPU's tiled conversion: in every
+  such long frame the "making N GPU blocks" time is the service thread's, and the "GPU maps waited N
+  ms for the memory headroom" time is nearly all of it (frame 2957: 1007 of 1007 ms; 3502: 994 of 998).
+- 90 GPU maps waited 20 ms or more, 27.0 s in all. 54 of them (12.3 s) had the memory they needed
+  free at the start but not 4 MiB more (GPU_MAP_WAIT_KEEP): 64 KiB with 856 KiB free waited 1045 ms,
+  768 KiB with 2092 KiB 1242 ms, 1984 KiB with 5092 KiB 596 ms. 24 more (10.3 s) were within 1 MiB.
+  The game's faults mapped 0-2 MiB during them; restores of packed chunks took what the passes gave
+  back. Two maps of 1984 KiB waited 2 s each and were refused (frame 1893, 4771 ms: queue 1 waited
+  2 s for an event the CPU signals, the CPU waited in the service thread's map).
+- The second cause shows in no per-frame count: between the frame 3404 and 3503 status lines the
+  game's faults waited 13,300 times for memory after a failed map (5 ms each), in frames whose service
+  thread, card reads and GPU were all short (3489: 523 ms, 0 faults mapped, 12727 SleepThread calls).
+- Gameplay GPU: 52 to 79 ms a frame at 768 MHz in the play windows (frames 1544-2146, 2951-3481), so nearly
+  every frame there is over 33 ms on the GPU alone; fps:steady held 20 fps (interval 3).
+
+**Change.**
+- `gpu_map_quick = tight` (a third value of the key; no new option): the floor of the at-once map and
+  of the waits is 512 KiB instead of 4 MiB (O2N_GPU_MAP_TIGHT_FLOOR, o2n/gpumap.h), and a map that
+  still waits keeps only that much from its first wait on, mapping its block piece by piece as memory
+  comes back, instead of after 100 ms. The service thread's own pass asks for what the block lacks
+  above the floor plus 8 MiB. `on` and `off` are as before; the Zelda profile sets `tight`.
+- The long-frame line `urgent memory passes started in it` gets the waits for memory after a failed
+  map in that frame (game threads' faults and GPU maps, g_o2n_commit.oom_waits).
+- With gpu_map_first, a hold that leaves the block fitting above the hold's 1 MiB no longer asks the
+  pass for a wrapped-around size (8 MiB instead).
+
+**Expected.** The 54 maps that had their memory are made at once (12 s of service-thread waits in
+run 235), most of the 24 within 1 MiB after the first pass or two: 12 to 20 s of the 27 s, a third to
+a half of the long frames' time over 33 ms, and the worst ones (frames 1743, 2957, 3502, 1747, 2959,
+3523: 0.7 to 1.9 s). Fewer refused maps (stand-in draws). Not helped: the faults' own waits, card
+reads behind store writes, the GPU time.
+
+**Questions for a run.** The `a GPU map of new memory waited` lines: how many, how long, the KiB
+needed against the KiB free; the end line's `small GPU maps made at once (gpu_map_quick)`. Any `no
+room to map` error, any crash or hang for want of memory. In the long-frame lines: "making N GPU
+blocks took" (was up to 1 s), and the new count of waits after a failed map in the quiet ones. Same
+route and settings as run 235, to compare the window averages (34-170 ms).
+
+**Result.** Not tested yet.
+
+### EVT223 (12-20)
+
+**Change.** New row, Far grass (read at boot), Even by default. It takes over EVT222's Grass shadow edges
+row (its Smooth is part of Even): with both the profile had 50 options, and the runtime takes 48. A turf card is one
+triangle, and each of its corners carries its own normal, two ambient colours and ambient
+occlusion. The mesh shader gives the occlusion as AO x a, (0.4 + 0.6a) x AO and AO, at least
+0.4. The colour shader (1019c4564aa0d265 for turf1 and 96dbc0392691b437 for turf4, the same
+code) also darkens the texture's colour by 0.365 + 0.635 sqrt(1 - v) toward the corner at v =
+0.8. Past a few metres the mesh shaders size each card as max(distance x c[21].w x 0.5, 0.02),
+so far cards keep one size on screen. On a hill facing the camera every far card then shows
+its light top and dark corner, in the rows they are laid in.
+
+Even swaps both colour shaders for custom_shaders/0e0e0e0e0e0e0014. It takes those per-corner
+inputs, and the v term, at the card's centre: UV (0.5, 0.433), worked out from their screen
+derivatives against the card's UVs. How much grows with distance, from none at c6[60].z to
+all at c6[60].w, the range over which the game fades the grass shadow map out (10 to 30 if
+that range is empty). Near cards are the game's; far cards shade as one, so they run together.
+Positions, depth, texture and screen-space terms are unchanged. The shader has the same 112
+registers and no spill, with about 140 more instructions (18,432 bytes of code against
+17,152). The fix pack is EVT222's plus this shader.
+
+**Questions for a run.** The day2.jpg spot (Hyrule Field as adult, by day, looking up the hill
+in front): with Far grass on Even, do the far hills read as one carpet of grass? On
+Game's, are the scales back? Does the turf1 pass's time change (EVT222: 13 to 14 ms)?
+
+**Result.** Not tested yet.
+
+### EVT222 (12-20)
+
+**Change.** The look of Hyrule Field as adult Link at sunset (EVT221's run, 12-20 14:41 to
+14:57: dark wedge blocks in rows near Link, bands in the middle distance, a dimmer picture).
+What the logs and the game's files say:
+- The run's 16.7 minutes of clips and photos are the 17.3 minutes of its log (uptime 1250 to
+  2289 s). The screen's shadow resolve was 9aa7f545bb5abcae, which reads the grass shadow map,
+  from 1743 s, and d9ea345e8318e542 from 2115 s to the end. d9ea345e writes the grass term as
+  1 and reads no grass map. The photos with the blocks (14:57:41 to 45) are from that part, so
+  the grass shadow map did not draw them.
+- The blocks are the turf cards, which this run drew with Grass: On (test) and Tall grass and
+  ivy: On (test): turf1 3fa631a86435d3e8 + 1019c4564aa0d265 and turf4 edeefae4c37b0257 +
+  96dbc0392691b437, with their depth pre-passes a667b8bba94befa2 + 2392ad4a651bdffa and
+  a934ed1af79131cc + d811b607553e2313. A card is one triangle (UVs 1,0.8 / 0,0.5 / 0.5,0).
+  The pre-pass cuts a tuft shape out of it with a formula, not a texture: a tent across and a
+  ramp up, which makes the wedge. The cards are laid on a grid, so they stand in rows, and far
+  away the rows alias into bands at 640x360. They drew 6,000 to 13,000 pixels a frame for 2 to
+  5 ms each.
+- The adult field's turf (ResTurf HyruleFile_Adult_A and B) is Foliage_Turf_DeathMtTrail_A,
+  the tan-brown layer of the turf texture, at colour scales of 1.0 to 1.2. Kokiri's Default
+  uses the green layer at 1.24 to 1.74. A browner, darker field as adult is the game's.
+- Turf1's colour and pre-pass shaders compute their positions op for op the same, so the
+  equal depth test does not fail through the translation (turf4's could not be proved this
+  way).
+- The texture the grass shadow points test, Foliage_Turf_Alb (64x128, 4 layers, BC3), has alpha
+  255 in every texel of every level of every layer. The turf's ResTexName has MaskRate 0 and
+  Poly2 the whole square. Each point is a whole square in the game too, and EVT221's two
+  swaps change nothing on screen.
+- Where 9aa7f545 runs, it compares a single texel of the grass shadow map from c4[64].x out,
+  0 or 1, and relies on the game's upscaler, which jitters and accumulates frames. The
+  runtime's stand-in does neither.
+
+So the change is a new row, Grass shadow edges (read at boot), Smooth by default. A swap of
+9aa7f545 for custom_shaders/0e0e0e0e0e0e0013 weights the map's four nearest texels
+bilinearly, with the weights of the game's own near filter, from one gather in place of one
+fetch. Game's keeps the one-texel compare. The fix pack is 221-grass plus that one shader.
+
+What darkens the inside of the cards is still open. Three of the turf colour shader's terms
+can do it: the screen's sun term (the resolve's x and y), the volume branch (its extinction
+with the fog grid left unfilled by Volumetric fog: Off), and the per-vertex ambient
+(attribute 1). A draw dump settles it: drawdump.txt holding `on sticks frames 1` in the
+game folder, or Glitch capture in the settings app, then both sticks pressed in where the
+blocks show.
+
+**Questions for a run.** In the same place at sunset as adult: with Grass shadow edges on
+Smooth and on Game's, are the bands far out gone or softer? With Grass: Off and Tall grass and
+ivy: Off, do the blocks go? A draw dump where they show.
+
+**Result.** Console, 12-20 afternoon, 9000 presents, with Grass shadow edges on Smooth,
+Grass and Tall grass and ivy On (test), Volumetric fog Off, Fog density 25%. Hyrule Field as
+adult, by day. The screen's resolve was d9ea345e the whole run (it reads no grass map), so the
+new row did nothing here. Near grass looked right. On hillsides in the middle and far
+distance the ground was a regular grid of cards, light on top and dark at one corner, like
+fish scales or roof tiles. The turf colour passes drew 35,000 to 59,000 pixels a frame:
+turf1 13 to 14 ms, turf4 4 to 5 ms. Night after the Sun's Song looked normal. EVT223 deals
+with the scales.
+
+### EVT221 (12-20)
+
+**Change.** Two things:
+- Grass shadows are drawn again, by default. Their pixel shaders (cd609edc78b467d8,
+  2a7c48d595feaaeb) test the blade texture's alpha at the point's sprite coordinate, which they
+  read as generic 5; no mesh output writes it here, so each point passed or failed whole and
+  drew a square. Two shader swaps (custom_shaders/0e0e0e0e0e0e0011 and 0012) read
+  gl_PointCoord instead. With the map left out the grass colour shaders (1019c4564aa0d265,
+  96dbc0392691b437), which scale ambient by 0.25 + 0.75 x its term near the camera, drew the
+  grass far too bright by day (BakedMountain92, fork issue #11). The fix pack on the card is
+  209a-hoist plus the two swaps.
+- `memory_pack_windows = on`: a 2 MiB window block of the texture heap with no live texture is
+  freed 300 presents after its last texture went, and packing takes its memory. Replayed on
+  the long EVT219 run: 30-97 MiB from present 2400 to 3600, then 104-124 MiB; nothing in
+  EVT220's short run.
+
+**Questions for a run.** No squares on the grass, and is it darker by day than with Grass
+shadows off? What does `memory: pool windows packing` give, and how long do restores take?
 
 **Result.** Not tested yet.
 

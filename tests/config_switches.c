@@ -75,7 +75,7 @@ int main(int argc, char **argv)
     CHECK(!gi->cond_wait && !gi->cond_wait_bad_line);
     CHECK(!gi->memory_pack_card_mib && !gi->memory_pack_burst && !gi->memory_oom_wait_s);
     CHECK(!gi->memory_warp_bad_line && !gi->memory_pack_card_below_mib);
-    CHECK(gi->memory_pack_card_piece_kib == 512 && gi->shader_code_ahead == 2 &&
+    CHECK(gi->memory_pack_card_piece_kib == 128 && gi->shader_code_ahead == 2 &&
           gi->shader_code_small && !gi->queue_scratch_kib && !gi->mem_bad_line);
     CHECK(gi->log_write_ms == 2000 && gi->log_sync_ms == 5000 && !gi->log_bad_line);
     CHECK(!gi->memory_budget_mib && !gi->memory_budget_bad_line);
@@ -177,6 +177,20 @@ int main(int argc, char **argv)
                    "shader_code_small = smaller\n"); /* line 2 */
     CHECK(gi->shader_code_small && gi->mem_bad_line == 2);
     free(gi);
+    /* gpu_map_quick: off by default; on, and tight (on with the 512 KiB floor). */
+    gi = load(dir, "title_id = 0x0123456789abcdef\n");
+    CHECK(!gi->map_quick && !gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = on\n");
+    CHECK(gi->map_quick && !gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = tight\n");
+    CHECK(gi->map_quick && gi->map_quick_tight && !gi->mem_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_map_quick = tight\n"
+                   "gpu_map_quick = tighter\n"); /* line 2 */
+    CHECK(!gi->map_quick && !gi->map_quick_tight && gi->mem_bad_line == 2);
+    free(gi);
     gi = load(dir, "log_write_ms = 0\n"
                    "log_sync_ms = 120000\n");
     CHECK(!gi->log_write_ms && gi->log_sync_ms == 120000 && !gi->log_bad_line);
@@ -226,6 +240,20 @@ int main(int argc, char **argv)
     gi = load(dir, "memory_pack_card_storage = cache\n"
                    "memory_pack_card_storage = emmc\n"); /* line 2 */
     CHECK(gi->memory_pack_card_storage == 2 && gi->memory_warp_bad_line == 2);
+    free(gi);
+    gi = load(dir, "memory_pack = on\n");
+    CHECK(!gi->memory_pack_windows && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_windows = on\n");
+    CHECK(gi->memory_pack_windows && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_windows = on\n"
+                   "memory_pack_windows = off\n");
+    CHECK(!gi->memory_pack_windows && !gi->memory_warp_bad_line);
+    free(gi);
+    gi = load(dir, "memory_pack_windows = on\n"
+                   "memory_pack_windows = reap\n"); /* line 2 */
+    CHECK(gi->memory_pack_windows && gi->memory_warp_bad_line == 2);
     free(gi);
     gi = load(dir, "memory_pack_card_piece_kib = 0\n");
     CHECK(!gi->memory_pack_card_piece_kib && !gi->memory_warp_bad_line);
@@ -635,6 +663,43 @@ int main(int argc, char **argv)
                    "caller_priority = 44\n"); /* line 5 */
     CHECK(gi->readback_cached == 1 && gi->readback_cached_bad_line == 2);
     CHECK(gi->caller_prio_own == 0 && gi->caller_prio_bad_line == 5);
+    free(gi);
+
+    /* gpu_barrier_l2: off by default; compute may name compute shaders, the
+       other values none; the last good line holds after a bad one. */
+    gi = load(dir, "gpu_trails = on\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_OFF && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = alternate\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_ALTERNATE && !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3 9BDBCA01D3EE6022\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && gi->barrier_l2_nkeys == 2 &&
+          gi->barrier_l2_keys[0] == 0xc109d8aafce9a7f3ull &&
+          gi->barrier_l2_keys[1] == 0x9bdbca01d3ee6022ull && !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3\n"
+                   "gpu_barrier_l2 = waits\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_WAITS && !gi->barrier_l2_nkeys &&
+          !gi->barrier_l2_bad_line);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = compute c109d8aafce9a7f3\n"
+                   "gpu_barrier_l2 = waits c109d8aafce9a7f3\n" /* line 2 */
+                   "gpu_barrier_l2 = compute c109d8aafce9a7f\n"
+                   "gpu_barrier_l2 = computer\n"
+                   "gpu_barrier_l2 = compute 1111111111111111 2222222222222222 3333333333333333 "
+                   "4444444444444444 5555555555555555 6666666666666666 7777777777777777 "
+                   "8888888888888888 9999999999999999\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_COMPUTE && gi->barrier_l2_nkeys == 1 &&
+          gi->barrier_l2_keys[0] == 0xc109d8aafce9a7f3ull && gi->barrier_l2_bad_line == 2);
+    free(gi);
+    gi = load(dir, "gpu_barrier_l2 = on c109d8aafce9a7f3\n");
+    CHECK(gi->barrier_l2 == O2N_BARRIER_L2_OFF && gi->barrier_l2_bad_line == 1);
     free(gi);
 
     if (g_fail) {
